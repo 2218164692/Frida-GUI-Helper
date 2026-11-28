@@ -67,11 +67,13 @@ Four files must carry the identical version, taken from [`VERSION`](VERSION):
 | `src-tauri/tauri.conf.json`   | `version`                 |
 | `src-tauri/Cargo.toml`        | `[package] version`       |
 
-Current v1.0.9 gate: `VERSION`, `frontend/package.json`, and `wails.json`
-(`info.productVersion`). The M0 upgrade extends
-[`tools/check-version.ps1`](tools/check-version.ps1) to the four-file contract
-above and drops `wails.json`. Bump `VERSION` first, sync the rest, then run the
-gate. A release tag must equal `v$(VERSION)`.
+The gate is [`tools/check-version.ps1`](tools/check-version.ps1). It also
+validates `wails.json` (`info.productVersion`) while that legacy manifest still
+exists, so deleting it in M3 needs no script change, and it parses
+`src-tauri/Cargo.toml` inside the `[package]` table only, so dependency
+`version = "…"` lines can never mask a mismatch. Bump `VERSION` first, sync the
+rest, then run the gate; run it with `-SelfTest` after changing the gate itself.
+A release tag must equal `v$(VERSION)`.
 
 ### 4.3 Commits and push
 

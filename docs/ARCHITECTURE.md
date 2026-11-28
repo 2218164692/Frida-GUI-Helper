@@ -896,6 +896,7 @@ Run from the repository root. Gates marked "now" work at M0 start; gates marked
 
 ```powershell
 # Version SSOT across VERSION, frontend/package.json, tauri.conf.json, Cargo.toml
+# (-SelfTest exercises the gate itself; wails.json is checked while it exists)
 pwsh tools/check-version.ps1
 
 # Frontend type-check + production build

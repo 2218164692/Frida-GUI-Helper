@@ -11,7 +11,7 @@ permissions:
 jobs:
   test:
     runs-on: windows-latest
-    timeout-minutes: 20
+    timeout-minutes: 30
 
     steps:
       - uses: actions/checkout@v4
@@ -27,6 +27,22 @@ jobs:
           cache: npm
           cache-dependency-path: frontend/package-lock.json
 
+      # Rust toolchain for the 2.0 core. `clippy` and `rustfmt` are optional
+      # components, not part of the minimal profile.
+      - uses: dtolnay/rust-toolchain@stable
+        with:
+          components: clippy, rustfmt
+
+      - uses: Swatinem/rust-cache@v2
+        with:
+          workspaces: src-tauri -> target
+
+      # The gate's own fixtures: proves the Cargo.toml lookup stays scoped to
+      # [package] before trusting it on the real manifests.
+      - name: Verify version gate logic
+        shell: pwsh
+        run: ./tools/check-version.ps1 -SelfTest
+
       - name: Verify version metadata
         shell: pwsh
         run: ./tools/check-version.ps1
@@ -39,9 +55,20 @@ jobs:
         working-directory: frontend
         run: npm audit --audit-level=moderate
 
+      # `tauri::generate_context!()` embeds ../frontend/dist at compile time, so
+      # the frontend bundle must exist before any Rust step runs.
       - name: Build frontend
         working-directory: frontend
         run: npm run build
+
+      - name: Test Rust crates
+        run: cargo test --manifest-path src-tauri/Cargo.toml
+
+      - name: Check Rust formatting
+        run: cargo fmt --manifest-path src-tauri/Cargo.toml --all -- --check
+
+      - name: Lint Rust crates
+        run: cargo clippy --manifest-path src-tauri/Cargo.toml --all-targets -- -D warnings
 
       - name: Test Go packages
         run: go test ./...
