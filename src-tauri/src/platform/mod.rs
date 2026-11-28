@@ -51,6 +51,34 @@ pub trait Platform: Send + Sync {
     /// caller because it must not fall through to the ladder.
     fn find_on_path(&self, exe: &str) -> Option<PathBuf>;
 
+    /// Candidate file names for `exe` on this host, most likely first.
+    ///
+    /// The resolver needs the names without the executable test when it looks
+    /// inside a freshly extracted archive, whose files are not executable yet.
+    fn candidate_names(&self, exe: &str) -> Vec<String>;
+
+    /// First executable match for `exe` in `directories`, in order.
+    ///
+    /// Same suffix and executable rules as [`Platform::find_on_path`], applied
+    /// to the explicit directories a virtual environment, a conda prefix, a
+    /// pipx installation, or a managed install names.
+    fn find_in(&self, directories: &[PathBuf], exe: &str) -> Option<PathBuf>;
+
+    /// Whether `path` is an executable file on this host.
+    ///
+    /// Windows has no executable bit, so any regular file qualifies; Unix
+    /// requires at least one execute bit. A custom override that fails this
+    /// test is a hard error, never a fall-through.
+    fn is_executable(&self, path: &Path) -> bool;
+
+    /// Directory names an interpreter environment keeps its executables in,
+    /// most specific first.
+    ///
+    /// A `virtualenv` uses `Scripts` on Windows and `bin` elsewhere; conda adds
+    /// `Library/bin`; both may carry the other layout, so the resolver tries all
+    /// of them in this order.
+    fn environment_bin_dirs(&self) -> &'static [&'static str];
+
     /// Builds a child process that never shows a console window.
     ///
     /// Callers add arguments and spawn; they never set creation flags, group
@@ -67,6 +95,10 @@ pub trait Platform: Send + Sync {
 
     /// Restricts a file to its owner. A no-op where the OS already does it.
     fn set_private_file_permissions(&self, path: &Path) -> Result<(), AppError>;
+
+    /// Makes an extracted artifact runnable: execute bits on Unix, a no-op on
+    /// Windows, where the file-name suffix decides.
+    fn make_executable(&self, path: &Path) -> Result<(), AppError>;
 }
 
 /// The adapter for the host this binary was built for.

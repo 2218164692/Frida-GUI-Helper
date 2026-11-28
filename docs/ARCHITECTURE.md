@@ -88,6 +88,7 @@ src-tauri/
       fake.rs               # test adapter: isolated dirs, env, PATH
     core/
       toolchain.rs          # resolution precedence + version probes
+      toolchain/            # internals: transport, archive, server cache, managed
       adb.rs                # devices, apps, processes, shell, push, forward
       frida.rs              # session lifecycle, bounded streams, temp scripts
       preflight.rs          # 7 checks + repairs
@@ -173,10 +174,15 @@ pub trait Platform: Send + Sync {
     fn home_dir(&self) -> Result<PathBuf, AppError>;
     fn env_var(&self, key: &str) -> Option<String>;
     fn find_on_path(&self, exe: &str) -> Option<PathBuf>;
+    fn candidate_names(&self, exe: &str) -> Vec<String>; // `adb.exe`, `adb`
+    fn find_in(&self, directories: &[PathBuf], exe: &str) -> Option<PathBuf>;
+    fn is_executable(&self, path: &Path) -> bool;
+    fn environment_bin_dirs(&self) -> &'static [&'static str]; // Scripts, bin, …
     fn command(&self, program: &Path) -> Command;        // never shows a console
     fn terminate_tree(&self, child: &mut Child) -> Result<(), AppError>;
     fn reveal(&self, path: &Path) -> Result<(), AppError>;
     fn set_private_file_permissions(&self, path: &Path) -> Result<(), AppError>;
+    fn make_executable(&self, path: &Path) -> Result<(), AppError>;
 }
 ```
 
@@ -188,8 +194,9 @@ directory is created by the seam: storage decides when to write.
 - **Implementation hides:** Win32 `CREATE_NO_WINDOW` plus `taskkill /T /F`; Unix
   process groups and `kill(-pgid)`; per-OS executable suffixes, with `.exe`
   preferred over an extensionless shim standing beside it (conda, venv, MSYS2),
-  and the Unix executable bit; `0o600` for materialised scripts; file-manager
-  invocation. Termination is idempotent: an already-reaped child is never
+  and the Unix executable bit; the interpreter-environment directory order
+  (`Scripts` / `Library/bin` / `bin`); `0o600` for materialised scripts and
+  execute bits for a freshly extracted artifact; file-manager invocation. Termination is idempotent: an already-reaped child is never
   signalled, so a recycled pid cannot be hit.
 - **Invariant:** no `cfg!(windows)` outside `platform/`. Callers never build a
   process, kill a tree, or loosen a permission directly, so a child process can
@@ -206,28 +213,54 @@ directory is created by the seam: storage decides when to write.
 ### 4.2 `toolchain` — resolution and version truth (M1)
 
 ```rust
-pub struct Toolchain { /* resolver state */ }
+pub struct Toolchain { /* resolver state, probe cache, transport, event sink */ }
 
 impl Toolchain {
     pub fn resolve(&self, tool: Tool) -> Result<ToolBinding, AppError>;
+    pub fn state(&self, tool: Tool) -> ToolState;       // binding | error + probes
     pub fn snapshot(&self) -> ToolchainSnapshot;
     pub fn set_override(&self, tool: Tool, path: Option<PathBuf>);
+    pub fn configure(&self, config: ToolchainConfig);
+    pub fn invalidate(&self);
+    pub fn prepare(&self, request: &PrepareRequest) -> Result<PreparedTool, AppError>;
+    pub fn server(&self) -> ServerCache;
 }
 
 pub struct ToolBinding {
+    pub tool: Tool,               // Adb | Frida | FridaPs
     pub path: PathBuf,
-    pub version: Version,
+    pub version: Version,         // as the tool printed it, compared numerically
     pub source: ToolSource,       // Custom | Path | Venv | Conda | Pipx | Managed
+}
+
+pub struct ToolState {
+    pub tool: Tool,
+    pub binding: Option<ToolBinding>,
+    pub error: Option<AppError>,
+    pub attempts: Vec<ProbeAttempt>,   // every candidate probed, in ladder order
 }
 ```
 
 - **Implementation hides:** the precedence ladder (§5.1), candidate generation,
-  version probes with timeouts, probe caching, and the "explicit override must
-  not silently fall through" rule.
+  version probes with deadlines, probe caching, the "explicit override must not
+  silently fall through" rule, the opt-in managed install with its safe archive
+  extraction, and the single-ABI server cache (§5.3).
 - **Invariant:** every returned binding has a probed version. A path without a
-  working version probe is not a binding.
+  working version probe is not a binding — it is an attempt, and attempts are
+  reported, so a surprising resolution is explainable before a run. A custom
+  override that is missing, not executable, or does not answer its probe is a
+  hard `toolchain_probe_failed` with a `reset_override` recovery, never a
+  fall-through to `PATH`.
+- **Seams:** `Platform` for paths, environment, and the probe child process;
+  `HttpTransport` for artifact bytes (`ReqwestTransport` over rustls in the
+  product, `FakeHttpTransport` in tests, so no test touches the network); and
+  `EventSink` for `runtime:progress`. A production resolver owns its client, so
+  `configure` rebuilds it — a changed proxy URL takes effect without a restart,
+  and an unusable one is refused with the previous configuration intact. An
+  injected transport is authoritative and is never replaced.
 - **Depth:** callers receive path + version + provenance; the ladder, mirror
-  policy, and install state stay inside.
+  policy, digest verification, and install state stay inside. Resolution is
+  cached until `set_override`, `prepare`, or `configure` changes the inputs.
 
 ### 4.3 `adb` — device transport (M1)
 
@@ -470,9 +503,9 @@ version is explainable before a run.
 
 ```
 AppCache/toolchain/managed/
-  adb/<version>/...
+  adb/<version>/...            # the extracted archive
+  adb/<version>/meta.json      # tool, version, executable, source, sha256, installedAt
   frida/<version>/...
-  meta.json            # version, source URL, sha256, installedAt
 ```
 
 Installation is explicit (`toolchain_prepare`), reports through
@@ -486,7 +519,7 @@ probe. Removal is safe at any time; the resolver falls back down the ladder.
 AppCache/toolchain/server/
   <frida-version>/
     <abi>/frida-server          # exactly one executable
-    <abi>/meta.json             # sha256, size, source, fetchedAt, abi
+    <abi>/meta.json             # sha256, assetSha256, size, source, fetchedAt, abi
 ```
 
 Flow:
@@ -499,8 +532,11 @@ Flow:
    `server/<version>/<abi>/frida-server`. A cache hit re-verifies the digest
    before use.
 3. On miss, fetch **only that ABI** from the configured mirror base URL (default:
-   official GitHub releases), honouring the system proxy and an explicit proxy
-   setting. Downloads stream to a temp file in the cache, with progress events.
+   official GitHub releases), honouring the OS system proxy — registry,
+   `system-configuration`, or the `*_PROXY` variables, via reqwest's
+   `system-proxy` feature — and an explicit proxy setting. Downloads stream to a
+   temp file in the cache, with progress events. A missing digest or an unusable
+   pinned version is rejected before any bytes are requested.
 4. Verify SHA-256 against the release metadata digest, or the pinned index entry
    shipped with the app when the host publishes no digest. **Fail closed:** no
    digest means no install, and a mismatch deletes the temp file and reports
@@ -991,12 +1027,13 @@ go vet ./...
 ```
 
 Test strategy follows the interfaces: `toolchain` runs against a fake `Platform`
-with controlled PATH fixtures; `frida` runs against a stub CLI that emits scripted
-streams, with the bounded reader tested directly; `storage` runs against temp
-directories including truncated and corrupt files; `codeshare` uses an injected
-transport so no test touches the network; `preflight` uses fake ADB/frida
-bindings. `commands` is covered by a small integration test per group, not by
-duplicating core assertions.
+with controlled PATH fixtures and a scripted version probe, and artifact tests
+use `FakeHttpTransport` so no test touches the network; `frida` runs against a
+stub CLI that emits scripted streams, with the bounded reader tested directly;
+`storage` runs against temp directories including truncated and corrupt files;
+`codeshare` uses an injected transport so no test touches the network;
+`preflight` uses fake ADB/frida bindings. `commands` is covered by a small
+integration test per group, not by duplicating core assertions.
 
 ---
 

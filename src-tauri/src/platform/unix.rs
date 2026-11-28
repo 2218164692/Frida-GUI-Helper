@@ -61,6 +61,31 @@ impl Platform for UnixPlatform {
         )
     }
 
+    fn candidate_names(&self, exe: &str) -> Vec<String> {
+        executable_names(exe)
+    }
+
+    fn find_in(&self, directories: &[PathBuf], exe: &str) -> Option<PathBuf> {
+        let candidates = executable_names(exe);
+
+        find_in_directories(
+            directories.iter().cloned(),
+            &candidates,
+            &is_executable_file,
+        )
+    }
+
+    fn is_executable(&self, path: &Path) -> bool {
+        is_executable_file(path)
+    }
+
+    fn environment_bin_dirs(&self) -> &'static [&'static str] {
+        // `bin` first because a Unix virtualenv, conda prefix, and pipx install
+        // all use it; `Library/bin` and `Scripts` cover conda and a Windows
+        // environment shared through a mounted volume.
+        &["bin", "Library/bin", "Scripts"]
+    }
+
     fn command(&self, program: &Path) -> Command {
         let mut command = Command::new(program);
         // Own process group: `terminate_tree` can then signal the whole tree.
@@ -131,6 +156,13 @@ impl Platform for UnixPlatform {
     fn set_private_file_permissions(&self, path: &Path) -> Result<(), AppError> {
         let mut permissions = std::fs::metadata(path)?.permissions();
         permissions.set_mode(PRIVATE_FILE_MODE);
+        std::fs::set_permissions(path, permissions)?;
+        Ok(())
+    }
+
+    fn make_executable(&self, path: &Path) -> Result<(), AppError> {
+        let mut permissions = std::fs::metadata(path)?.permissions();
+        permissions.set_mode(permissions.mode() | 0o755);
         std::fs::set_permissions(path, permissions)?;
         Ok(())
     }

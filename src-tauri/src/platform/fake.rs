@@ -31,6 +31,31 @@ use super::{find_in_directories, Platform};
 /// Distinguishes fake roots created inside one process.
 static FAKE_ROOT_SEQ: AtomicU64 = AtomicU64::new(0);
 
+/// Distinguishes scripted probe fixtures created inside one process.
+static PROBE_SEQ: AtomicU64 = AtomicU64::new(0);
+
+/// What a scripted fixture prints and how it exits.
+///
+/// A resolver probe runs the executable, so a fixture that claims a version has
+/// to be runnable. A text file is runnable on Unix but not on Windows, so the
+/// fake answers [`Platform::command`] for a registered stem with a host script
+/// instead: the test stays identical on both hosts and no test process is ever
+/// shaped by the developer's own `adb` install.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub enum ProbeResponse {
+    /// Prints the text on standard output and exits zero.
+    Ok(String),
+    /// Prints the text, then exits with `code`.
+    Fail {
+        /// Text printed before the non-zero exit.
+        text: String,
+        /// Exit code the probe observes.
+        code: i32,
+    },
+    /// Never terminates before a test's deadline.
+    Hang,
+}
+
 /// The per-user roots one fake exposes.
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub struct FakeDirs {
@@ -56,6 +81,8 @@ pub struct FakePlatform {
     path_dirs: Mutex<Vec<PathBuf>>,
     terminated: Mutex<Vec<u32>>,
     revealed: Mutex<Vec<PathBuf>>,
+    probes: Mutex<BTreeMap<String, PathBuf>>,
+    commands: Mutex<Vec<PathBuf>>,
 }
 
 impl FakePlatform {
@@ -95,6 +122,8 @@ impl FakePlatform {
             path_dirs: Mutex::new(Vec::new()),
             terminated: Mutex::new(Vec::new()),
             revealed: Mutex::new(Vec::new()),
+            probes: Mutex::new(BTreeMap::new()),
+            commands: Mutex::new(Vec::new()),
         }
     }
 
@@ -183,6 +212,28 @@ impl FakePlatform {
         self.lock(&self.terminated).clone()
     }
 
+    /// Registers the answer a probe gets for every fixture whose file stem is
+    /// `name` (`adb`, `frida`, `frida-ps`).
+    ///
+    /// Registering by stem — rather than by path — keeps a fixture written by
+    /// [`FakePlatform::write_executable`] and an executable extracted from an
+    /// archive behaving the same way, which is what lets a prepare test probe
+    /// the artifact it just unpacked.
+    pub fn set_probe(&self, name: &str, response: ProbeResponse) {
+        let script = self.write_probe_script(name, &response);
+        self.lock(&self.probes)
+            .insert(name.to_ascii_lowercase(), script);
+    }
+
+    /// Every program path [`Platform::command`] was asked to build, in order.
+    ///
+    /// A resolver test counts these to prove that a resolved snapshot is not
+    /// re-probed and that an invalidation really does probe again.
+    #[must_use]
+    pub fn command_calls(&self) -> Vec<PathBuf> {
+        self.lock(&self.commands).clone()
+    }
+
     /// Every path this fake was asked to reveal, in request order.
     #[must_use]
     pub fn revealed_paths(&self) -> Vec<PathBuf> {
@@ -199,6 +250,59 @@ impl FakePlatform {
 
     fn lock<'a, T>(&self, mutex: &'a Mutex<T>) -> MutexGuard<'a, T> {
         mutex.lock().unwrap_or_else(PoisonError::into_inner)
+    }
+
+    /// Writes the host script that reproduces `response` and names it after the
+    /// fixture stem.
+    fn write_probe_script(&self, name: &str, response: &ProbeResponse) -> PathBuf {
+        let unique = PROBE_SEQ.fetch_add(1, Ordering::Relaxed);
+        let stem = format!(
+            "{}-{}-{unique}",
+            name.to_ascii_lowercase().replace(['.', '/'], "-"),
+            std::process::id()
+        );
+        let (file_name, body) = probe_script_body(&stem, response);
+        let path = self.root.join("probes").join(file_name);
+
+        if let Some(parent) = path.parent() {
+            fs::create_dir_all(parent).expect("the probe directory is created");
+        }
+        fs::write(&path, body).expect("the probe script is written");
+
+        #[cfg(unix)]
+        {
+            use std::os::unix::fs::PermissionsExt;
+
+            let mut permissions = fs::metadata(&path)
+                .expect("the probe script exists")
+                .permissions();
+            permissions.set_mode(0o755);
+            fs::set_permissions(&path, permissions).expect("the probe script is executable");
+        }
+
+        path
+    }
+
+    fn probe_script(&self, program: &Path) -> Option<PathBuf> {
+        let stem = program.file_stem()?.to_string_lossy().to_ascii_lowercase();
+
+        self.lock(&self.probes).get(&stem).cloned()
+    }
+
+    fn scripted_command(&self, script: &Path) -> Command {
+        #[cfg(windows)]
+        {
+            // A batch file needs an interpreter, so the script gets `cmd /C` and
+            // the caller's arguments arrive as `%1`, which the script ignores.
+            let mut command = super::native().command(Path::new("cmd.exe"));
+            command.arg("/C").arg(script);
+            command
+        }
+
+        #[cfg(unix)]
+        {
+            super::native().command(script)
+        }
     }
 }
 
@@ -246,7 +350,37 @@ impl Platform for FakePlatform {
         find_in_directories(directories, &candidates, &is_executable_file)
     }
 
+    fn candidate_names(&self, exe: &str) -> Vec<String> {
+        executable_names(exe)
+    }
+
+    fn find_in(&self, directories: &[PathBuf], exe: &str) -> Option<PathBuf> {
+        let candidates = executable_names(exe);
+
+        find_in_directories(
+            directories.iter().cloned(),
+            &candidates,
+            &is_executable_file,
+        )
+    }
+
+    fn is_executable(&self, path: &Path) -> bool {
+        is_executable_file(path)
+    }
+
+    fn environment_bin_dirs(&self) -> &'static [&'static str] {
+        // Behave like the host: a resolver test then exercises the same ladder
+        // order the product uses on this platform.
+        super::native().environment_bin_dirs()
+    }
+
     fn command(&self, program: &Path) -> Command {
+        self.lock(&self.commands).push(program.to_path_buf());
+
+        if let Some(script) = self.probe_script(program) {
+            return self.scripted_command(&script);
+        }
+
         // Delegate the spawn policy, so a test process is created exactly like a
         // product one: no console window on Windows, its own process group on
         // Unix. A hand-rolled `Command::new` here would hide console-flag and
@@ -275,5 +409,68 @@ impl Platform for FakePlatform {
         // observe the real mode, so a silently ignored chmod would hide a
         // privacy regression until a user's profile file was world-readable.
         super::native().set_private_file_permissions(path)
+    }
+
+    fn make_executable(&self, path: &Path) -> Result<(), AppError> {
+        super::native().make_executable(path)
+    }
+}
+
+/// The script body that reproduces `response`, and the file name to use.
+///
+/// Windows needs an interpreter (`cmd /C`) and therefore an extension; Unix runs
+/// the file directly, so the extension would only get in the way.
+fn probe_script_body(stem: &str, response: &ProbeResponse) -> (String, String) {
+    #[cfg(windows)]
+    {
+        let mut body = String::from("@echo off\r\n");
+        let exit_code = match response {
+            ProbeResponse::Ok(text) => {
+                push_echo_lines(&mut body, text, "\r\n", "echo ");
+                0
+            }
+            ProbeResponse::Fail { text, code } => {
+                push_echo_lines(&mut body, text, "\r\n", "echo ");
+                *code
+            }
+            ProbeResponse::Hang => {
+                body.push_str("ping -n 60 127.0.0.1 >nul\r\n");
+                0
+            }
+        };
+        body.push_str(&format!("exit /b {exit_code}\r\n"));
+
+        (format!("{stem}.cmd"), body)
+    }
+
+    #[cfg(unix)]
+    {
+        let mut body = String::from("#!/bin/sh\n");
+        let exit_code = match response {
+            ProbeResponse::Ok(text) => {
+                push_echo_lines(&mut body, text, "\n", "echo ");
+                0
+            }
+            ProbeResponse::Fail { text, code } => {
+                push_echo_lines(&mut body, text, "\n", "echo ");
+                *code
+            }
+            ProbeResponse::Hang => {
+                body.push_str("sleep 60\n");
+                0
+            }
+        };
+        body.push_str(&format!("exit {exit_code}\n"));
+
+        (stem.to_owned(), body)
+    }
+}
+
+/// Appends one `echo` per line of `text`; an empty text prints nothing.
+fn push_echo_lines(body: &mut String, text: &str, newline: &str, prefix: &str) {
+    for line in text.lines().filter(|line| !line.trim().is_empty()) {
+        body.push_str(prefix);
+        body.push_str(line.trim());
+        body.push_str(newline);
     }
 }

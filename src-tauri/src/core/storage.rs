@@ -45,6 +45,7 @@ use std::sync::atomic::{AtomicU64, Ordering};
 use std::sync::{Arc, Mutex, MutexGuard, PoisonError};
 use std::time::{SystemTime, UNIX_EPOCH};
 
+use crate::core::toolchain::DEFAULT_MIRROR_BASE_URL;
 use crate::error::{AppError, ErrorCode};
 use crate::platform::Platform;
 use chrono::{DateTime, SecondsFormat, Utc};
@@ -77,9 +78,6 @@ const MAX_TERMINAL_HEIGHT: u16 = 800;
 
 /// Terminal drawer height used until the user drags it (matches the shell).
 const DEFAULT_TERMINAL_HEIGHT: u16 = 216;
-
-/// Mirror the managed downloader falls back to.
-const DEFAULT_MIRROR_BASE_URL: &str = "https://github.com/frida/frida/releases";
 
 /// The frida-server path v1.0.9 used when a profile did not name one.
 const DEFAULT_SERVER_PATH: &str = "/data/local/tmp/frida-server";

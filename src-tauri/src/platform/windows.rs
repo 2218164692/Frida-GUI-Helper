@@ -64,6 +64,31 @@ impl Platform for WindowsPlatform {
         )
     }
 
+    fn candidate_names(&self, exe: &str) -> Vec<String> {
+        executable_names(exe)
+    }
+
+    fn find_in(&self, directories: &[PathBuf], exe: &str) -> Option<PathBuf> {
+        let candidates = executable_names(exe);
+
+        find_in_directories(
+            directories.iter().cloned(),
+            &candidates,
+            &is_executable_file,
+        )
+    }
+
+    fn is_executable(&self, path: &Path) -> bool {
+        is_executable_file(path)
+    }
+
+    fn environment_bin_dirs(&self) -> &'static [&'static str] {
+        // `Scripts` first because a Windows virtualenv only has that one, then
+        // conda's `Library/bin`, then the Unix-style `bin` a conda or MSYS2
+        // prefix may also carry.
+        &["Scripts", "Library/bin", "bin"]
+    }
+
     fn command(&self, program: &Path) -> Command {
         let mut command = Command::new(program);
         apply_creation_flags(&mut command);
@@ -125,6 +150,11 @@ impl Platform for WindowsPlatform {
     fn set_private_file_permissions(&self, _path: &Path) -> Result<(), AppError> {
         // Files under the per-user profile already inherit an owner-only ACL;
         // rewriting ACLs here would need a Win32 dependency for no gain.
+        Ok(())
+    }
+
+    fn make_executable(&self, _path: &Path) -> Result<(), AppError> {
+        // Windows decides runnability by file-name suffix, not by a mode bit.
         Ok(())
     }
 }

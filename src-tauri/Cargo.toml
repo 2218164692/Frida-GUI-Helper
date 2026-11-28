@@ -19,12 +19,22 @@ tauri = { version = "2", features = [] }
 serde = { version = "1", features = ["derive"] }
 serde_json = "1"
 thiserror = "2"
-# Async runtime for the M1 engines (adb, frida, downloads).
+# Async runtime for the M1 engines (adb, frida) and their process tests.
 tokio = { version = "1", features = ["process", "rt", "time"] }
 # RFC 3339 event timestamps without pulling in a timezone database.
 chrono = { version = "0.4", default-features = false, features = ["clock", "std"] }
 # Per-user cache/config/home locations behind the platform seam.
 dirs = "7"
+# SHA-256 verification of managed downloads and cached server artifacts.
+sha2 = "0.10"
+# Pure-Rust `.xz` decompression for the single-ABI frida-server artifact.
+lzma-rs = "0.3"
+# ZIP extraction for the opt-in managed toolchain; deflate only, no native code.
+zip = { version = "2", default-features = false, features = ["deflate"] }
+# HTTP transport behind the toolchain seam: rustls, no OpenSSL, and the OS proxy.
+# `system-proxy` is not implied by `rustls-tls`, so a build without it would
+# silently ignore the Windows registry / macOS system proxy.
+reqwest = { version = "0.12", default-features = false, features = ["blocking", "rustls-tls", "system-proxy"] }
 
 [target.'cfg(unix)'.dependencies]
 # Process-group termination (`kill(-pgid, SIGKILL)`) has no std equivalent.
