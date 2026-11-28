@@ -1,0 +1,198 @@
+//! The IPC contract, exercised the way the webview exercises it.
+//!
+//! Every other suite calls a command function directly, which proves the body but
+//! not the seam. These cases go through `tauri::test::get_ipc_response` with the
+//! production handler registered, so the command name, the `{ request }` argument
+//! key, the camelCase field names, and the `AppError` envelope are all resolved by
+//! Tauri and serde exactly as they are at runtime.
+//!
+//! The argument key is the point: a Tauri command's parameter identifier *is* the
+//! JSON key, so one command named `context` or `settings` would break a client
+//! that sends `{ request }` for all of them.
+//!
+//! Responses are asserted on the JSON itself — not decoded into the Rust DTO —
+//! because a DTO that only serialises cannot be deserialised back, and the wire
+//! shape is what the mirror in `frontend/src/ipc/types.ts` describes.
+
+use serde_json::{json, Value};
+
+use crate::core::adb::test_support::Reply;
+use crate::core::storage::Settings;
+use crate::error::ErrorCode;
+use crate::events::LogLevel;
+
+use super::test_support::{field, wire_keys, Harness};
+
+/// The serial the scripted device answers to.
+const SERIAL: &str = "R58M1234AB";
+
+#[test]
+fn preflight_run_accepts_a_camel_case_request_under_the_request_key() {
+    let harness = Harness::new();
+    harness.executor.reply(
+        "devices -l",
+        Reply::ok(format!("List of devices attached\n{SERIAL} device\n")),
+    );
+    let ipc = harness.dispatch();
+
+    let report: Value = ipc.invoke(
+        "preflight_run",
+        json!({
+            "serial": SERIAL,
+            "mode": "attach",
+            "target": {"kind": "package", "value": "com.example.app"},
+            "serverPath": "/data/local/tmp/frida-server",
+        }),
+    );
+
+    assert_eq!(field(&report, "deviceSerial"), &json!(SERIAL));
+    assert_eq!(
+        wire_keys(&report),
+        [
+            "abi",
+            "checkedAt",
+            "checks",
+            "cliVersion",
+            "deviceSerial",
+            "ready",
+            "serverPath",
+            "serverVersion",
+            "targetAvailable"
+        ]
+    );
+    let checks = field(&report, "checks").as_array().expect("checks array");
+    assert_eq!(checks.len(), 7);
+    assert_eq!(field(&checks[0], "id"), &json!("device"));
+    assert_eq!(field(&checks[0], "status"), &json!("pass"));
+}
+
+#[test]
+fn settings_save_accepts_its_payload_under_the_request_key() {
+    let harness = Harness::new();
+    let ipc = harness.dispatch();
+
+    let saved: Settings = ipc.invoke(
+        "settings_save",
+        json!({
+            "toolchain": {"adbOverride": null},
+            "managedDir": "",
+            "mirrorBaseUrl": "https://mirror.test/frida",
+            "proxyUrl": "",
+            "theme": "light",
+            "terminalHeight": 360,
+            "autoPreflightBeforeInject": true,
+        }),
+    );
+
+    assert_eq!(saved.theme, crate::core::storage::Theme::Light);
+    assert_eq!(saved.mirror_base_url, "https://mirror.test/frida");
+    assert_eq!(saved.terminal_height, 360);
+    assert!(saved.auto_preflight_before_inject);
+
+    let round_trip: Settings = ipc.invoke("settings_get", json!({}));
+    assert_eq!(round_trip, saved, "the file returns what the wire reported");
+}
+
+#[test]
+fn a_unit_argument_command_needs_no_payload_at_all() {
+    let harness = Harness::new();
+    let ipc = harness.dispatch();
+
+    let logs: Vec<Value> = ipc.invoke("log_list", json!({}));
+    assert!(logs.is_empty());
+
+    let sessions: Vec<Value> = ipc.invoke("session_list", json!({}));
+    assert!(sessions.is_empty());
+
+    let info: Value = ipc.invoke("get_app_info", json!({}));
+    assert_eq!(
+        field(&info, "fridaTargetVersion"),
+        &json!(crate::frida_target_version())
+    );
+}
+
+#[test]
+fn a_camel_case_request_produces_a_camel_case_response_on_the_wire() {
+    let harness = Harness::new();
+    harness
+        .state()
+        .logs()
+        .push(LogLevel::Info, "app", "hello from the ring");
+    let ipc = harness.dispatch();
+
+    let entries: Vec<Value> = ipc.invoke("log_list", json!({"afterSeq": null}));
+    assert_eq!(
+        wire_keys(&entries[0]),
+        ["level", "message", "seq", "source", "timestamp"]
+    );
+    assert_eq!(field(&entries[0], "source"), &json!("app"));
+}
+
+#[test]
+fn a_command_failure_arrives_as_the_five_field_error_envelope() {
+    let harness = Harness::new();
+    let ipc = harness.dispatch();
+
+    let error = ipc.invoke_error("session_stop", json!({"sessionId": "s-missing"}));
+
+    assert_eq!(
+        wire_keys(&error),
+        ["code", "detail", "message", "recovery", "retryable"]
+    );
+    assert_eq!(field(&error, "code"), &json!("session_not_found"));
+    assert_eq!(field(&error, "retryable"), &json!(false));
+    assert_eq!(
+        field(field(&error, "recovery"), "kind"),
+        &json!("retry"),
+        "the recovery the code implies crosses the wire with it"
+    );
+}
+
+#[test]
+fn a_boundary_failure_is_reported_as_params_invalid_not_a_transport_error() {
+    let harness = Harness::new();
+    let ipc = harness.dispatch();
+
+    let error = ipc.invoke_error(
+        "device_apps",
+        json!({"serial": "   ", "includeSystem": false}),
+    );
+
+    assert_eq!(
+        field(&error, "code"),
+        &json!(ErrorCode::ParamsInvalid.as_str())
+    );
+    assert!(harness.executor.calls().is_empty(), "adb is never spawned");
+}
+
+#[test]
+fn script_parse_and_diagnostics_classify_round_trip_through_the_wire() {
+    let harness = Harness::new();
+    let ipc = harness.dispatch();
+
+    let schema: Value = ipc.invoke(
+        "script_parse",
+        json!({
+            "source": "/* @frida-gui {\"name\":\"Demo\",\"parameters\":[{\"name\":\"pkg\",\"type\":\"string\",\"required\":true}]} */\nattach({{pkg}});"
+        }),
+    );
+    assert_eq!(
+        wire_keys(&schema),
+        ["description", "name", "parameters"],
+        "the schema is not nested under a wrapper"
+    );
+    assert_eq!(
+        field(&schema, "parameters")[0]["type"],
+        json!("string"),
+        "the parameter keeps its camelCase form"
+    );
+
+    let finding: Value = ipc.invoke(
+        "diagnostics_classify",
+        json!({
+            "source": "frida",
+            "message": "Failed to spawn: unexpectedly timed out while waiting for signal from process with PID 1775"
+        }),
+    );
+    assert_eq!(field(&finding, "code"), &json!("spawn-timeout"));
+}

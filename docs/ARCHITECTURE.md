@@ -81,6 +81,7 @@ src-tauri/
     error.rs                # AppError + ErrorCode + RecoveryAction
     events.rs               # event names, envelopes, emit helpers
     state.rs                # AppState: Arc<...> handles for core modules
+    bridge.rs               # Tauri event sink, app:log -> LogBuffer route, shutdown hook
     platform/
       mod.rs                # Platform trait (the platform seam) + shared path scan
       windows.rs            # CREATE_NO_WINDOW, taskkill /T /F, .exe suffix
@@ -101,7 +102,7 @@ src-tauri/
       mod.rs                # invoke_handler registration
       health.rs             # M0 tracer bullet: get_app_info
       dto.rs                # request/response types (camelCase over the wire)
-      device.rs  session.rs  script.rs  profile.rs
+      device.rs  session.rs  script.rs  profile.rs  preflight.rs
       settings.rs  toolchain.rs  codeshare.rs  diagnostics.rs
 frontend/
   index.html
@@ -704,6 +705,11 @@ fetches the matching artifact on demand.
 - Command names are `snake_case`; JSON fields are `camelCase`
   (`#[serde(rename_all = "camelCase")]`); identifiers are strings at the
   boundary and newtypes inside.
+- A command with a payload takes exactly **one** argument, and it is named
+  `request`. In Tauri 2 the parameter identifier *is* the JSON wire key, so one
+  command named `context` or `settings` would break a client that sends
+  `{ request }` for all of them; `commands::ipc_tests` dispatches real invokes
+  through the production handler to keep that true.
 - The frontend mirrors DTOs in `frontend/src/ipc/types.ts`. Changing a DTO means
   changing both sides and this table in the same commit.
 - Long-running work is a cancellable job keyed by session id or job id, never a
@@ -711,41 +717,78 @@ fetches the matching artifact on demand.
 
 ### 6.2 Commands
 
-| Group       | Command                                                                                                     | Request → Response                                                     | Module        |
-| ----------- | ----------------------------------------------------------------------------------------------------------- | ---------------------------------------------------------------------- | ------------- |
-| Shell       | `get_app_info`                                                                                              | `()` → `AppInfo`                                                       | health        |
-| Toolchain   | `toolchain_snapshot`                                                                                        | `()` → `ToolchainSnapshot`                                             | toolchain     |
-| Toolchain   | `toolchain_set_override`                                                                                    | `{ tool, path? }` → `ToolchainSnapshot`                                | toolchain     |
-| Toolchain   | `toolchain_prepare`                                                                                         | `{ tool, version? }` → `ToolchainSnapshot`                             | toolchain     |
-| Server      | `server_ensure`                                                                                             | `{ abi, version? }` → `ServerArtifactStatus`                           | toolchain     |
-| Server      | `server_status` / `server_start` / `server_stop`                                                            | `{ serial, remotePath? }` → `ServerStatus`                             | adb           |
-| Device      | `device_list`                                                                                               | `()` → `Device[]`                                                      | adb           |
-| Device      | `device_apps`                                                                                               | `{ serial, includeSystem }` → `AppEntry[]`                             | adb           |
-| Device      | `device_processes`                                                                                          | `{ serial }` → `ProcessInfo[]`                                         | adb           |
-| Session     | `session_start`                                                                                             | `StartRequest` → `SessionInfo`                                         | frida         |
-| Session     | `session_stop` / `session_restart`                                                                          | `{ sessionId }` → `SessionInfo`                                        | frida         |
-| Session     | `session_list`                                                                                              | `()` → `SessionInfo[]`                                                 | frida         |
-| Session     | `session_logs`                                                                                              | `{ sessionId, afterSeq? }` → `SessionLogEntry[]`                       | frida         |
-| Preflight   | `preflight_run`                                                                                             | `PreflightContext` → `PreflightReport`                                 | preflight     |
-| Preflight   | `preflight_repair`                                                                                          | `{ checkId, context }` → `PreflightReport`                             | preflight     |
-| Script      | `script_parse`                                                                                              | `{ source }` → `ParameterSchema`                                       | script_params |
-| Script      | `script_hub_list`                                                                                           | `()` → `ScriptTemplate[]`                                              | script_hub    |
-| Script      | `script_local_list` / `script_local_save` / `script_local_delete` / `script_local_record_run`               | local script DTOs                                                      | storage       |
-| Script      | `script_import`                                                                                             | `()` → `ImportedScript?` (native dialog)                               | storage       |
-| Profile     | `profile_list` / `profile_get` / `profile_save` / `profile_delete` / `profile_last` / `profile_mark_run`    | profile DTOs                                                           | storage       |
-| Settings    | `settings_get` / `settings_save`                                                                            | `Settings`                                                             | storage       |
-| CodeShare   | `codeshare_search`                                                                                          | `{ query, page }` → `SearchResult`                                     | codeshare     |
-| CodeShare   | `codeshare_project`                                                                                         | `{ reference }` → `SharedProject`                                      | codeshare     |
-| CodeShare   | `codeshare_trust`                                                                                           | `{ reference, fingerprint }` → `TrustState`                            | codeshare     |
-| Diagnostics | `diagnostics_classify`                                                                                      | `{ source, message }` → `DiagnosticFinding?`                           | diagnostics   |
-| Diagnostics | `diagnostics_bundle`                                                                                        | `BundleRequest` → `BundleOutcome { path, sizeBytes, redactions }`      | diagnostics   |
-| Logs        | `log_list` / `log_clear`                                                                                    | `{ afterSeq? }` → `LogEntry[]`                                         | diagnostics   |
+| Group       | Command                                                                                                     | Request → Response                                                          | Module        |
+| ----------- | ----------------------------------------------------------------------------------------------------------- | --------------------------------------------------------------------------- | ------------- |
+| Shell       | `get_app_info`                                                                                              | `()` → `AppInfo`                                                            | health        |
+| Toolchain   | `toolchain_snapshot`                                                                                        | `()` → `ToolchainSnapshot`                                                  | toolchain     |
+| Toolchain   | `toolchain_set_override`                                                                                    | `{ tool, path? }` → `ToolchainSnapshot`                                     | toolchain     |
+| Toolchain   | `toolchain_prepare`                                                                                         | `{ tool, version?, url?, digest? }` → `ToolchainSnapshot`                   | toolchain     |
+| Server      | `server_ensure`                                                                                             | `{ abi, version?, digest?, url? }` → `ServerArtifact`                       | toolchain     |
+| Device      | `device_list`                                                                                               | `()` → `Device[]`                                                           | adb           |
+| Device      | `device_apps`                                                                                               | `{ serial, includeSystem? }` → `AppEntry[]`                                 | adb           |
+| Device      | `device_processes`                                                                                          | `{ serial }` → `ProcessInfo[]`                                              | adb           |
+| Server      | `server_status`                                                                                             | `{ serial, remotePath? }` → `ServerStatus`                                  | adb           |
+| Server      | `server_start`                                                                                              | `{ serial, localPath?, remotePath?, forceRestart? }` → `ServerStatus`       | adb           |
+| Server      | `server_stop`                                                                                               | `{ serial }` → `ServerStop`                                                 | adb           |
+| Session     | `session_start`                                                                                             | `SessionStartRequest` → `SessionInfo`                                       | frida         |
+| Session     | `session_stop` / `session_restart`                                                                          | `{ sessionId }` → `SessionInfo`                                             | frida         |
+| Session     | `session_list`                                                                                              | `()` → `SessionInfo[]`                                                      | frida         |
+| Session     | `session_logs`                                                                                              | `{ sessionId, afterSeq? }` → `SessionLogEntry[]`                            | frida         |
+| Preflight   | `preflight_run`                                                                                             | `PreflightRequest` → `PreflightReport`                                      | preflight     |
+| Preflight   | `preflight_repair`                                                                                          | `{ checkId, context }` → `PreflightReport`                                  | preflight     |
+| Script      | `script_parse`                                                                                              | `{ source }` → `ParameterSchema?`                                           | script_params |
+| Script      | `script_hub_list`                                                                                           | `()` → `ScriptTemplate[]`                                                   | script_hub    |
+| Script      | `script_local_list`                                                                                         | `()` → `LocalScript[]`                                                      | storage       |
+| Script      | `script_local_save`                                                                                         | `ScriptSaveRequest` → `LocalScript`                                         | storage       |
+| Script      | `script_local_delete` / `script_local_record_run`                                                           | `{ id }` → `()`                                                             | storage       |
+| Script      | `script_import`                                                                                             | `{ path }` → `ImportedScript`                                               | storage       |
+| Profile     | `profile_list` / `profile_last`                                                                             | `()` → `Profile[]` / `Profile?`                                             | storage       |
+| Profile     | `profile_get` / `profile_delete` / `profile_mark_run`                                                       | `{ id }` → `Profile` / `()` / `Profile`                                     | storage       |
+| Profile     | `profile_save`                                                                                              | `ProfileSaveRequest` → `Profile`                                            | storage       |
+| Settings    | `settings_get` / `settings_save`                                                                            | `()` / `Settings` → `Settings`                                              | storage       |
+| CodeShare   | `codeshare_search`                                                                                          | `{ query?, page? }` → `SearchResult`                                        | codeshare     |
+| CodeShare   | `codeshare_project`                                                                                         | `{ reference }` → `SharedProject`                                           | codeshare     |
+| CodeShare   | `codeshare_trust`                                                                                           | `{ reference, fingerprint }` → `TrustState`                                 | codeshare     |
+| Diagnostics | `diagnostics_classify`                                                                                      | `{ source?, message }` → `DiagnosticFinding?`                               | diagnostics   |
+| Diagnostics | `diagnostics_bundle`                                                                                        | `{ destination, device?, serverLog?, logcat? }` → `BundleOutcome`           | diagnostics   |
+| Logs        | `log_list` / `log_clear`                                                                                    | `{ afterSeq? }` / `()` → `LogEntry[]` / `()`                                | diagnostics   |
+
+Every command returns `Result<T, AppError>`. Response DTOs are the core modules'
+own serialisable values (`Device`, `SessionInfo`, `Profile`, `Settings`,
+`ToolchainSnapshot`, …), so a shape is declared once; `commands/dto.rs` owns the
+request types, plus adapter DTOs for the four core values that stay internal
+(`ImportedScript`, `PreflightContext`, `BundleRequest`, `DeviceReport`).
 
 M0 `AppInfo` is the shell identity: `name`, `version`, `platform`, `arch`,
 `fridaTargetVersion` (from `FRIDA_VERSION`), `toolchainMode`. The Android app-list
 entry that `device_apps` returns is `adb::AppEntry` (`core/adb.rs`), so
-`frontend/src/ipc/types.ts` keeps exactly one `AppInfo` when `commands/device.rs`
-lands.
+`frontend/src/ipc/types.ts` keeps exactly one `AppInfo`.
+
+Refinements made when the commands landed, each because the original row could not
+carry the behaviour it named:
+
+- `toolchain_prepare` and `server_ensure` take the artifact `url` and `digest`.
+  Both fail closed without a digest, so a request that names neither is refused
+  before any byte is downloaded rather than by a silent download.
+- `server_stop` returns `ServerStop { wasRunning, detail }`, not `ServerStatus`:
+  the answer to "stop it" is what happened, not a re-read of the device.
+- `server_start` gains `localPath?` and `forceRestart?`, because a start may push
+  the verified single-ABI artifact and may restart a server that already matches.
+- `script_import` takes `{ path }` and returns `ImportedScript`. The file picker
+  belongs to the frontend, so no dialog plugin crosses this seam, and the size,
+  UTF-8, and regular-file checks stay in `storage`.
+- `script_local_delete` and `script_local_record_run` answer `()`; a deleted or
+  already-gone script has no payload worth inventing.
+- `codeshare_search` defaults `query` to `""` (browse) and `page` to `1`.
+- `diagnostics_bundle` names only what it collects; `appVersion` is filled from the
+  crate manifest, so the bundle cannot misreport the build.
+
+`settings_save` is the one command whose effect reaches past its own return
+value, and the order is part of the contract: the candidate is normalised, then
+applied to the resolver, and only then written. A `proxyUrl` that cannot build a
+client is therefore rejected before it reaches `settings.json`, so one bad value
+cannot be persisted and fail every later startup; if the write itself fails, the
+previous resolver configuration is restored.
 
 Validation at the boundary: non-empty serial, non-empty script source, values
 matching the schema, paths inside allowed roots for import, and bundle output
@@ -857,9 +900,15 @@ best-effort: anything needed for correctness is also returned by a command
 
 ### 6.5 Lifecycle and capabilities
 
-On startup: resolve the toolchain snapshot, load settings, and start no
-processes. On window close: stop all sessions, wait with a deadline, remove temp
-scripts, flush stores. Tauri capabilities allow `core:default`, dialog open/save,
+On startup: load settings, apply the saved overrides, mirror, proxy, and managed
+directory to the resolver, and start **no** process — the first
+`toolchain_snapshot` is what probes. Every event is emitted through
+`bridge::TauriEventSink`, except `app:log`, which `bridge::LogBridge` routes
+through the shared `LogBuffer` first: one redaction, one classification, one
+sequence number per line, and `log_list` returns exactly what the terminal was
+shown. On window close, `RunEvent::ExitRequested` and
+`WindowEvent::CloseRequested` both run `bridge::ShutdownHook`, which stops all
+sessions with a five-second deadline, removes temp scripts, and is idempotent. Tauri capabilities allow `core:default`, dialog open/save,
 and opener for documentation links only — no shell plugin, no arbitrary FS
 scope. CSP: local scripts and styles only; inline styles are permitted because
 CodeMirror injects them; no remote script or font origin.

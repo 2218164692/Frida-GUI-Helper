@@ -15,7 +15,7 @@ const TOOLCHAIN_MODE: &str = "system-first";
 
 /// Identity and pinned versions the workbench header displays.
 ///
-/// Serialises as camelCase to match `frontend/src/lib/types.ts`.
+/// Serialises as camelCase to match `frontend/src/ipc/types.ts`.
 #[derive(Debug, Clone, PartialEq, Eq, Serialize)]
 #[serde(rename_all = "camelCase")]
 pub struct AppInfo {

@@ -127,7 +127,7 @@ pub struct Storage {
     profiles: ProfileStore,
     settings: SettingsStore,
     scripts: LocalScriptStore,
-    trust: TrustStore,
+    trust: Arc<TrustStore>,
 }
 
 impl Storage {
@@ -142,7 +142,7 @@ impl Storage {
             profiles: ProfileStore::open(Arc::clone(&platform))?,
             settings: SettingsStore::open(Arc::clone(&platform))?,
             scripts: LocalScriptStore::open(Arc::clone(&platform))?,
-            trust: TrustStore::open(platform)?,
+            trust: Arc::new(TrustStore::open(platform)?),
         })
     }
 
@@ -167,7 +167,17 @@ impl Storage {
     /// CodeShare fingerprints the user reviewed.
     #[must_use]
     pub fn trust(&self) -> &TrustStore {
-        &self.trust
+        self.trust.as_ref()
+    }
+
+    /// The same fingerprint store as a handle.
+    ///
+    /// The CodeShare client verifies and records fingerprints while the workbench
+    /// reads them through [`Storage::trust`], so both need one instance rather
+    /// than two in-memory copies of the same file.
+    #[must_use]
+    pub fn trust_store(&self) -> Arc<TrustStore> {
+        Arc::clone(&self.trust)
     }
 }
 
@@ -1047,6 +1057,19 @@ impl SettingsStore {
     #[must_use]
     pub fn get(&self) -> Settings {
         lock(&self.state).clone()
+    }
+
+    /// The value [`SettingsStore::save`] would store, without touching the file.
+    ///
+    /// A caller that must validate a derived setting — the proxy the resolver
+    /// builds its client from — has to check the normalised value, not the raw
+    /// one it was handed, or it validates a value that would never be stored.
+    #[must_use]
+    pub fn preview(&self, settings: &Settings) -> Settings {
+        let mut normalized = settings.clone();
+        normalized.normalize();
+
+        normalized
     }
 
     /// Replaces the preferences and returns what was stored.

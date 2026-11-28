@@ -45,3 +45,6 @@ libc = "0.2"
 [dev-dependencies]
 # Test-only runtime features: `#[tokio::test]` and the multi-threaded timer.
 tokio = { version = "1", features = ["macros", "rt", "rt-multi-thread", "time"] }
+# The `test` feature adds the mock runtime, so a command's `State` argument can
+# be exercised without a window: no extra crates, no webview.
+tauri = { version = "2", features = ["test"] }

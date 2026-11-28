@@ -1,0 +1,626 @@
+//! Request DTOs and the response adapters the wire contract needs.
+//!
+//! Every type here is transport, not behaviour: it exists so a request arrives as
+//! a typed value instead of an untyped map, and so the JSON field names are
+//! declared once, in camelCase, next to the command that reads them
+//! (docs/ARCHITECTURE.md §6.1).
+//!
+//! Response DTOs are mostly the core modules' own serialisable values — `Device`,
+//! `SessionInfo`, `Profile`, `Settings` — because a second copy of a shape that
+//! already crosses no boundary would be a pass-through. Only the shapes that the
+//! core keeps internal (`ImportedScript`, `PreflightContext`, `BundleRequest`,
+//! `DeviceReport`) get an adapter, and each one is a field-for-field mapping.
+
+use std::path::PathBuf;
+
+use serde::{Deserialize, Serialize};
+
+use crate::core::diagnostics::DeviceReport;
+use crate::core::frida::{InjectMode, StartRequest, TargetKind};
+use crate::core::preflight::{
+    InjectionMode, PreflightContext, Target, TargetKind as PreflightTargetKind,
+};
+use crate::core::script_params::ParamValues;
+use crate::core::storage::{ImportedScript, ScriptSaveRequest};
+use crate::error::AppError;
+
+/// `toolchain_set_override`: which tool, and where it lives.
+#[derive(Debug, Clone, Deserialize)]
+#[serde(rename_all = "camelCase")]
+pub struct ToolchainSetOverrideRequest {
+    /// `adb` or `frida`; `frida-ps` is resolved beside the CLI.
+    pub tool: String,
+    /// Absolute path to the executable, or `null` to return to the ladder.
+    #[serde(default)]
+    pub path: Option<String>,
+}
+
+/// `toolchain_prepare`: install one managed version.
+///
+/// `url` and `digest` are required in practice: a managed install fails closed
+/// without a published digest (`checksum_mismatch`), because an unverifiable
+/// archive must never be unpacked.
+#[derive(Debug, Clone, Deserialize)]
+#[serde(rename_all = "camelCase")]
+pub struct ToolchainPrepareRequest {
+    /// `adb` or `frida`.
+    pub tool: String,
+    /// Version to pin; the extracted tool must report exactly this.
+    #[serde(default)]
+    pub version: Option<String>,
+    /// Archive to fetch. `None` is a request the caller cannot verify.
+    #[serde(default)]
+    pub url: Option<String>,
+    /// Published SHA-256 of the archive.
+    #[serde(default)]
+    pub digest: Option<String>,
+}
+
+/// `server_ensure`: the one ABI this device needs.
+#[derive(Debug, Clone, Deserialize)]
+#[serde(rename_all = "camelCase")]
+pub struct ServerEnsureRequest {
+    /// Device ABI, either spelling: `arm64-v8a` or `android-arm64`.
+    pub abi: String,
+    /// Frida version to match; `null` uses the resolved desktop CLI's version.
+    #[serde(default)]
+    pub version: Option<String>,
+    /// Published SHA-256 of the `.xz` asset.
+    #[serde(default)]
+    pub digest: Option<String>,
+    /// Explicit asset URL; `null` derives it from the configured mirror.
+    #[serde(default)]
+    pub url: Option<String>,
+}
+
+/// `server_status`: read one device's server state.
+#[derive(Debug, Clone, Deserialize)]
+#[serde(rename_all = "camelCase")]
+pub struct ServerStatusRequest {
+    /// Device serial.
+    pub serial: String,
+    /// Remote path to inspect; `null` uses the default.
+    #[serde(default)]
+    pub remote_path: Option<String>,
+}
+
+/// `server_start`: push (when needed), verify, and launch.
+#[derive(Debug, Clone, Deserialize)]
+#[serde(rename_all = "camelCase")]
+pub struct ServerStartRequest {
+    /// Device serial.
+    pub serial: String,
+    /// Verified local artifact to push; `null` uses the binary on the device.
+    #[serde(default)]
+    pub local_path: Option<String>,
+    /// Remote path; `null` uses the default.
+    #[serde(default)]
+    pub remote_path: Option<String>,
+    /// Restart a server that already runs the expected version.
+    #[serde(default)]
+    pub force_restart: bool,
+}
+
+/// `server_stop`: kill every `frida-server` on one device.
+#[derive(Debug, Clone, Deserialize)]
+#[serde(rename_all = "camelCase")]
+pub struct ServerStopRequest {
+    /// Device serial.
+    pub serial: String,
+}
+
+/// `device_apps`: the installed-package list.
+#[derive(Debug, Clone, Deserialize)]
+#[serde(rename_all = "camelCase")]
+pub struct DeviceAppsRequest {
+    /// Device serial.
+    pub serial: String,
+    /// Include packages that ship with the system image.
+    #[serde(default)]
+    pub include_system: bool,
+}
+
+/// `device_processes`: the running-process list.
+#[derive(Debug, Clone, Deserialize)]
+#[serde(rename_all = "camelCase")]
+pub struct DeviceProcessesRequest {
+    /// Device serial.
+    pub serial: String,
+}
+
+/// `session_start`: everything one injection needs.
+#[derive(Debug, Clone, Deserialize)]
+#[serde(rename_all = "camelCase")]
+pub struct SessionStartRequest {
+    /// Device serial; never empty, never implicit.
+    pub serial: String,
+    /// Attach or spawn.
+    pub mode: InjectMode,
+    /// What `target` names.
+    pub target_kind: TargetKind,
+    /// Pid, package, or process name.
+    pub target: String,
+    /// Script name for the tab; blank uses `custom-script`.
+    #[serde(default)]
+    pub script_name: String,
+    /// Script source, including any `@frida-gui` metadata block.
+    pub script_source: String,
+    /// Values for the metadata block's parameters.
+    #[serde(default)]
+    pub values: ParamValues,
+}
+
+impl SessionStartRequest {
+    /// Validates the boundary rules and converts onto the engine's request.
+    ///
+    /// # Errors
+    ///
+    /// [`crate::error::ErrorCode::ParamsInvalid`] for a blank serial, target, or
+    /// script source: the engine cannot explain a request that named nothing.
+    pub fn into_request(self) -> Result<StartRequest, AppError> {
+        let serial = super::required(&self.serial, "serial")?.to_owned();
+        let target = super::required(&self.target, "target")?.to_owned();
+        super::required(&self.script_source, "scriptSource")?;
+
+        Ok(StartRequest {
+            serial,
+            mode: self.mode,
+            target_kind: self.target_kind,
+            target,
+            script_name: self.script_name,
+            script_source: self.script_source,
+            values: self.values,
+        })
+    }
+}
+
+/// `session_stop`, `session_restart`: one session by id.
+#[derive(Debug, Clone, Deserialize)]
+#[serde(rename_all = "camelCase")]
+pub struct SessionIdRequest {
+    /// Stable session identity.
+    pub session_id: String,
+}
+
+/// `session_logs`: retained output, optionally from a sequence onwards.
+#[derive(Debug, Clone, Deserialize)]
+#[serde(rename_all = "camelCase")]
+pub struct SessionLogsRequest {
+    /// Stable session identity.
+    pub session_id: String,
+    /// Return only lines with a greater per-session sequence.
+    #[serde(default)]
+    pub after_seq: Option<u64>,
+}
+
+/// The attach target, as the UI submits it.
+#[derive(Debug, Clone, Deserialize)]
+#[serde(rename_all = "camelCase")]
+pub struct TargetRequest {
+    /// `pid`, `package`, or `name`.
+    pub kind: String,
+    /// The value `kind` interprets.
+    pub value: String,
+}
+
+/// `preflight_run`: the seven checks, against one device and target.
+#[derive(Debug, Clone, Deserialize)]
+#[serde(rename_all = "camelCase")]
+pub struct PreflightRequest {
+    /// Device serial.
+    pub serial: String,
+    /// `attach` or `spawn`; `null` behaves as `attach`.
+    #[serde(default)]
+    pub mode: Option<String>,
+    /// Target to verify, when one is already chosen.
+    #[serde(default)]
+    pub target: Option<TargetRequest>,
+    /// Remote server path to inspect.
+    #[serde(default)]
+    pub server_path: Option<String>,
+    /// Digest the cached artifact must carry.
+    #[serde(default)]
+    pub server_digest: Option<String>,
+}
+
+impl PreflightRequest {
+    /// Converts onto the engine's context, validating the target kind.
+    ///
+    /// # Errors
+    ///
+    /// [`crate::error::ErrorCode::ParamsInvalid`] for a blank serial or a target
+    /// kind the engine does not define.
+    pub fn into_context(self) -> Result<PreflightContext, AppError> {
+        let serial = super::required(&self.serial, "serial")?.to_owned();
+        let mut context = PreflightContext::new(serial).with_mode(match self.mode.as_deref() {
+            Some(mode) => InjectionMode::parse(mode),
+            None => InjectionMode::Attach,
+        });
+
+        if let Some(target) = self.target {
+            let value = super::required(&target.value, "target.value")?;
+            let kind = match target.kind.trim().to_ascii_lowercase().as_str() {
+                "pid" => PreflightTargetKind::Pid,
+                "package" => PreflightTargetKind::Package,
+                "name" => PreflightTargetKind::Name,
+                other => {
+                    return Err(crate::error::AppError::new(
+                        crate::error::ErrorCode::ParamsInvalid,
+                        format!("Unknown target kind: {other}"),
+                    ))
+                }
+            };
+            context = context.with_target(Target::new(kind, value));
+        }
+        if let Some(path) = non_empty(self.server_path) {
+            context = context.with_server_path(path);
+        }
+        if let Some(digest) = non_empty(self.server_digest) {
+            context = context.with_server_digest(digest);
+        }
+
+        Ok(context)
+    }
+}
+
+/// `preflight_repair`: one failed check, and the context it failed in.
+#[derive(Debug, Clone, Deserialize)]
+#[serde(rename_all = "camelCase")]
+pub struct PreflightRepairRequest {
+    /// Stable check id, e.g. `server-binary`.
+    pub check_id: String,
+    /// The same context the run was given.
+    pub context: PreflightRequest,
+}
+
+/// `script_parse`: extract the declared parameter schema.
+#[derive(Debug, Clone, Deserialize)]
+#[serde(rename_all = "camelCase")]
+pub struct ScriptParseRequest {
+    /// Script source, including any `@frida-gui` metadata block.
+    pub source: String,
+}
+
+/// `script_local_delete`, `script_local_record_run`, `profile_get`,
+/// `profile_delete`, `profile_mark_run`: one stored record by id.
+#[derive(Debug, Clone, Deserialize)]
+#[serde(rename_all = "camelCase")]
+pub struct RecordIdRequest {
+    /// Stable identifier of the stored record.
+    pub id: String,
+}
+
+/// `script_import`: the file the user picked.
+///
+/// The file dialog belongs to the frontend; the command validates and reads the
+/// path it was given, so no dialog plugin crosses this seam.
+#[derive(Debug, Clone, Deserialize)]
+#[serde(rename_all = "camelCase")]
+pub struct ScriptImportRequest {
+    /// Absolute path of a `.js` file the user chose.
+    pub path: String,
+}
+
+/// `codeshare_search`: browse or search the public repository.
+#[derive(Debug, Clone, Deserialize)]
+#[serde(rename_all = "camelCase")]
+pub struct CodeshareSearchRequest {
+    /// Query text; empty browses the front page.
+    #[serde(default)]
+    pub query: String,
+    /// One-based page number.
+    #[serde(default = "first_page")]
+    pub page: u32,
+}
+
+fn first_page() -> u32 {
+    1
+}
+
+/// `codeshare_project`: one project by reference.
+#[derive(Debug, Clone, Deserialize)]
+#[serde(rename_all = "camelCase")]
+pub struct CodeshareProjectRequest {
+    /// `author/project`, with or without decoration.
+    pub reference: String,
+}
+
+/// `codeshare_trust`: record a reviewed fingerprint.
+#[derive(Debug, Clone, Deserialize)]
+#[serde(rename_all = "camelCase")]
+pub struct CodeshareTrustRequest {
+    /// `author/project`.
+    pub reference: String,
+    /// SHA-256 of the source the user reviewed.
+    pub fingerprint: String,
+}
+
+/// `diagnostics_classify`: one line to match against the rule table.
+#[derive(Debug, Clone, Deserialize)]
+#[serde(rename_all = "camelCase")]
+pub struct ClassifyRequest {
+    /// Producer, e.g. `frida` or `adb`.
+    #[serde(default)]
+    pub source: String,
+    /// The line itself; already on the user's screen when they ask.
+    pub message: String,
+}
+
+/// The device facts a bundle may carry, as the UI submits them.
+#[derive(Debug, Clone, Default, Deserialize)]
+#[serde(rename_all = "camelCase")]
+pub struct DeviceReportRequest {
+    /// The selected serial; registered as a secret before export.
+    #[serde(default)]
+    pub serial: String,
+    /// `ro.build.version.release`.
+    #[serde(default)]
+    pub android_release: Option<String>,
+    /// `ro.build.version.sdk`.
+    #[serde(default)]
+    pub sdk: Option<String>,
+    /// `ro.product.cpu.abi`.
+    #[serde(default)]
+    pub abi: Option<String>,
+    /// `getenforce`.
+    #[serde(default)]
+    pub selinux: Option<String>,
+    /// Server lifecycle state.
+    #[serde(default)]
+    pub server_state: Option<String>,
+    /// The version the device reports.
+    #[serde(default)]
+    pub server_version: Option<String>,
+    /// The version the desktop CLI reports.
+    #[serde(default)]
+    pub cli_version: Option<String>,
+    /// Whether the two versions agree.
+    #[serde(default)]
+    pub version_match: Option<bool>,
+}
+
+impl DeviceReportRequest {
+    fn into_report(self) -> DeviceReport {
+        DeviceReport {
+            serial: self.serial,
+            android_release: self.android_release,
+            sdk: self.sdk,
+            abi: self.abi,
+            selinux: self.selinux,
+            server_state: self.server_state,
+            server_version: self.server_version,
+            cli_version: self.cli_version,
+            version_match: self.version_match,
+        }
+    }
+}
+
+/// `diagnostics_bundle`: what to collect, and where to write it.
+#[derive(Debug, Clone, Deserialize)]
+#[serde(rename_all = "camelCase")]
+pub struct BundleCommandRequest {
+    /// Destination archive; a missing `.zip` suffix is appended.
+    pub destination: String,
+    /// Device snapshot, when a device was selected.
+    #[serde(default)]
+    pub device: Option<DeviceReportRequest>,
+    /// Device-side `frida-server` tail, collected by the caller.
+    #[serde(default)]
+    pub server_log: String,
+    /// Filtered logcat extract, collected by the caller.
+    #[serde(default)]
+    pub logcat: String,
+}
+
+impl BundleCommandRequest {
+    /// Converts onto the writer's request, with this build's version.
+    ///
+    /// # Errors
+    ///
+    /// [`crate::error::ErrorCode::ParamsInvalid`] when the destination is blank.
+    pub fn into_request(self) -> Result<crate::core::diagnostics::BundleRequest, AppError> {
+        let destination = super::required(&self.destination, "destination")?;
+
+        let mut request = crate::core::diagnostics::BundleRequest::new(
+            PathBuf::from(destination),
+            env!("CARGO_PKG_VERSION"),
+        );
+        request.device = self.device.map(DeviceReportRequest::into_report);
+        request.server_log = self.server_log;
+        request.logcat = self.logcat;
+
+        Ok(request)
+    }
+}
+
+/// `log_list`: retained application log lines.
+#[derive(Debug, Clone, Deserialize)]
+#[serde(rename_all = "camelCase")]
+pub struct LogListRequest {
+    /// Return only lines with a greater sequence.
+    #[serde(default)]
+    pub after_seq: Option<u64>,
+}
+
+/// The response of `script_import`.
+///
+/// The core value is internal to the store, so it gets a serialisable twin rather
+/// than a `Serialize` derive it does not need.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize)]
+#[serde(rename_all = "camelCase")]
+pub struct ImportedScriptDto {
+    /// File name the source came from.
+    pub name: String,
+    /// Decoded UTF-8 source.
+    pub source: String,
+    /// Size of the decoded source in bytes.
+    pub size_bytes: usize,
+    /// Origin marker stored with the script.
+    pub origin: String,
+}
+
+impl From<ImportedScript> for ImportedScriptDto {
+    fn from(script: ImportedScript) -> Self {
+        Self {
+            name: script.name,
+            source: script.source,
+            size_bytes: script.size_bytes,
+            origin: script.origin,
+        }
+    }
+}
+
+/// `script_local_save`: the editable half of a stored script.
+///
+/// Re-exported rather than redefined: the field list lives with the store that
+/// validates it, and a second declaration would drift.
+pub type ScriptSaveCommand = ScriptSaveRequest;
+
+fn non_empty(value: Option<String>) -> Option<String> {
+    value
+        .map(|value| value.trim().to_owned())
+        .filter(|value| !value.is_empty())
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use crate::error::ErrorCode;
+    use serde_json::{json, Value};
+
+    fn decode<T: serde::de::DeserializeOwned>(raw: Value) -> T {
+        serde_json::from_value(raw).expect("the request decodes")
+    }
+
+    #[test]
+    fn requests_accept_camel_case_and_default_their_optionals() {
+        let request: SessionStartRequest = decode(json!({
+            "serial": "R58M1234AB",
+            "mode": "attach",
+            "targetKind": "package",
+            "target": "com.example.app",
+            "scriptSource": "Java.perform(function () {});",
+        }));
+
+        assert_eq!(request.mode, InjectMode::Attach);
+        assert_eq!(request.target_kind, TargetKind::Package);
+        assert!(request.script_name.is_empty());
+        assert!(request.values.is_empty());
+
+        let saved: ScriptSaveCommand = decode(json!({"name": "hook", "source": "x"}));
+        assert_eq!(saved.name, "hook");
+        assert!(saved.tags.is_empty());
+    }
+
+    #[test]
+    fn a_device_apps_request_defaults_to_third_party_only() {
+        let request: DeviceAppsRequest = decode(json!({"serial": "R58M1234AB"}));
+
+        assert!(!request.include_system);
+    }
+
+    #[test]
+    fn a_session_request_validates_its_boundary_fields() {
+        let blank = SessionStartRequest {
+            serial: "  ".to_owned(),
+            mode: InjectMode::Attach,
+            target_kind: TargetKind::Name,
+            target: "demo".to_owned(),
+            script_name: String::new(),
+            script_source: "x".to_owned(),
+            values: ParamValues::new(),
+        };
+        assert_eq!(
+            blank.into_request().expect_err("blank serial").code,
+            ErrorCode::ParamsInvalid
+        );
+
+        let request = SessionStartRequest {
+            serial: "R58M1234AB".to_owned(),
+            mode: InjectMode::Spawn,
+            target_kind: TargetKind::Package,
+            target: "com.example.app".to_owned(),
+            script_name: "  ".to_owned(),
+            script_source: "Java.perform(function () {});".to_owned(),
+            values: ParamValues::from([("pkg".to_owned(), json!("com.example.app"))]),
+        }
+        .into_request()
+        .expect("a complete request converts");
+
+        assert_eq!(request.mode, InjectMode::Spawn);
+        assert_eq!(request.target_kind, TargetKind::Package);
+        assert_eq!(request.values.len(), 1);
+    }
+
+    #[test]
+    fn a_preflight_request_converts_and_refuses_an_unknown_target_kind() {
+        let context: PreflightContext = decode::<PreflightRequest>(json!({
+            "serial": "R58M1234AB",
+            "mode": "spawn",
+            "target": {"kind": "package", "value": "com.example.app"},
+            "serverPath": "/data/local/tmp/frida-server",
+        }))
+        .into_context()
+        .expect("a complete context converts");
+
+        assert_eq!(context.serial, "R58M1234AB");
+        assert_eq!(context.mode, InjectionMode::Spawn);
+        assert_eq!(
+            context.target.as_ref().map(|target| target.value.as_str()),
+            Some("com.example.app")
+        );
+        assert_eq!(
+            context.server_path.as_deref(),
+            Some("/data/local/tmp/frida-server")
+        );
+
+        let error = decode::<PreflightRequest>(json!({
+            "serial": "R58M1234AB",
+            "target": {"kind": "thread", "value": "main"},
+        }))
+        .into_context()
+        .expect_err("an unknown kind is a boundary failure");
+        assert_eq!(error.code, ErrorCode::ParamsInvalid);
+    }
+
+    #[test]
+    fn a_bundle_request_reports_this_build_and_carries_the_device_snapshot() {
+        let request: crate::core::diagnostics::BundleRequest =
+            decode::<BundleCommandRequest>(json!({
+                "destination": "/tmp/bundle",
+                "device": {"serial": "R58M1234AB", "abi": "arm64-v8a", "versionMatch": true},
+                "serverLog": "tail",
+            }))
+            .into_request()
+            .expect("a destination is enough");
+
+        assert_eq!(request.app_version, env!("CARGO_PKG_VERSION"));
+        assert_eq!(request.server_log, "tail");
+        assert!(request.logcat.is_empty());
+        let device = request.device.expect("the snapshot is carried");
+        assert_eq!(device.abi.as_deref(), Some("arm64-v8a"));
+        assert_eq!(device.version_match, Some(true));
+    }
+
+    #[test]
+    fn an_imported_script_serialises_in_camel_case() {
+        let dto = ImportedScriptDto::from(ImportedScript {
+            name: "hook.js".to_owned(),
+            source: "Java.perform(function () {});".to_owned(),
+            size_bytes: 28,
+            origin: "imported".to_owned(),
+        });
+
+        let encoded = serde_json::to_value(&dto).expect("the DTO serialises");
+        assert_eq!(encoded["sizeBytes"], json!(28));
+        assert_eq!(encoded["origin"], json!("imported"));
+    }
+
+    #[test]
+    fn a_codeshare_search_defaults_to_the_first_page() {
+        let request: CodeshareSearchRequest = decode(json!({}));
+
+        assert_eq!(request.page, 1);
+        assert!(request.query.is_empty());
+    }
+}

@@ -260,7 +260,7 @@ impl LogBuffer {
 /// permissions.
 pub struct Diagnostics {
     platform: Arc<dyn Platform>,
-    logs: LogBuffer,
+    logs: Arc<LogBuffer>,
 }
 
 impl fmt::Debug for Diagnostics {
@@ -276,7 +276,16 @@ impl Diagnostics {
     /// Creates the service and registers the host directories it will scrub.
     #[must_use]
     pub fn new(platform: Arc<dyn Platform>, sink: Arc<dyn EventSink>) -> Self {
-        let logs = LogBuffer::new(sink);
+        Self::with_logs(platform, Arc::new(LogBuffer::new(sink)))
+    }
+
+    /// Adopts a buffer the caller already shares.
+    ///
+    /// The Tauri shell needs one ring for three readers: the modules that write
+    /// lines, the `app:log` bridge that routes them here, and `log_list`. Sharing
+    /// the `Arc` keeps that one ring, one redaction pass, and one sequence space.
+    #[must_use]
+    pub fn with_logs(platform: Arc<dyn Platform>, logs: Arc<LogBuffer>) -> Self {
         logs.set_secrets(base_secrets(platform.as_ref()));
 
         Self { platform, logs }
@@ -285,7 +294,7 @@ impl Diagnostics {
     /// The bounded application log.
     #[must_use]
     pub fn logs(&self) -> &LogBuffer {
-        &self.logs
+        self.logs.as_ref()
     }
 
     /// Registers one more value — the active serial, a chosen tool path — that

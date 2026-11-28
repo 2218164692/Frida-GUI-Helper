@@ -9,6 +9,7 @@
 
 use std::path::{Path, PathBuf};
 use std::process::{Child, Command};
+use std::sync::Arc;
 
 use crate::error::AppError;
 
@@ -105,6 +106,16 @@ pub trait Platform: Send + Sync {
 #[must_use]
 pub fn native() -> &'static dyn Platform {
     &NATIVE
+}
+
+/// The host adapter as a handle the shell can own.
+///
+/// [`native`] hands out a borrowed singleton, which is right for a core module
+/// that only reads it. The Tauri shell stores every collaborator in state, so it
+/// needs an `Arc`; this is the one place that conversion happens.
+#[must_use]
+pub fn native_shared() -> Arc<dyn Platform> {
+    Arc::new(NATIVE)
 }
 
 #[cfg(windows)]

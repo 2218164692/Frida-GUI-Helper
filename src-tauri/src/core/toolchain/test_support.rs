@@ -16,7 +16,7 @@ use crate::events::{EventSink, RecordingEventSink};
 use crate::platform::fake::{FakePlatform, ProbeResponse};
 use crate::platform::Platform;
 
-use super::archive::test_support::{sha256_of, write_zip};
+pub(crate) use super::archive::test_support::{sha256_of, write_zip};
 
 /// What `adb version` prints on a real host.
 pub(crate) const ADB_OUTPUT: &str = "Android Debug Bridge version 1.0.41";

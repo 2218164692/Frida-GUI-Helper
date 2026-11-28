@@ -49,7 +49,7 @@ mod managed;
 mod progress;
 mod server;
 #[cfg(test)]
-mod test_support;
+pub(crate) mod test_support;
 #[cfg(test)]
 mod tests;
 mod transport;
@@ -113,6 +113,19 @@ impl Tool {
         match self {
             Self::Adb => &["version"],
             Self::Frida | Self::FridaPs => &["--version"],
+        }
+    }
+
+    /// Reads a tool name back, for a command that carries one from the UI.
+    ///
+    /// Only the two tools a user can override are accepted: `frida-ps` is
+    /// resolved beside the CLI and is never named on its own.
+    #[must_use]
+    pub fn parse(value: &str) -> Option<Self> {
+        match value.trim() {
+            "adb" => Some(Self::Adb),
+            "frida" => Some(Self::Frida),
+            _ => None,
         }
     }
 }

@@ -13,7 +13,7 @@ use sha2::{Digest, Sha256};
 
 use super::exec::{CommandExecutor, CommandOutput, CommandSpec, ExecutorFuture};
 use super::{Adb, Timing};
-use crate::core::toolchain::{Abi, Toolchain, ToolchainConfig};
+use crate::core::toolchain::{Abi, ServerCache, Toolchain, ToolchainConfig};
 use crate::error::{AppError, ErrorCode};
 use crate::events::{EventSink, RecordingEventSink};
 use crate::platform::fake::{FakePlatform, ProbeResponse};
@@ -263,36 +263,43 @@ impl Harness {
     /// re-verifies the stored digest and reuses the artifact, so no download and
     /// no remote digest are needed.
     pub(crate) fn seed_server_artifact(&self, version: &str, abi: Abi) -> PathBuf {
-        let path = self
-            .toolchain
-            .server()
-            .path_for(version, abi)
-            .expect("the cache reports a path");
-        let directory = path.parent().expect("the artifact directory");
-        std::fs::create_dir_all(directory).expect("the cache directory is created");
-
-        let binary = format!("frida-server {version} {}\n", abi.as_str());
-        std::fs::write(&path, binary.as_bytes()).expect("the artifact is written");
-
-        let digest = sha256_hex(binary.as_bytes());
-        let meta = serde_json::json!({
-            "version": version,
-            "abi": abi.as_str(),
-            "sha256": digest,
-            "assetSha256": digest,
-            "size": binary.len(),
-            "source": format!("https://mirror.example/frida/{version}/frida-server-{}-{}.xz", version, abi.as_str()),
-            "asset": format!("frida-server-{}-{}.xz", version, abi.as_str()),
-            "fetchedAt": "2025-01-01T00:00:00Z",
-        });
-        std::fs::write(
-            directory.join("meta.json"),
-            serde_json::to_vec(&meta).expect("the metadata serialises"),
-        )
-        .expect("the metadata is written");
-
-        path
+        seed_server_artifact(&self.toolchain.server(), version, abi)
     }
+}
+
+/// Writes a verified single-ABI server artifact into `cache`.
+///
+/// Free-standing so a suite that builds its own `AppState` — the IPC command
+/// tests — can seed the same cache the command reads, without borrowing this
+/// harness's platform.
+pub(crate) fn seed_server_artifact(cache: &ServerCache, version: &str, abi: Abi) -> PathBuf {
+    let path = cache
+        .path_for(version, abi)
+        .expect("the cache reports a path");
+    let directory = path.parent().expect("the artifact directory");
+    std::fs::create_dir_all(directory).expect("the cache directory is created");
+
+    let binary = format!("frida-server {version} {}\n", abi.as_str());
+    std::fs::write(&path, binary.as_bytes()).expect("the artifact is written");
+
+    let digest = sha256_hex(binary.as_bytes());
+    let meta = serde_json::json!({
+        "version": version,
+        "abi": abi.as_str(),
+        "sha256": digest,
+        "assetSha256": digest,
+        "size": binary.len(),
+        "source": format!("https://mirror.example/frida/{version}/frida-server-{}-{}.xz", version, abi.as_str()),
+        "asset": format!("frida-server-{}-{}.xz", version, abi.as_str()),
+        "fetchedAt": "2025-01-01T00:00:00Z",
+    });
+    std::fs::write(
+        directory.join("meta.json"),
+        serde_json::to_vec(&meta).expect("the metadata serialises"),
+    )
+    .expect("the metadata is written");
+
+    path
 }
 
 /// Lower-case hex SHA-256 of `bytes`.

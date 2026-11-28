@@ -12,13 +12,13 @@
 use std::time::{Duration, SystemTime};
 
 use chrono::{SecondsFormat, Utc};
-use serde::Serialize;
+use serde::{Deserialize, Serialize};
 
 use crate::core::script_params::ParamValues;
 use crate::events::{LogLevel, LogStream, SessionState};
 
 /// How a session targets the device.
-#[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize)]
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
 #[serde(rename_all = "snake_case")]
 pub enum InjectMode {
     /// Attach to something already running.
@@ -28,7 +28,7 @@ pub enum InjectMode {
 }
 
 /// What kind of thing [`StartRequest::target`] names.
-#[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize)]
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
 #[serde(rename_all = "snake_case")]
 pub enum TargetKind {
     /// A numeric process id, attach only.

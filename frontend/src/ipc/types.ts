@@ -3,7 +3,17 @@
  *
  * One type per wire payload, field-for-field, camelCase. When a Rust DTO moves,
  * this file moves with it in the same commit (docs/ARCHITECTURE.md §6.1).
+ *
+ * Two rules keep the mirror honest:
+ * - a field the Rust side always sends (even as `null`) is non-optional here, so
+ *   the compiler — not a runtime guard — catches a missed case;
+ * - a field the Rust side omits when unknown (`#[serde(skip_serializing_if)]`) is
+ *   `?` here, and must be treated as absent, never as `null`.
  */
+
+/* -------------------------------------------------------------------------- */
+/* Shell                                                                      */
+/* -------------------------------------------------------------------------- */
 
 /** Mirrors `commands::health::AppInfo` — the shell identity and pinned versions. */
 export interface AppInfo {
@@ -29,6 +39,10 @@ export interface AppInfoHandshake {
   /** Present when a Tauri host answered with an error and the mock took over. */
   fallbackReason?: string;
 }
+
+/* -------------------------------------------------------------------------- */
+/* Errors                                                                     */
+/* -------------------------------------------------------------------------- */
 
 /**
  * Mirrors `error::ErrorCode` — the stable classification codes from
@@ -94,12 +108,12 @@ export interface AppError {
   retryable: boolean;
 }
 
-/** Mirrors `events::EventName` — additive-only, `seq`/`at` are always present. */
-export type EventName =
-  | "app:log"
-  | "session:updated"
-  | "session:log"
-  | "runtime:progress";
+/* -------------------------------------------------------------------------- */
+/* Events (docs/ARCHITECTURE.md §6.4)                                         */
+/* -------------------------------------------------------------------------- */
+
+/** Mirrors `events::EventName` — additive-only. */
+export type EventName = "app:log" | "session:updated" | "session:log" | "runtime:progress";
 
 /** Mirrors `events::LogLevel`. */
 export type LogLevel = "debug" | "info" | "warn" | "error";
@@ -112,3 +126,715 @@ export type SessionState = "starting" | "running" | "stopping" | "exited" | "fai
 
 /** Mirrors `events::RuntimePhase`. */
 export type RuntimePhase = "resolve" | "download" | "verify" | "install" | "done" | "failed";
+
+/**
+ * The two fixed envelope fields every event carries.
+ *
+ * `seq` is monotonic per process and orders every event; `at` is RFC 3339 in UTC
+ * with millisecond precision.
+ */
+export interface EventEnvelope {
+  seq: number;
+  at: string;
+}
+
+/** `app:log` — one application, ADB, or CLI line, already redacted. */
+export interface AppLogEvent extends EventEnvelope {
+  level: LogLevel;
+  source: string;
+  message: string;
+  /** Present when the line matched a diagnostic rule. */
+  finding?: DiagnosticFinding;
+}
+
+/** `session:updated` — the session DTO, flattened into the envelope. */
+export interface SessionUpdatedEvent extends SessionInfo, EventEnvelope {}
+
+/** `session:log` — one session line, with the session's own sequence. */
+export interface SessionLogEvent extends EventEnvelope {
+  sessionId: string;
+  /** Per-session line number, identical to the retained history entry's. */
+  sequence?: number;
+  stream: LogStream;
+  level: LogLevel;
+  message: string;
+}
+
+/** `runtime:progress` — a tool or server download resolving, verifying, or installing. */
+export interface RuntimeProgressEvent extends EventEnvelope {
+  jobId: string;
+  phase: RuntimePhase;
+  stage: string;
+  version?: string;
+  asset?: string;
+  abi?: string;
+  downloadedBytes: number;
+  totalBytes?: number;
+  percent?: number;
+  message?: string;
+}
+
+/* -------------------------------------------------------------------------- */
+/* Toolchain (§5)                                                             */
+/* -------------------------------------------------------------------------- */
+
+/** Mirrors `toolchain::Tool`. */
+export type Tool = "adb" | "frida" | "frida_ps";
+
+/** Mirrors `toolchain::ToolSource` — where a binding came from. */
+export type ToolSource = "custom" | "path" | "venv" | "conda" | "pipx" | "managed";
+
+/** Mirrors `toolchain::ProbeFailure` — why one candidate was rejected. */
+export type ProbeFailure =
+  | { kind: "not_found" }
+  | { kind: "not_executable" }
+  | { kind: "probe_failed"; detail: string }
+  | { kind: "no_version"; detail: string };
+
+/** Mirrors `toolchain::ProbeAttempt`. */
+export interface ProbeAttempt {
+  source: ToolSource;
+  path: string | null;
+  failure: ProbeFailure;
+}
+
+/** Mirrors `toolchain::ToolBinding`. */
+export interface ToolBinding {
+  tool: Tool;
+  path: string;
+  version: string;
+  source: ToolSource;
+}
+
+/** Mirrors `toolchain::ToolState` — one tool's outcome plus the probes behind it. */
+export interface ToolState {
+  tool: Tool;
+  binding: ToolBinding | null;
+  error: AppError | null;
+  attempts: ProbeAttempt[];
+}
+
+/** Mirrors `toolchain::ToolchainSnapshot`. */
+export interface ToolchainSnapshot {
+  tools: ToolState[];
+  managedEnabled: boolean;
+  managedDir: string | null;
+  capturedAt: string;
+}
+
+/** `toolchain_set_override` request. */
+export interface ToolchainSetOverrideRequest {
+  tool: string;
+  /** Absolute executable path, or `null` to return to the resolution ladder. */
+  path?: string | null;
+}
+
+/** `toolchain_prepare` request. */
+export interface ToolchainPrepareRequest {
+  tool: string;
+  version?: string | null;
+  url?: string | null;
+  digest?: string | null;
+}
+
+/** Mirrors `toolchain::ServerArtifact` — one verified, installed server binary. */
+export interface ServerArtifact {
+  path: string;
+  version: string;
+  abi: string;
+  /** SHA-256 of the installed executable, re-verified on every cache hit. */
+  sha256: string;
+  size: number;
+  source: string;
+  fromCache: boolean;
+}
+
+/** `server_ensure` request. */
+export interface ServerEnsureRequest {
+  /** Device ABI, either spelling: `arm64-v8a` or `android-arm64`. */
+  abi: string;
+  version?: string | null;
+  digest?: string | null;
+  url?: string | null;
+}
+
+/* -------------------------------------------------------------------------- */
+/* Devices and `frida-server`                                                 */
+/* -------------------------------------------------------------------------- */
+
+/** Mirrors `adb::Device`. */
+export interface Device {
+  serial: string;
+  state: string;
+  model: string | null;
+  product: string | null;
+  transportId: string | null;
+  isAuthorized: boolean;
+}
+
+/** Mirrors `adb::AppEntry` — one application installed on the device. */
+export interface AppEntry {
+  package: string;
+  path: string | null;
+  name: string;
+  system: boolean;
+}
+
+/** Mirrors `adb::ProcessInfo`. */
+export interface ProcessInfo {
+  pid: number;
+  user: string | null;
+  name: string;
+  package: string | null;
+}
+
+/** Mirrors `adb::ServerState`. */
+export type ServerState = "running" | "stopped" | "mismatch" | "degraded" | "unavailable";
+
+/** Mirrors `adb::ServerStatus`. */
+export interface ServerStatus {
+  state: ServerState;
+  pid: string | null;
+  path: string | null;
+  serverVersion: string | null;
+  cliVersion: string | null;
+  versionMatch: boolean;
+  error: string | null;
+}
+
+/** Mirrors `adb::ServerStop`. */
+export interface ServerStop {
+  wasRunning: boolean;
+  detail: string;
+}
+
+/** `device_apps` request. */
+export interface DeviceAppsRequest {
+  serial: string;
+  includeSystem?: boolean;
+}
+
+/** `device_processes` request. */
+export interface DeviceProcessesRequest {
+  serial: string;
+}
+
+/** `server_status` request. */
+export interface ServerStatusRequest {
+  serial: string;
+  remotePath?: string | null;
+}
+
+/** `server_start` request. */
+export interface ServerStartRequest {
+  serial: string;
+  localPath?: string | null;
+  remotePath?: string | null;
+  forceRestart?: boolean;
+}
+
+/** `server_stop` request. */
+export interface ServerStopRequest {
+  serial: string;
+}
+
+/* -------------------------------------------------------------------------- */
+/* Sessions                                                                   */
+/* -------------------------------------------------------------------------- */
+
+/** Mirrors `frida::InjectMode`. */
+export type InjectMode = "attach" | "spawn";
+
+/** Mirrors `frida::TargetKind`. */
+export type SessionTargetKind = "pid" | "package" | "name";
+
+/** Mirrors `frida::ExitReason`. */
+export type ExitReason = "stopped" | "cancelled" | "completed" | "failed";
+
+/**
+ * Mirrors `frida::SessionInfo`.
+ *
+ * The optional fields are omitted by the Rust side while they are unknown: a
+ * running session genuinely has no end time, exit code, or error.
+ */
+export interface SessionInfo {
+  sessionId: string;
+  serial: string;
+  mode: InjectMode;
+  targetKind: SessionTargetKind;
+  target: string;
+  scriptName: string;
+  state: SessionState;
+  startedAt: string;
+  endedAt?: string;
+  durationMs: number;
+  exitReason?: ExitReason;
+  exitCode?: number;
+  error?: string;
+  logCount: number;
+}
+
+/** Mirrors `frida::SessionLogEntry`. */
+export interface SessionLogEntry {
+  sessionId: string;
+  sequence: number;
+  timestamp: string;
+  stream: LogStream;
+  level: LogLevel;
+  message: string;
+}
+
+/** `session_start` request. */
+export interface SessionStartRequest {
+  serial: string;
+  mode: InjectMode;
+  targetKind: SessionTargetKind;
+  target: string;
+  scriptName?: string;
+  scriptSource: string;
+  /** `@frida-gui` values, keyed by parameter name. */
+  values?: Record<string, unknown>;
+}
+
+/** `session_stop` and `session_restart` request. */
+export interface SessionIdRequest {
+  sessionId: string;
+}
+
+/** `session_logs` request. */
+export interface SessionLogsRequest {
+  sessionId: string;
+  afterSeq?: number | null;
+}
+
+/* -------------------------------------------------------------------------- */
+/* Pre-flight                                                                 */
+/* -------------------------------------------------------------------------- */
+
+/** Mirrors `preflight::CheckId`. */
+export type PreflightCheckId =
+  | "device"
+  | "root"
+  | "abi"
+  | "cli"
+  | "server-binary"
+  | "server"
+  | "target";
+
+/** Mirrors `preflight::CheckStatus`. */
+export type CheckStatus = "pass" | "fail";
+
+/** Mirrors `preflight::PreflightCheck`. */
+export interface PreflightCheck {
+  id: PreflightCheckId;
+  label: string;
+  status: CheckStatus;
+  message: string;
+  action: string | null;
+}
+
+/** Mirrors `preflight::PreflightReport`. */
+export interface PreflightReport {
+  ready: boolean;
+  deviceSerial: string;
+  abi: string | null;
+  cliVersion: string | null;
+  serverVersion: string | null;
+  serverPath: string | null;
+  targetAvailable: boolean;
+  checkedAt: string;
+  checks: PreflightCheck[];
+}
+
+/** The attach target, as the form submits it. */
+export interface TargetRequest {
+  kind: "pid" | "package" | "name";
+  value: string;
+}
+
+/** `preflight_run` request — also the `context` of a repair. */
+export interface PreflightRequest {
+  serial: string;
+  mode?: "attach" | "spawn" | null;
+  target?: TargetRequest | null;
+  serverPath?: string | null;
+  serverDigest?: string | null;
+}
+
+/** `preflight_repair` request. */
+export interface PreflightRepairRequest {
+  checkId: string;
+  context: PreflightRequest;
+}
+
+/* -------------------------------------------------------------------------- */
+/* Scripts                                                                    */
+/* -------------------------------------------------------------------------- */
+
+/** Mirrors `script_params::ParameterType`. */
+export type ParameterType = "string" | "number" | "boolean" | "select";
+
+/**
+ * Mirrors `script_params::Parameter`.
+ *
+ * `hasDefault` is what tells a declared `false`, `0`, or `""` apart from an
+ * omitted default, so a form never invents one.
+ */
+export interface ScriptParameter {
+  name: string;
+  label: string;
+  description?: string;
+  placeholder?: string;
+  type: ParameterType;
+  required: boolean;
+  default?: unknown;
+  hasDefault: boolean;
+  options?: string[];
+}
+
+/** Mirrors `script_params::ParameterSchema` (`Metadata`). */
+export interface ParameterSchema {
+  name: string;
+  description: string;
+  parameters: ScriptParameter[];
+}
+
+/** `script_parse` request. */
+export interface ScriptParseRequest {
+  source: string;
+}
+
+/** Mirrors `storage::LocalScript`. */
+export interface LocalScript {
+  id: string;
+  name: string;
+  description: string;
+  tags: string[];
+  favorite: boolean;
+  source: string;
+  origin: string;
+  createdAt: string;
+  updatedAt: string;
+  lastUsedAt: string;
+}
+
+/**
+ * Mirrors `storage::ScriptSaveRequest`.
+ *
+ * Every field carries `#[serde(default)]` on the Rust side, so the wire accepts
+ * a partial record and the store fills the rest — hence the optional markers.
+ */
+export interface ScriptSaveRequest {
+  id?: string;
+  name?: string;
+  description?: string;
+  tags?: string[];
+  favorite?: boolean;
+  source?: string;
+  origin?: string;
+}
+
+/** Mirrors `commands::dto::ImportedScriptDto`. */
+export interface ImportedScript {
+  name: string;
+  source: string;
+  sizeBytes: number;
+  origin: string;
+}
+
+/** `script_import` request. */
+export interface ScriptImportRequest {
+  path: string;
+}
+
+/** `script_local_delete`, `script_local_record_run`, `profile_*`: one record by id. */
+export interface RecordIdRequest {
+  id: string;
+}
+
+/* -------------------------------------------------------------------------- */
+/* Profiles                                                                   */
+/* -------------------------------------------------------------------------- */
+
+/** Mirrors `storage::Profile`. */
+export interface Profile {
+  id: string;
+  name: string;
+  deviceSerial: string;
+  packageName: string;
+  target: string;
+  mode: string;
+  targetKind: string;
+  scriptName: string;
+  scriptSource: string;
+  scriptID: string;
+  variables: Record<string, string>;
+  serverPath: string;
+  createdAt: string;
+  updatedAt: string;
+  lastRunAt: string;
+}
+
+/** Mirrors `storage::ProfileSaveRequest`. */
+export interface ProfileSaveRequest {
+  id?: string;
+  name?: string;
+  deviceSerial?: string;
+  packageName?: string;
+  target?: string;
+  mode?: string;
+  targetKind?: string;
+  scriptName?: string;
+  scriptSource?: string;
+  scriptID?: string;
+  variables?: Record<string, string>;
+  serverPath?: string;
+}
+
+/* -------------------------------------------------------------------------- */
+/* Settings                                                                   */
+/* -------------------------------------------------------------------------- */
+
+/** Mirrors `storage::Theme`. */
+export type Theme = "dark" | "light" | "system";
+
+/** Mirrors `storage::ToolchainSettings`. */
+export interface ToolchainSettings {
+  adbOverride?: string;
+  fridaOverride?: string;
+}
+
+/** Mirrors `storage::Settings`. */
+export interface Settings {
+  toolchain: ToolchainSettings;
+  managedDir: string;
+  mirrorBaseUrl: string;
+  proxyUrl: string;
+  theme: Theme;
+  terminalHeight: number;
+  autoPreflightBeforeInject: boolean;
+}
+
+/* -------------------------------------------------------------------------- */
+/* CodeShare                                                                  */
+/* -------------------------------------------------------------------------- */
+
+/** Mirrors `codeshare::ResultSource`. */
+export type ResultSource = "online" | "cache";
+
+/** Mirrors `storage::TrustState`. */
+export type TrustState = "new" | "trusted" | "changed";
+
+/** Mirrors `codeshare::ProjectSummary`. */
+export interface ProjectSummary {
+  reference: string;
+  name: string;
+  description: string;
+  owner: string;
+  slug: string;
+  likes: number;
+  views: string;
+  url: string;
+}
+
+/** Mirrors `codeshare::SearchResult`. */
+export interface SearchResult {
+  items: ProjectSummary[];
+  query: string;
+  page: number;
+  totalPages: number;
+  source: ResultSource;
+  cachedAt: string | null;
+  warning: string | null;
+}
+
+/** Mirrors `codeshare::SharedProject`. */
+export interface SharedProject {
+  reference: string;
+  id: string;
+  name: string;
+  description: string;
+  owner: string;
+  slug: string;
+  fridaVersion: string;
+  likes: number;
+  source: string;
+  fingerprint: string;
+  trustState: TrustState;
+  url: string;
+  origin: ResultSource;
+  cachedAt: string | null;
+  warning: string | null;
+}
+
+/** `codeshare_search` request. */
+export interface CodeshareSearchRequest {
+  query?: string;
+  page?: number;
+}
+
+/** `codeshare_project` request. */
+export interface CodeshareProjectRequest {
+  reference: string;
+}
+
+/** `codeshare_trust` request. */
+export interface CodeshareTrustRequest {
+  reference: string;
+  fingerprint: string;
+}
+
+/* -------------------------------------------------------------------------- */
+/* Diagnostics and logs                                                       */
+/* -------------------------------------------------------------------------- */
+
+/** Mirrors `diagnostics::DiagnosticCode`. */
+export type DiagnosticCode =
+  | "spawn-timeout"
+  | "gadget-required"
+  | "early-end-of-stream"
+  | "permission-denied"
+  | "version-mismatch"
+  | "attach-target-missing"
+  | "device-unavailable"
+  | "port-busy"
+  | "script-error";
+
+/** Mirrors `diagnostics::DiagnosticFinding`. */
+export interface DiagnosticFinding {
+  code: DiagnosticCode;
+  title: string;
+  reason: string;
+  action: string;
+  recovery: RecoveryAction;
+  recoverable: boolean;
+}
+
+/** Mirrors `diagnostics::LogEntry` — one retained application log line. */
+export interface LogEntry {
+  seq: number;
+  timestamp: string;
+  level: LogLevel;
+  source: string;
+  message: string;
+  finding?: DiagnosticFinding;
+}
+
+/**
+ * The device facts a bundle may carry.
+ *
+ * Mirrors `dto::DeviceReportRequest`, whose every field is `#[serde(default)]`:
+ * a bundle without a device snapshot sends no `device` at all, and one with a
+ * partial snapshot sends only what it knows.
+ */
+export interface DeviceReport {
+  serial?: string;
+  androidRelease?: string | null;
+  sdk?: string | null;
+  abi?: string | null;
+  selinux?: string | null;
+  serverState?: string | null;
+  serverVersion?: string | null;
+  cliVersion?: string | null;
+  versionMatch?: boolean | null;
+}
+
+/** `diagnostics_bundle` request. */
+export interface BundleRequest {
+  destination: string;
+  device?: DeviceReport | null;
+  serverLog?: string;
+  logcat?: string;
+}
+
+/** Mirrors `diagnostics::BundleOutcome`. */
+export interface BundleOutcome {
+  path: string;
+  sizeBytes: number;
+  redactions: number;
+}
+
+/** `diagnostics_classify` request. */
+export interface ClassifyRequest {
+  source?: string;
+  message: string;
+}
+
+/** `log_list` request. */
+export interface LogListRequest {
+  afterSeq?: number | null;
+}
+
+/* -------------------------------------------------------------------------- */
+/* Command map                                                                */
+/* -------------------------------------------------------------------------- */
+
+/**
+ * The IPC surface, mirroring the registration order in `src-tauri/src/lib.rs`.
+ *
+ * Every entry is `request → response`; `null` means "no argument"/"no payload",
+ * which is what Tauri's `()` maps to on the wire. Keeping the map here means a
+ * store's `invoke<T>` gets its response type from one place.
+ */
+export interface Commands {
+  get_app_info: { request: null; response: AppInfo };
+
+  toolchain_snapshot: { request: null; response: ToolchainSnapshot };
+  toolchain_set_override: {
+    request: ToolchainSetOverrideRequest;
+    response: ToolchainSnapshot;
+  };
+  toolchain_prepare: { request: ToolchainPrepareRequest; response: ToolchainSnapshot };
+  server_ensure: { request: ServerEnsureRequest; response: ServerArtifact };
+
+  device_list: { request: null; response: Device[] };
+  device_apps: { request: DeviceAppsRequest; response: AppEntry[] };
+  device_processes: { request: DeviceProcessesRequest; response: ProcessInfo[] };
+  server_status: { request: ServerStatusRequest; response: ServerStatus };
+  server_start: { request: ServerStartRequest; response: ServerStatus };
+  server_stop: { request: ServerStopRequest; response: ServerStop };
+
+  session_start: { request: SessionStartRequest; response: SessionInfo };
+  session_stop: { request: SessionIdRequest; response: SessionInfo };
+  session_restart: { request: SessionIdRequest; response: SessionInfo };
+  session_list: { request: null; response: SessionInfo[] };
+  session_logs: { request: SessionLogsRequest; response: SessionLogEntry[] };
+
+  preflight_run: { request: PreflightRequest; response: PreflightReport };
+  preflight_repair: { request: PreflightRepairRequest; response: PreflightReport };
+
+  script_parse: { request: ScriptParseRequest; response: ParameterSchema | null };
+  script_local_list: { request: null; response: LocalScript[] };
+  script_local_save: { request: ScriptSaveRequest; response: LocalScript };
+  script_local_delete: { request: RecordIdRequest; response: null };
+  script_local_record_run: { request: RecordIdRequest; response: null };
+  script_import: { request: ScriptImportRequest; response: ImportedScript };
+
+  profile_list: { request: null; response: Profile[] };
+  profile_get: { request: RecordIdRequest; response: Profile };
+  profile_save: { request: ProfileSaveRequest; response: Profile };
+  profile_delete: { request: RecordIdRequest; response: null };
+  profile_last: { request: null; response: Profile | null };
+  profile_mark_run: { request: RecordIdRequest; response: Profile };
+
+  settings_get: { request: null; response: Settings };
+  settings_save: { request: Settings; response: Settings };
+
+  codeshare_search: { request: CodeshareSearchRequest; response: SearchResult };
+  codeshare_project: { request: CodeshareProjectRequest; response: SharedProject };
+  codeshare_trust: { request: CodeshareTrustRequest; response: TrustState };
+
+  diagnostics_classify: { request: ClassifyRequest; response: DiagnosticFinding | null };
+  diagnostics_bundle: { request: BundleRequest; response: BundleOutcome };
+  log_list: { request: LogListRequest; response: LogEntry[] };
+  log_clear: { request: null; response: null };
+}
+
+/** One registered command name. */
+export type CommandName = keyof Commands;
+
+/** The argument a command takes, or `null` when it takes none. */
+export type CommandRequest<Name extends CommandName> = Commands[Name]["request"];
+
+/** What a command resolves with. */
+export type CommandResponse<Name extends CommandName> = Commands[Name]["response"];
