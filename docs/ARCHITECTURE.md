@@ -293,16 +293,54 @@ impl Preflight {
 ### 4.6 `script_params` — declarative inputs (M1)
 
 ```rust
-pub fn parse(source: &str) -> Result<ParameterSchema, AppError>;
-pub fn render(source: &str, values: &ParamValues) -> Result<RenderedScript, AppError>;
+pub fn parse(source: &str) -> Result<Option<ParameterSchema>, AppError>;
+pub fn prepare(source: &str, values: &ParamValues) -> Result<RenderedScript, AppError>;
+pub fn render(source: &str, values: &ParamValues) -> Result<String, AppError>;
+
+pub type ParamValues = BTreeMap<String, serde_json::Value>;
+
+pub type ParameterSchema = Metadata;
+pub type RenderedScript = PreparedScript;
+
+pub struct Metadata {
+    pub name: String,
+    pub description: String,
+    pub parameters: Vec<Parameter>,
+}
+
+pub struct Parameter {
+    pub name: String,
+    pub label: String,
+    pub description: String,
+    pub placeholder: String,
+    pub kind: ParameterType,            // string | number | boolean | select
+    pub required: bool,
+    pub default: Option<serde_json::Value>, // Some(false), Some(0), Some("") are defaults
+    pub options: Vec<String>,
+}
+
+pub struct PreparedScript {
+    pub source: String,                 // executable source
+    pub metadata: Option<Metadata>,     // None for a legacy script
+}
 ```
+
+`parse` returns `Ok(None)` for a script without a `@frida-gui` block, which is
+what keeps v1.0.9 scripts working: `prepare` and `render` then return the source
+byte for byte, values included. `prepare` parses and renders in one pass, so the
+runner asks for the form and the executable source together; `render` is the
+render-only convenience over the same code path.
 
 - **Implementation hides:** comment-block scanning, JSON extraction, type
   normalisation (`string`, `number`, `boolean`, `select`), default and required
   validation, and JavaScript-literal encoding.
 - **Invariant:** values are rendered as JS literals, never concatenated; nothing
   is evaluated. Unresolved placeholders are a validation error, not a runtime
-  surprise.
+  surprise, and a value that is not a finite number is refused rather than
+  rendered.
+- **Errors:** `script_invalid` for the pragma itself, an undeclared placeholder,
+  or a schema the renderer cannot honour; `params_invalid` for supplied values
+  that do not satisfy the schema.
 - **Depth:** the editor parses on idle, the form renders from schema, the runner
   renders once. No caller knows the pragma syntax.
 
@@ -342,8 +380,12 @@ impl Storage {
   backup), cross-process locking, schema versioning and migration, corruption
   recovery, per-store size limits, and default locations from `Platform`.
 - **Invariant:** a crash mid-write leaves either the old file or the new file,
-  never a truncated one; a corrupt file is quarantined and reported, not
-  silently replaced.
+  never a truncated one. A `.previous` copy is decoded before it is promoted, and
+  an unreadable copy — primary or staged — is quarantined as
+  `<name>.corrupt-<utc-timestamp>` and reported as `storage_corrupt`; the
+  `detail` field names that quarantine file and never its directory, so an
+  exported bundle cannot leak a home path. A mutation is written from a staged
+  copy and adopted in memory only after the write succeeds.
 - **Depth:** stores expose list/get/save/delete; durability is not a caller
   concern.
 

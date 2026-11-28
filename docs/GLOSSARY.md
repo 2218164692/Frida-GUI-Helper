@@ -62,6 +62,16 @@ each failure.
 
 _Avoid_: validation, sanity check, health check.
 
+## Rendered Script
+
+A script's source after every `{{name}}` placeholder has been replaced by a
+JavaScript literal built from the values that satisfy its **Parameter Schema**.
+`script_params::prepare` returns it together with the parsed schema, as
+`RenderedScript`. Rendering never evaluates anything and never concatenates text,
+so a value can only ever appear as a literal.
+
+_Avoid_: interpolated script, templated script, final script.
+
 ## Run Profile
 
 A saved, named bundle of everything needed to repeat a run: **Device**,

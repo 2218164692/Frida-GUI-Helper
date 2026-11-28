@@ -4,6 +4,7 @@
 //! `cargo test` can exercise it without a window.
 
 pub mod commands;
+pub mod core;
 pub mod error;
 pub mod events;
 pub mod platform;

@@ -270,7 +270,10 @@ impl Platform for FakePlatform {
         Ok(())
     }
 
-    fn set_private_file_permissions(&self, _path: &Path) -> Result<(), AppError> {
-        Ok(())
+    fn set_private_file_permissions(&self, path: &Path) -> Result<(), AppError> {
+        // Delegate like `command` and `terminate_tree`: a storage test must
+        // observe the real mode, so a silently ignored chmod would hide a
+        // privacy regression until a user's profile file was world-readable.
+        super::native().set_private_file_permissions(path)
     }
 }
