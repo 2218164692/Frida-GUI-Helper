@@ -16,7 +16,7 @@ use std::collections::BTreeMap;
 use std::fs;
 use std::path::{Path, PathBuf};
 use std::process::{Child, Command};
-use std::sync::atomic::{AtomicU64, Ordering};
+use std::sync::atomic::{AtomicBool, AtomicU64, Ordering};
 use std::sync::{Mutex, MutexGuard, PoisonError};
 
 use crate::error::AppError;
@@ -83,6 +83,7 @@ pub struct FakePlatform {
     revealed: Mutex<Vec<PathBuf>>,
     probes: Mutex<BTreeMap<String, PathBuf>>,
     commands: Mutex<Vec<PathBuf>>,
+    refuse_private: AtomicBool,
 }
 
 impl FakePlatform {
@@ -124,6 +125,7 @@ impl FakePlatform {
             revealed: Mutex::new(Vec::new()),
             probes: Mutex::new(BTreeMap::new()),
             commands: Mutex::new(Vec::new()),
+            refuse_private: AtomicBool::new(false),
         }
     }
 
@@ -225,6 +227,50 @@ impl FakePlatform {
             .insert(name.to_ascii_lowercase(), script);
     }
 
+    /// Registers `name` so [`Platform::command`] runs `body` with the caller's
+    /// arguments, and returns the fixture path.
+    ///
+    /// A probe answer is fixed text and no arguments; a session engine needs a
+    /// stub CLI that reads its arguments, writes several stream lines, blocks,
+    /// or exits non-zero. `body` is a complete host script — `cmd` syntax on
+    /// Windows, `sh` elsewhere — written verbatim, so one test never has to
+    /// know two languages.
+    #[must_use]
+    pub fn set_command_script(&self, name: &str, body: &str) -> PathBuf {
+        let unique = PROBE_SEQ.fetch_add(1, Ordering::Relaxed);
+        let stem = format!(
+            "{}-{}-{unique}",
+            name.to_ascii_lowercase().replace(['.', '/'], "-"),
+            std::process::id()
+        );
+        let file_name = if cfg!(windows) {
+            format!("{stem}.cmd")
+        } else {
+            stem
+        };
+        let path = self.root.join("probes").join(file_name);
+
+        if let Some(parent) = path.parent() {
+            fs::create_dir_all(parent).expect("the command script directory is created");
+        }
+        fs::write(&path, body).expect("the command script is written");
+
+        #[cfg(unix)]
+        {
+            use std::os::unix::fs::PermissionsExt;
+
+            let mut permissions = fs::metadata(&path)
+                .expect("the command script exists")
+                .permissions();
+            permissions.set_mode(0o755);
+            fs::set_permissions(&path, permissions).expect("the command script is executable");
+        }
+
+        self.lock(&self.probes)
+            .insert(name.to_ascii_lowercase(), path.clone());
+        path
+    }
+
     /// Every program path [`Platform::command`] was asked to build, in order.
     ///
     /// A resolver test counts these to prove that a resolved snapshot is not
@@ -232,6 +278,14 @@ impl FakePlatform {
     #[must_use]
     pub fn command_calls(&self) -> Vec<PathBuf> {
         self.lock(&self.commands).clone()
+    }
+
+    /// Makes [`Platform::set_private_file_permissions`] fail for every call.
+    ///
+    /// A private file that cannot be restricted must be deleted rather than left
+    /// world-readable, and only a failing seam can prove that.
+    pub fn refuse_private_permissions(&self) {
+        self.refuse_private.store(true, Ordering::Relaxed);
     }
 
     /// Every path this fake was asked to reveal, in request order.
@@ -293,9 +347,27 @@ impl FakePlatform {
         #[cfg(windows)]
         {
             // A batch file needs an interpreter, so the script gets `cmd /C` and
-            // the caller's arguments arrive as `%1`, which the script ignores.
+            // the caller's arguments arrive as `%1`, `%2`, ... for the script.
+            //
+            // The script is named relative to its own folder: an absolute path
+            // under `cmd /C` hits the classic quoting trap, and a per-user temp
+            // root may contain a space. The `.\` prefix also keeps `cmd` from
+            // searching PATH, so this works where
+            // `NoDefaultCurrentDirectoryInExePath` is set.
             let mut command = super::native().command(Path::new("cmd.exe"));
-            command.arg("/C").arg(script);
+
+            match (script.parent(), script.file_name()) {
+                (Some(directory), Some(name)) => {
+                    command
+                        .current_dir(directory)
+                        .arg("/C")
+                        .arg(format!(".\\{}", name.to_string_lossy()));
+                }
+                _ => {
+                    command.arg("/C").arg(script);
+                }
+            }
+
             command
         }
 
@@ -405,6 +477,13 @@ impl Platform for FakePlatform {
     }
 
     fn set_private_file_permissions(&self, path: &Path) -> Result<(), AppError> {
+        if self.refuse_private.load(Ordering::Relaxed) {
+            return Err(AppError::new(
+                crate::error::ErrorCode::StorageIo,
+                "Simulated failure to restrict a private file",
+            ));
+        }
+
         // Delegate like `command` and `terminate_tree`: a storage test must
         // observe the real mode, so a silently ignored chmod would hide a
         // privacy regression until a user's profile file was world-readable.

@@ -178,6 +178,13 @@ pub struct SessionLog {
     pub level: LogLevel,
     /// The line itself, already redacted.
     pub message: String,
+    /// Per-session sequence, identical to the retained history entry.
+    ///
+    /// The envelope's `seq` is process-wide and orders every event; this one
+    /// orders one session's output, so a log tab can append live events and later
+    /// merge `session_logs` without duplicating or reordering a line.
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub sequence: Option<u64>,
 }
 
 impl SessionLog {
@@ -194,7 +201,15 @@ impl SessionLog {
             stream,
             level,
             message: message.into(),
+            sequence: None,
         }
+    }
+
+    /// Stamps the per-session sequence the retained history carries.
+    #[must_use]
+    pub fn with_sequence(mut self, sequence: u64) -> Self {
+        self.sequence = Some(sequence);
+        self
     }
 }
 
@@ -691,6 +706,35 @@ mod tests {
         assert_eq!(event.body()["sessionId"], json!("s-1"));
         assert_eq!(event.body()["stream"], json!("stderr"));
         assert_eq!(event.body()["level"], json!("error"));
+    }
+
+    #[test]
+    fn session_log_carries_the_per_session_sequence_only_when_stamped() {
+        let plain = SessionLog::new("s-1", LogStream::Stdout, LogLevel::Info, "line").into_event();
+        assert!(
+            !plain
+                .body()
+                .as_object()
+                .is_some_and(|body| body.contains_key("sequence")),
+            "an unstamped line omits the field instead of sending null"
+        );
+
+        let stamped = SessionLog::new("s-1", LogStream::Stdout, LogLevel::Info, "line")
+            .with_sequence(7)
+            .into_event();
+        assert_eq!(stamped.body()["sequence"], json!(7));
+        assert_eq!(
+            body_keys(&stamped),
+            [
+                "at",
+                "level",
+                "message",
+                "seq",
+                "sequence",
+                "sessionId",
+                "stream"
+            ]
+        );
     }
 
     #[test]

@@ -20,7 +20,9 @@ serde = { version = "1", features = ["derive"] }
 serde_json = "1"
 thiserror = "2"
 # Async runtime for the M1 engines (adb, frida) and their process tests.
-tokio = { version = "1", features = ["process", "rt", "time"] }
+# `sync` carries the per-session finish signal, `io-util` the bounded line
+# reader; both are needed by the frida session engine.
+tokio = { version = "1", features = ["io-util", "process", "rt", "sync", "time"] }
 # RFC 3339 event timestamps without pulling in a timezone database.
 chrono = { version = "0.4", default-features = false, features = ["clock", "std"] }
 # Per-user cache/config/home locations behind the platform seam.
@@ -42,4 +44,4 @@ libc = "0.2"
 
 [dev-dependencies]
 # Test-only runtime features: `#[tokio::test]` and the multi-threaded timer.
-tokio = { version = "1", features = ["macros", "rt", "time"] }
+tokio = { version = "1", features = ["macros", "rt", "rt-multi-thread", "time"] }

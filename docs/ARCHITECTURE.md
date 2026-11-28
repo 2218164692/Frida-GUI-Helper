@@ -299,19 +299,61 @@ impl Frida {
     pub async fn stop(&self, id: &SessionId) -> Result<SessionInfo, AppError>;
     pub async fn restart(&self, id: &SessionId) -> Result<SessionInfo, AppError>;
     pub fn list(&self) -> Vec<SessionInfo>;
-    pub fn logs(&self, id: &SessionId) -> Vec<SessionLogEntry>;
+    pub fn logs(&self, id: &SessionId, after_seq: Option<u64>) -> Result<Vec<SessionLogEntry>, AppError>;
+    pub fn clear_history(&self) -> usize;
+    pub async fn stop_all_and_wait(&self, timeout: Duration) -> usize;
+}
+
+pub struct StartRequest {
+    pub serial: String,                 // never empty, never implicit
+    pub mode: InjectMode,               // Attach | Spawn
+    pub target_kind: TargetKind,        // Pid | Name | Package
+    pub target: String,
+    pub script_name: String,            // `custom-script` when blank
+    pub script_source: String,          // rendered, then written to disk
+    pub values: ParamValues,            // @frida-gui values
+}
+
+pub struct SessionInfo {
+    pub session_id: SessionId,          // a newtype; serialises as a string
+    pub serial: String, pub mode: InjectMode, pub target_kind: TargetKind,
+    pub target: String, pub script_name: String,
+    pub state: SessionState,            // starting | running | stopping | exited | failed
+    pub started_at: String, pub ended_at: Option<String>, pub duration_ms: u64,
+    pub exit_reason: Option<ExitReason>, // stopped | cancelled | completed | failed
+    pub exit_code: Option<i32>, pub error: Option<String>, pub log_count: usize,
 }
 ```
 
-- **Implementation hides:** temp script materialisation and cleanup, `-f`/`-n`
-  argument construction, bounded line readers (a 2 MB single line must not
-  deadlock or exhaust memory), per-stream ring buffers, exit-code/exit-reason
-  classification, duration, reinjection, and process-tree termination.
-- **Invariant:** stopping a session always terminates its whole tree and removes
-  its temp script, including on application shutdown; one session's output never
-  appears under another session id.
-- **Depth:** five calls replace the entire lifecycle; the registry, buffers, and
-  cleanup are invisible.
+- **Implementation hides:** `@frida-gui` rendering before the write, temp script
+  materialisation (`<temp>/frida-gui-helper/process-<pid>/hook-<id>.js`, owner
+  only, pruned after seven days), `-D`/`-f`/`-p`/`-N`/`-n`/`-l` argument
+  construction, bounded line readers, per-session history rings, exit-code and
+  exit-reason classification, duration, reinjection, and process-tree
+  termination.
+- **Invariant:** a physical output line is always drained but never retained
+  whole — a 2 MiB line without a newline becomes at most 16 KiB plus a visible
+  `… [output truncated]` marker and the following lines still arrive. History is
+  bounded to 2,000 lines and 4 MiB per session. The retained ring and the
+  `session:log` events share one sequence assigned under one lock. One session's
+  output never appears under another id.
+- **Invariant:** the stopping transition and the terminal transition are one
+  atomic step each on the session's lifecycle lock, so a `stop` that races a
+  natural exit either wins (the exit is reported `stopped`) or finds a terminal
+  session and publishes nothing — a finished session is never moved back to
+  `stopping`, and no `stopping` event can follow the final one.
+- **Invariant:** stopping a session is idempotent, terminates its whole tree,
+  waits for the stream drain, records `exitReason`/`exitCode`/`durationMs`,
+  deletes the temp script and its empty process directory, prunes completed
+  history beyond 50 entries, and only then publishes the final `session:updated`.
+  `restart` makes one bounded wait and refuses to spawn a second CLI when that
+  wait expires. `stop_all_and_wait` deletes leftovers even when its deadline
+  passes, but reports only sessions that are still unconfirmed as `cancelled`: a
+  session that already exited keeps its own verdict.
+- **Depth:** five calls replace the entire lifecycle; the registry, buffers,
+  scripts, and cleanup are invisible. The only seams are `Platform` (process,
+  paths, permissions) and `CliResolver` (the toolchain in the product, a stub CLI
+  in tests) plus `EventSink`.
 
 ### 4.5 `preflight` — preconditions (M1)
 
@@ -703,7 +745,7 @@ sink, tests supply `RecordingEventSink`, and headless runs use `NoopEventSink`.
 | -------------------- | --------------------------------------------------------------------------------------------------- | ----------------------------------------------- |
 | `app:log`            | `{ seq, at, level, source, message, finding? }`                                                     | any application/ADB/CLI log line                |
 | `session:updated`    | `SessionInfo`                                                                                       | session state, exit code, or duration changes   |
-| `session:log`        | `{ sessionId, seq, at, stream, level, message }`                                                    | per-session stdout/stderr/system line           |
+| `session:log`        | `{ sessionId, sequence?, seq, at, stream, level, message }`                                         | per-session stdout/stderr/system line           |
 | `runtime:progress`   | `{ jobId, phase, stage, version?, asset?, abi?, downloadedBytes, totalBytes?, percent?, message? }` | tool or server download/verify/install          |
 
 ```ts
@@ -715,6 +757,14 @@ type RuntimePhase = "resolve" | "download" | "verify" | "install" | "done" | "fa
 `app:log` is the renamed v1.0.9 `log:new`, so the log console keeps working while
 the name matches the 2.0 domain. `session:updated` and `session:log` keep their
 v1.0.9 names; `runtime:progress` keeps its name and gains `jobId` and `abi`.
+
+`session:log` carries two counters, and they answer different questions. Its
+envelope `seq` orders every event in the process; its `sequence` is the session's
+own line number, identical to the `sequence` of the retained entry that
+`session_logs` returns. A terminal tab can therefore append live events and later
+merge history without duplicating or reordering a line. Both are assigned under
+the same per-session lock, so the emitted order and the retained order cannot
+disagree.
 
 The frontend subscribes once in `lib/tauri-api.ts`, fans out to stores by event
 name, and never registers ad-hoc listeners inside components. Events are
