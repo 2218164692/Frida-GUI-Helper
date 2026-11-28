@@ -434,18 +434,65 @@ render-only convenience over the same code path.
 
 ```rust
 pub fn classify(source: &str, message: &str) -> Option<DiagnosticFinding>;
+pub fn redact<S: AsRef<str>>(text: &str, secrets: &[S]) -> Redaction; // { text, redactions }
 
 impl Diagnostics {
+    pub fn new(platform: Arc<dyn Platform>, sink: Arc<dyn EventSink>) -> Self;
+    pub fn logs(&self) -> &LogBuffer;
+    pub fn register_secret(&self, secret: impl Into<String>);
+    pub fn scrub(&self, text: &str) -> String;
     pub fn bundle(&self, req: BundleRequest) -> Result<BundleOutcome, AppError>;
 }
 
-pub struct LogBuffer { /* bounded ring, redacting */ }
+impl LogBuffer {
+    pub fn push(&self, level: LogLevel, source: &str, message: &str) -> LogEntry;
+    pub fn entries(&self, after: Option<u64>) -> Vec<LogEntry>;
+    pub fn clear(&self);
+}
+
+pub struct DiagnosticFinding {
+    pub code: DiagnosticCode,   // spawn-timeout | gadget-required | early-end-of-stream
+                                // permission-denied | version-mismatch
+                                // attach-target-missing | device-unavailable
+                                // port-busy | script-error
+    pub title: String,
+    pub reason: String,
+    pub action: String,
+    pub recovery: RecoveryAction,   // the same button shape §6.3 defines
+    pub recoverable: bool,
+}
+
+pub struct LogEntry { pub seq: u64, pub timestamp: String, pub level: LogLevel,
+                      pub source: String, pub message: String,
+                      pub finding: Option<DiagnosticFinding> }
+
+pub struct BundleRequest { pub destination: PathBuf, pub app_version: String,
+                           pub device: Option<DeviceReport>, pub server_log: String,
+                           pub logcat: String, pub secrets: Vec<String> }
+pub struct BundleOutcome { pub path: PathBuf, pub size_bytes: u64, pub redactions: u64 }
 ```
 
+- **Bundle contents.** Exactly five entries, each redacted then capped:
+  `report.json`, `logs.txt`, `frida-server.log`, `logcat-frida.txt`, `README.txt`.
+  `report.json` carries version, generation time, platform, the device snapshot,
+  and the list of what the archive therefore omits. The request has no field for
+  an environment block and none for a script source, so neither can be packaged.
+- **Caps.** 1 MiB per entry, 8 MiB per archive, 2 000 lines / 1 MiB in the log
+  ring. A `destination` without a `.zip` suffix gains one; the archive is written
+  through a temp file in the destination directory and renamed.
+- **Labels.** `<DEVICE_SERIAL>`, `<TEMP>`, `<LOCAL_PATH>`, `<USER>`, `<TOKEN>`.
+  Registered secrets are matched literally in both slash spellings; home and temp
+  prefixes and credentials are matched by pattern, so an unregistered host path is
+  still scrubbed. A quoted credential keeps both quotes (`api_key: "<TOKEN>"`),
+  the length floor is measured on the value rather than the quotes, and a value
+  that is already one of these labels is left alone, so redaction is idempotent.
+  `Redaction::redactions` counts every replacement, and
+  `BundleOutcome::redactions` is the sum across the archive's entries.
 - **Implementation hides:** the rule table (spawn timeout, gadget required,
-  early end-of-stream, permission denied, version mismatch, attach target
-  missing, device unavailable), redaction of serials, usernames, home paths and
-  tokens, bundle size caps, and the bounded application log.
+  early end-of-stream, permission denied, version mismatch, attach target missing,
+  device unavailable, a busy port, and a runtime script error), redaction of
+  serials, usernames, home paths and tokens, bundle size caps, and the bounded
+  application log.
 - **Invariant:** anything crossing the IPC boundary or leaving in a bundle is
   already redacted; a bundle never contains a raw environment block.
 - **Depth:** every error path gains a cause and a recovery action without local
@@ -479,15 +526,52 @@ impl Storage {
 
 ```rust
 impl CodeShare {
+    pub fn new(transport: Arc<dyn HttpTransport>, trust: Arc<TrustStore>,
+               cache_dir: impl Into<PathBuf>) -> Self;
+    pub fn at(base_url: &str, ...) -> Self;      // a mirror, and every test
     pub async fn search(&self, query: &str, page: u32) -> Result<SearchResult, AppError>;
     pub async fn project(&self, reference: &str) -> Result<SharedProject, AppError>;
     pub fn trust(&self, reference: &str, fingerprint: &str) -> Result<TrustState, AppError>;
 }
+
+pub struct SearchResult { pub items: Vec<ProjectSummary>, pub query: String, pub page: u32,
+                          pub total_pages: u32, pub source: ResultSource, // online | cache
+                          pub cached_at: Option<String>, pub warning: Option<String> }
+
+pub struct SharedProject { pub reference: String, pub id: String, pub name: String,
+                           pub description: String, pub owner: String, pub slug: String,
+                           pub frida_version: String, pub likes: u32, pub source: String,
+                           pub fingerprint: String, pub trust_state: TrustState,
+                           pub url: String, pub origin: ResultSource,
+                           pub cached_at: Option<String>, pub warning: Option<String> }
 ```
 
+- **Caps and deadlines.** 120-character query, page 1–500, 2 MiB list response,
+  2 MiB source (2.5 MiB project envelope), 15 s whole-request deadline, and at
+  most five same-origin redirects.
+- **Origin, not host.** A redirect must keep the exact origin — scheme, lowercased
+  host, and effective port — so an `https` request can never be answered over
+  `http`, or by another service on the same host. The transport refuses it in the
+  redirect policy and the client re-checks the final URL; a base URL without a
+  pinnable origin refuses every response. Reaching the redirect cap on the
+  configured origin is reported as `too_many_redirects`, not as a foreign origin,
+  because the two need different advice.
+- **Cache.** `AppCache/codeshare/search-<hash>.json` and
+  `project-<hash>.json`, written atomically. A transport, HTTP, layout, or payload
+  failure falls back to that copy with `warning` set and `cached_at` filled; with
+  no cache it is `codeshare_unreachable`, never an empty list.
+- **Validation.** A reference must be `author/slug` (an `@` prefix and trailing
+  slash are normalised away); a payload whose `owner/slug` differs from the
+  requested one is refused and never cached.
+- **Trust.** `trust` accepts a 64-hex SHA-256 and records it through
+  `storage::TrustStore`. `project` returns `new`, `trusted`, or `changed`, and a
+  `changed` source carries a warning that the diff must be re-reviewed before a
+  run.
 - **Implementation hides:** HTTP with connect/read deadlines, redirect policy,
-  response size caps, JSON-with-HTML fallback parsing, on-disk response cache,
-  and fingerprint comparison against the reviewed source.
+  response size caps, a tolerant tag scanner for the server-rendered pages (an
+  HTML5 tree builder and a selector engine would cost megabytes for four element
+  names), on-disk response cache, and fingerprint comparison against the reviewed
+  source.
 - **Invariant:** a project's source is fetched for review before any run; a
   changed fingerprint invalidates trust.
 - **Depth:** three calls cover browse → review → trust; transport and cache

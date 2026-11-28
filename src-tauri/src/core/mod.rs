@@ -5,6 +5,8 @@
 //! network unless the module owns one. Callers are `commands/*` only.
 
 pub mod adb;
+pub mod codeshare;
+pub mod diagnostics;
 pub mod frida;
 pub mod preflight;
 pub mod script_params;
