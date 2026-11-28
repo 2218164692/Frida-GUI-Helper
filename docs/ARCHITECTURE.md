@@ -267,21 +267,29 @@ pub struct ToolState {
 ```rust
 impl Adb {
     pub async fn devices(&self) -> Result<Vec<Device>, AppError>;
-    pub async fn apps(&self, serial: &str, include_system: bool) -> Result<Vec<AppInfo>, AppError>;
+    pub async fn apps(&self, serial: &str, include_system: bool) -> Result<Vec<AppEntry>, AppError>;
     pub async fn processes(&self, serial: &str) -> Result<Vec<ProcessInfo>, AppError>;
-    pub async fn shell(&self, serial: &str, argv: &[String]) -> Result<ShellOutput, AppError>;
-    pub async fn push(&self, serial: &str, local: &Path, remote: &Path) -> Result<(), AppError>;
+    pub async fn shell(&self, serial: &str, argv: &[&str]) -> Result<ShellOutput, AppError>;
+    pub async fn push(&self, serial: &str, local: &Path, remote: &str) -> Result<String, AppError>;
     pub async fn forward(&self, serial: &str, local: u16, remote: u16) -> Result<(), AppError>;
+    // probes: probe_root, probe_abi, getprop, selinux_mode, package_installed
+    // lifecycle: server_status, server_start, server_stop, server_pid,
+    //            find_server_binary
 }
 ```
 
 - **Implementation hides:** `adb devices -l` and `ps` parsing, multi-device
   selection, authorization states, retries with deadlines, `su` identity
-  probing, `getprop` reads, remote path discovery, and silent subprocesses.
+  probing, `getprop` reads, remote path validation and discovery, the push
+  target resolution, and silent subprocesses. Running a command crosses an
+  internal `CommandExecutor` seam, so every parse, retry, fallback chain, and
+  server workflow is tested offline.
 - **Invariant:** a serial is always explicit; no command may implicitly target
-  "the only connected device".
+  "the only connected device". A remote path is an allowlist (letters, digits,
+  `/`, `.`, `_`, `-`), so it can never become a device command.
 - **Depth:** the UI asks for devices/apps/processes; parsing quirks and OEM
-  differences stay here.
+  differences stay here. `push` returns the path it actually wrote, because a
+  directory target appends a file name.
 
 ### 4.4 `frida` — session engine (M1)
 
@@ -309,7 +317,8 @@ impl Frida {
 
 ```rust
 impl Preflight {
-    pub async fn run(&self, ctx: PreflightContext) -> Result<PreflightReport, AppError>;
+    /// A report is the answer, not an error path: failures come back as checks.
+    pub async fn run(&self, ctx: &PreflightContext) -> PreflightReport;
     pub async fn repair(&self, check: CheckId, ctx: &PreflightContext) -> Result<PreflightReport, AppError>;
 }
 ```
@@ -319,7 +328,9 @@ impl Preflight {
   presence), their order and short-circuiting, version compatibility, and which
   repair belongs to which failure.
 - **Invariant:** every failing check carries a non-empty repair action; a
-  preflight never mutates the device except through `repair`.
+  preflight never mutates the device except through `repair`. All seven checks
+  are always present, in `CheckId::ALL` order: a short-circuited check is
+  reported as not checked, never omitted.
 - **Depth:** one report drives the header badge, the dialog, and the optional
   automatic pre-injection check.
 
@@ -583,7 +594,7 @@ fetches the matching artifact on demand.
 | Server      | `server_ensure`                                                                                             | `{ abi, version? }` → `ServerArtifactStatus`                           | toolchain     |
 | Server      | `server_status` / `server_start` / `server_stop`                                                            | `{ serial, remotePath? }` → `ServerStatus`                             | adb           |
 | Device      | `device_list`                                                                                               | `()` → `Device[]`                                                      | adb           |
-| Device      | `device_apps`                                                                                               | `{ serial, includeSystem }` → `AppInfo[]`                              | adb           |
+| Device      | `device_apps`                                                                                               | `{ serial, includeSystem }` → `AppEntry[]`                             | adb           |
 | Device      | `device_processes`                                                                                          | `{ serial }` → `ProcessInfo[]`                                         | adb           |
 | Session     | `session_start`                                                                                             | `StartRequest` → `SessionInfo`                                         | frida         |
 | Session     | `session_stop` / `session_restart`                                                                          | `{ sessionId }` → `SessionInfo`                                        | frida         |
@@ -606,8 +617,9 @@ fetches the matching artifact on demand.
 
 M0 `AppInfo` is the shell identity: `name`, `version`, `platform`, `arch`,
 `fridaTargetVersion` (from `FRIDA_VERSION`), `toolchainMode`. The Android app-list
-entry that `device_apps` returns is planned as `AppEntry` when `commands/device.rs`
-lands, so `frontend/src/ipc/types.ts` keeps exactly one `AppInfo`.
+entry that `device_apps` returns is `adb::AppEntry` (`core/adb.rs`), so
+`frontend/src/ipc/types.ts` keeps exactly one `AppInfo` when `commands/device.rs`
+lands.
 
 Validation at the boundary: non-empty serial, non-empty script source, values
 matching the schema, paths inside allowed roots for import, and bundle output
@@ -1032,8 +1044,10 @@ use `FakeHttpTransport` so no test touches the network; `frida` runs against a
 stub CLI that emits scripted streams, with the bounded reader tested directly;
 `storage` runs against temp directories including truncated and corrupt files;
 `codeshare` uses an injected transport so no test touches the network;
-`preflight` uses fake ADB/frida bindings. `commands` is covered by a small
-integration test per group, not by duplicating core assertions.
+`adb` runs against a scripted `CommandExecutor` seam (no phone, and no host
+`adb`), and `preflight` composes that seam with fake toolchain bindings.
+`commands` is covered by a small integration test per group, not by duplicating
+core assertions.
 
 ---
 

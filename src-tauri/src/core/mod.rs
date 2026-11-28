@@ -4,6 +4,8 @@
 //! behaviour: a small interface, typed errors, and no Tauri, no window, and no
 //! network unless the module owns one. Callers are `commands/*` only.
 
+pub mod adb;
+pub mod preflight;
 pub mod script_params;
 pub mod storage;
 pub mod toolchain;
