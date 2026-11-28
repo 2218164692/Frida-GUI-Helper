@@ -97,6 +97,7 @@ src-tauri/
       script_hub.rs         # embedded, versioned script catalog
     commands/
       mod.rs                # invoke_handler registration
+      health.rs             # M0 tracer bullet: get_app_info
       dto.rs                # request/response types (camelCase over the wire)
       device.rs  session.rs  script.rs  profile.rs
       settings.rs  toolchain.rs  codeshare.rs  diagnostics.rs
@@ -478,6 +479,7 @@ fetches the matching artifact on demand.
 
 | Group       | Command                                                                                                     | Request → Response                                                     | Module        |
 | ----------- | ----------------------------------------------------------------------------------------------------------- | ---------------------------------------------------------------------- | ------------- |
+| Shell       | `get_app_info`                                                                                              | `()` → `AppInfo`                                                       | health        |
 | Toolchain   | `toolchain_snapshot`                                                                                        | `()` → `ToolchainSnapshot`                                             | toolchain     |
 | Toolchain   | `toolchain_set_override`                                                                                    | `{ tool, path? }` → `ToolchainSnapshot`                                | toolchain     |
 | Toolchain   | `toolchain_prepare`                                                                                         | `{ tool, version? }` → `ToolchainSnapshot`                             | toolchain     |
@@ -504,6 +506,11 @@ fetches the matching artifact on demand.
 | Diagnostics | `diagnostics_classify`                                                                                      | `{ source, message }` → `DiagnosticFinding?`                           | diagnostics   |
 | Diagnostics | `diagnostics_bundle`                                                                                        | `BundleRequest` → `BundleOutcome { path, sizeBytes, redactions }`      | diagnostics   |
 | Logs        | `log_list` / `log_clear`                                                                                    | `{ afterSeq? }` → `LogEntry[]`                                         | diagnostics   |
+
+M0 `AppInfo` is the shell identity: `name`, `version`, `platform`, `arch`,
+`fridaTargetVersion` (from `FRIDA_VERSION`), `toolchainMode`. The Android app-list
+entry that `device_apps` returns is planned as `AppEntry` when `commands/device.rs`
+lands, so `frontend/src/lib/types.ts` keeps exactly one `AppInfo`.
 
 Validation at the boundary: non-empty serial, non-empty script source, values
 matching the schema, paths inside allowed roots for import, and bundle output
