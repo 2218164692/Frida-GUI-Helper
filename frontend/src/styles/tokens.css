@@ -1,0 +1,88 @@
+/*
+ * Design tokens — the single source of truth for colour and typography.
+ *
+ * No other file in the frontend may contain a colour literal. Components read
+ * these values through Tailwind utilities (see the `@theme inline` block in
+ * `base.css`) or through `var(--token)` for the few places CSS-in-JS needs it
+ * (CodeMirror). Dark is the default palette; `data-theme` on <html> switches it.
+ *
+ * Roles are defined in docs/ARCHITECTURE.md §7.2.
+ */
+
+:root,
+:root[data-theme="dark"] {
+  color-scheme: dark;
+
+  /* Typography — sans for the UI, mono for code, logs, versions, paths. */
+  --font-sans: "Inter", "Segoe UI", system-ui, -apple-system, "Microsoft YaHei",
+    sans-serif;
+  --font-mono: "JetBrains Mono", "Cascadia Mono", ui-monospace, SFMono-Regular,
+    Menlo, Consolas, monospace;
+
+  /*
+   * Aliases handed to Tailwind's `@theme` (see base.css). Mapping
+   * `--font-sans: var(--font-sans)` would be self-referential, so the utilities
+   * are generated from these one-level aliases instead.
+   */
+  --font-ui: var(--font-sans);
+  --font-code: var(--font-mono);
+
+  /* Layered surfaces, lowest to highest. */
+  --canvas: #0b0c0e;
+  --chrome: #101216;
+  --surface: #14171c;
+  --surface-raised: #1b2027;
+  --border: #242a33;
+
+  /* Text. */
+  --text: #e7eaf0;
+  --text-muted: #8b93a1;
+
+  /* Intent. */
+  --accent: #3b7cff;
+  --accent-foreground: #f8faff;
+  --accent-surface: #16233c;
+  --destructive: #f0616a;
+  --destructive-surface: #33161a;
+  --warning: #e5a13c;
+  --warning-surface: #2c2114;
+  --success: #3fc47a;
+  --success-surface: #122a1e;
+
+  /* Dedicated canvases for the two high-density regions. */
+  --code-background: #0d0f13;
+  --terminal-background: #090a0c;
+
+  /* Chrome details. */
+  --selection: #1d3a6b;
+  --scrollbar-thumb: #2b323c;
+}
+
+:root[data-theme="light"] {
+  color-scheme: light;
+
+  --canvas: #f6f7f9;
+  --chrome: #f0f2f5;
+  --surface: #ffffff;
+  --surface-raised: #f9fafc;
+  --border: #dfe3e9;
+
+  --text: #14181f;
+  --text-muted: #5f6b7c;
+
+  --accent: #2563eb;
+  --accent-foreground: #ffffff;
+  --accent-surface: #e8efff;
+  --destructive: #d02f39;
+  --destructive-surface: #fdecec;
+  --warning: #a86412;
+  --warning-surface: #fdf3e2;
+  --success: #177f4b;
+  --success-surface: #e7f7ee;
+
+  --code-background: #ffffff;
+  --terminal-background: #f2f4f7;
+
+  --selection: #cfe0ff;
+  --scrollbar-thumb: #c4cbd5;
+}

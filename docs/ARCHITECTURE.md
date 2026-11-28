@@ -40,7 +40,7 @@ CodeShare — rather than by a trait with four adapters.
 ```
 ┌──────────────────────────────────────────────────────────────────────────────┐
 │ Vue 3 workbench — views, stores, domain helpers                              │
-│   Sidebar · WorkbenchHeader · ScriptEditor · ParameterBar · TerminalDrawer   │
+│   Sidebar · WorkbenchHeader · CodeMirrorEditor · TerminalDrawer              │
 └───────────────────────────────┬──────────────────────────────────────────────┘
                                 │ lib/tauri-api.ts  (the only @tauri-apps/api import)
 ┌───────────────────────────────▼──────────────────────────────────────────────┐
@@ -111,8 +111,9 @@ frontend/
     App.vue                 # 3-region shell only (budget: ≤120 lines)
     styles/tokens.css       # the only file with colour values
     styles/base.css         # Tailwind v4 entry + base typography
-    lib/tauri-api.ts        # typed invoke + event subscriptions
-    lib/types.ts            # DTO mirrors of commands/dto.rs
+    ipc/types.ts            # DTO mirrors of commands/*.rs
+    ipc/client.ts           # typed command client (Tauri IPC or preview mock)
+    lib/tauri-api.ts        # the only @tauri-apps/api import
     lib/errors.ts           # AppError guards + recovery dispatch
     stores/                 # module-scoped reactive stores
     domain/                 # pure functions: palette catalog, log filter, param form
@@ -470,7 +471,7 @@ fetches the matching artifact on demand.
 - Command names are `snake_case`; JSON fields are `camelCase`
   (`#[serde(rename_all = "camelCase")]`); identifiers are strings at the
   boundary and newtypes inside.
-- The frontend mirrors DTOs in `frontend/src/lib/types.ts`. Changing a DTO means
+- The frontend mirrors DTOs in `frontend/src/ipc/types.ts`. Changing a DTO means
   changing both sides and this table in the same commit.
 - Long-running work is a cancellable job keyed by session id or job id, never a
   blocking call on the UI thread.
@@ -510,7 +511,7 @@ fetches the matching artifact on demand.
 M0 `AppInfo` is the shell identity: `name`, `version`, `platform`, `arch`,
 `fridaTargetVersion` (from `FRIDA_VERSION`), `toolchainMode`. The Android app-list
 entry that `device_apps` returns is planned as `AppEntry` when `commands/device.rs`
-lands, so `frontend/src/lib/types.ts` keeps exactly one `AppInfo`.
+lands, so `frontend/src/ipc/types.ts` keeps exactly one `AppInfo`.
 
 Validation at the boundary: non-empty serial, non-empty script source, values
 matching the schema, paths inside allowed roots for import, and bundle output
@@ -614,9 +615,11 @@ components/  (views, no business rules; emit intents)
     ↓
 stores/      (reactive state, one module per concern, commands as actions)
     ↓
-lib/tauri-api.ts  (typed invoke + event fan-out; the only Tauri import)
+ipc/client.ts     (typed commands; Tauri IPC or a labelled preview mock)
     ↓
-lib/types.ts      (DTO mirrors)
+lib/tauri-api.ts  (the only Tauri import)
+    ↓
+ipc/types.ts      (DTO mirrors)
 
 domain/      (pure functions; imported by stores and components; imports none of the above)
 ```
@@ -656,6 +659,8 @@ or named colour in a `.vue` file is a review failure (except inside
 Tailwind v4 wiring (single entry, values swapped by theme):
 
 ```css
+/* styles/base.css */
+@import "./tokens.css";
 @import "tailwindcss";
 
 @theme inline {
@@ -667,16 +672,26 @@ Tailwind v4 wiring (single entry, values swapped by theme):
   --color-text: var(--text);
   --color-text-muted: var(--text-muted);
   --color-accent: var(--accent);
+  --color-accent-foreground: var(--accent-foreground);
   --color-destructive: var(--destructive);
   --color-warning: var(--warning);
   --color-success: var(--success);
-  --font-sans: "Inter", system-ui, sans-serif;
-  --font-mono: "JetBrains Mono", ui-monospace, monospace;
+  --color-code-background: var(--code-background);
+  --color-terminal-background: var(--terminal-background);
+  --font-sans: var(--font-ui);
+  --font-mono: var(--font-code);
 }
 
-:root { color-scheme: light; --canvas: #f7f8fa; /* ... */ }
+/* styles/tokens.css — dark is the default palette */
+:root,
 :root[data-theme="dark"] { color-scheme: dark; --canvas: #0b0c0e; /* ... */ }
+:root[data-theme="light"] { color-scheme: light; --canvas: #f6f7f9; /* ... */ }
 ```
+
+`@theme inline` keeps every utility pointing at the runtime variable, so a theme
+switch repaints without rebuilding CSS. Font stacks are declared once in
+`tokens.css`; `--font-ui` / `--font-code` are one-level aliases so the font
+utilities never self-reference.
 
 Dark is the default. The theme store writes `data-theme="light|dark"`; the
 `system` preference resolves through `matchMedia("(prefers-color-scheme: dark)")`
@@ -707,7 +722,7 @@ opacity/transform and respects `prefers-reduced-motion`.
 | ------------------- | ------------------------------------------------------------------------------------------------ | --------------------------------------------------------------------------------- | ----------- |
 | **Sidebar**         | `layout/Sidebar`, `device/DeviceSwitcher`, `profiles/ProfileMenu`, `scripts/ScriptLibrary`       | device selection, root/ABI/server pills, context navigation, toolchain status     | 300 each    |
 | **WorkbenchHeader** | `layout/WorkbenchHeader`, `preflight/PreflightDialog`                                            | target selector, mode switch, preflight badge, inject/stop/reinject, save profile | 250 each    |
-| **Editor**          | `editor/ScriptEditor`, `EditorToolbar`, `FindBar`, `params/ParameterBar`                         | CodeMirror instance, find/format, schema refresh, parameter values                | 300 each    |
+| **Editor**          | `editor/CodeMirrorEditor`, `editor-extensions`, `params/ParameterBar`                            | CodeMirror instance, find/format, schema refresh, parameter values                | 300 each    |
 | **TerminalDrawer**  | `layout/TerminalDrawer`, `terminal/SessionTabs`, `LogStream`, `LogFilterBar`, `ErrorRecoveryBar` | per-session tabs, live logs, filtering, recovery actions, drag height             | 300 each    |
 | **Overlays**        | `command-palette/CommandPalette`, `settings/SettingsDialog`, `codeshare/FingerprintReview`       | command search, settings, review-before-run                                       | 350 each    |
 
@@ -722,11 +737,14 @@ its height in settings and clamps between 160px and 50% of the viewport.
 
 ### 7.4 CodeMirror 6 seam
 
-`ScriptEditor.vue` is the only component that constructs an `EditorView`.
+`CodeMirrorEditor.vue` is the only component that constructs an `EditorView`.
 Extensions are assembled in `editor/editor-extensions.ts`: JavaScript language,
 history/keymap, search panel, lint gutter, Frida completion source, and a theme
-built from the semantic tokens. The editor talks to the rest of the app through
-three props/emits only: `source` in, `change` out, `parse-parameters` intent out.
+built from the semantic tokens (colours as `var(--token)`, theme changes through
+a `Compartment` so CodeMirror's own `dark` facet follows the shell). The editor
+talks to the rest of the app through two props/emits only: `modelValue` in,
+`update:modelValue` out. A `parse-parameters` intent joins them when the
+parameter form lands.
 Schema parsing is debounced (300 ms) and performed by `script_parse`, keeping the
 pragma implementation entirely out of the frontend. The editor chunk is lazy
 loaded (`defineAsyncComponent`) so first paint does not pay for it.
