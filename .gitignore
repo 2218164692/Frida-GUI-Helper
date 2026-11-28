@@ -1,3 +1,52 @@
+# Frida GUI Helper — ignore rules
+#
+# Build outputs, dependencies, and third-party binaries never enter Git.
+# Negations (!) must stay after the pattern they re-include, or Git cannot
+# see the exception.
+#
+# Version history: v1.0.9 committed its Vite bundle (frontend/dist/) as a
+# Wails embed input. 2.0 builds the frontend per target, so the bundle is a
+# build artifact and is ignored below.
+
+# Frontend build outputs — Vite bundle and its SSR/worker companions
+frontend/dist/
+frontend/dist-ssr/
+frontend/*.tsbuildinfo
+frontend/vite.config.ts.timestamp-*
+
+# Frontend dependencies and tool caches
+frontend/node_modules/
+frontend/.npm-cache/
+frontend/.vite/
+frontend/package.json.md5
+
+# Rust / Tauri build outputs
+src-tauri/target/
+src-tauri/gen/
+target/
+*.pdb
+*.rlib
+*.rmeta
+
+# Native and installer binaries — release assets, never source files
+*.exe
+*.dll
+*.so
+*.dylib
+*.pyd
+*.msi
+*.msix
+*.dmg
+*.pkg
+*.AppImage
+*.deb
+*.rpm
+*.tar.xz
+*.7z
+*.zip
+*.blockmap
+release/
+
 # Go
 .gocache/
 .gomodcache/
@@ -5,14 +54,10 @@
 bin/
 build/bin/
 
-# GitHub Release artifacts are uploaded separately
-release/
-*.zip
-
-# Frontend
-frontend/node_modules/
-frontend/.npm-cache/
-frontend/package.json.md5
+# Generated NSIS build payload and helper files
+build/windows/installer/payload/
+build/windows/installer/tmp/
+build/windows/installer/wails_tools.nsh
 
 # Bundled third-party binaries are release assets, not source files
 frida/*
@@ -30,11 +75,6 @@ tools/frida-server/android-x86/*
 tools/frida-server/android-x86_64/*
 !tools/frida-server/android-x86_64/.gitkeep
 tools/frida-server/frida-server-*
-
-# Generated NSIS build payload and helper files
-build/windows/installer/payload/
-build/windows/installer/tmp/
-build/windows/installer/wails_tools.nsh
 
 # Local runtime data
 *.log
