@@ -5,6 +5,8 @@
 
 pub mod commands;
 pub mod error;
+pub mod events;
+pub mod platform;
 
 /// Raw contents of the repository `FRIDA_VERSION` pin, embedded at build time.
 const FRIDA_VERSION_PIN: &str = include_str!("../../FRIDA_VERSION");

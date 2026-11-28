@@ -19,3 +19,17 @@ tauri = { version = "2", features = [] }
 serde = { version = "1", features = ["derive"] }
 serde_json = "1"
 thiserror = "2"
+# Async runtime for the M1 engines (adb, frida, downloads).
+tokio = { version = "1", features = ["process", "rt", "time"] }
+# RFC 3339 event timestamps without pulling in a timezone database.
+chrono = { version = "0.4", default-features = false, features = ["clock", "std"] }
+# Per-user cache/config/home locations behind the platform seam.
+dirs = "7"
+
+[target.'cfg(unix)'.dependencies]
+# Process-group termination (`kill(-pgid, SIGKILL)`) has no std equivalent.
+libc = "0.2"
+
+[dev-dependencies]
+# Test-only runtime features: `#[tokio::test]` and the multi-threaded timer.
+tokio = { version = "1", features = ["macros", "rt", "time"] }

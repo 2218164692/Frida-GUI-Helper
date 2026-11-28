@@ -82,9 +82,10 @@ src-tauri/
     events.rs               # event names, envelopes, emit helpers
     state.rs                # AppState: Arc<...> handles for core modules
     platform/
-      mod.rs                # Platform trait (the platform seam)
-      windows.rs            # CREATE_NO_WINDOW, Job Objects, taskkill /T
-      unix.rs               # process groups, kill(-pgid), permissions
+      mod.rs                # Platform trait (the platform seam) + shared path scan
+      windows.rs            # CREATE_NO_WINDOW, taskkill /T /F, .exe suffix
+      unix.rs               # process groups, kill(-pgid), 0o600, exec bit
+      fake.rs               # test adapter: isolated dirs, env, PATH
     core/
       toolchain.rs          # resolution precedence + version probes
       adb.rs                # devices, apps, processes, shell, push, forward
@@ -168,22 +169,39 @@ leak, and the milestone that lands it.
 pub trait Platform: Send + Sync {
     fn cache_dir(&self) -> Result<PathBuf, AppError>;
     fn config_dir(&self) -> Result<PathBuf, AppError>;
+    fn temp_dir(&self) -> Result<PathBuf, AppError>;
+    fn home_dir(&self) -> Result<PathBuf, AppError>;
+    fn env_var(&self, key: &str) -> Option<String>;
     fn find_on_path(&self, exe: &str) -> Option<PathBuf>;
     fn command(&self, program: &Path) -> Command;        // never shows a console
     fn terminate_tree(&self, child: &mut Child) -> Result<(), AppError>;
     fn reveal(&self, path: &Path) -> Result<(), AppError>;
+    fn set_private_file_permissions(&self, path: &Path) -> Result<(), AppError>;
 }
 ```
 
-- **Implementation hides:** Win32 `CREATE_NO_WINDOW` plus Job Objects; Unix
-  process groups and `kill(-pgid)`; per-OS executable suffixes; path encoding.
+`native()` returns the adapter for the host, so callers never choose one.
+`cache_dir` and `config_dir` are app-scoped (`…/frida-gui-helper`), `home_dir` is
+the plain user home because `~` display and redaction need that prefix, and no
+directory is created by the seam: storage decides when to write.
+
+- **Implementation hides:** Win32 `CREATE_NO_WINDOW` plus `taskkill /T /F`; Unix
+  process groups and `kill(-pgid)`; per-OS executable suffixes, with `.exe`
+  preferred over an extensionless shim standing beside it (conda, venv, MSYS2),
+  and the Unix executable bit; `0o600` for materialised scripts; file-manager
+  invocation. Termination is idempotent: an already-reaped child is never
+  signalled, so a recycled pid cannot be hit.
 - **Invariant:** no `cfg!(windows)` outside `platform/`. Callers never build a
-  process or kill a tree directly, so a child process can never flash a console
-  window and never outlive its session.
+  process, kill a tree, or loosen a permission directly, so a child process can
+  never flash a console window and never outlive its session.
 - **Depth:** one trait, two adapters, every child process and every path in the
   application.
-- **Tests:** adapter unit tests for path candidates and termination; the rest of
-  the suite runs against a fake `Platform` with a temp PATH.
+- **Tests:** adapter unit tests for path candidates, real-process termination
+  (parent and grandchild), and file modes; every other module's suite runs
+  against `platform/fake.rs`, whose directories, environment, and PATH are
+  isolated per test, which never mutates the process environment, and which
+  delegates spawning and termination to the host adapter so a test process is
+  created and stopped by exactly the code a product process is.
 
 ### 4.2 `toolchain` — resolution and version truth (M1)
 
@@ -556,22 +574,40 @@ TypeScript mirror:
 export interface AppError {
   code: ErrorCode;
   message: string;
-  detail?: string;
-  recovery?: { kind: RecoveryKind; label: string; target?: string };
+  detail: string | null;
+  recovery: RecoveryAction | null;
   retryable: boolean;
+}
+
+export interface RecoveryAction {
+  kind: RecoveryKind;
+  label: string;
+  target: string | null;
 }
 ```
 
+The envelope always carries all five fields: an absent value is `null`, never a
+missing key, so the TypeScript mirror needs no optional markers. `ErrorCode` and
+`RecoveryKind` both serialise as `snake_case` strings, and `RecoveryKind` is
+`retry | redetect | start_server | fetch_server | attach_instead | open_settings |
+reset_override | run_preflight | review_script`. Codes decide the default
+`retryable` flag and the default recovery action, so a module reports a code and a
+message instead of inventing UI policy.
+
 Rules: `message` is user-facing and localisable; `detail` is for the terminal and
-the bundle; a raw command line may appear in `detail` only after path and serial
-redaction. Panics never cross the boundary — the command wrapper converts them to
-`internal`.
+the bundle, is capped at 4 KiB on a UTF-8 boundary, and a raw command line may
+appear in it only after path and serial redaction. Panics never cross the
+boundary — the command wrapper converts them to `internal`.
 
 ### 6.4 Events
 
 Three fields of the envelope are fixed: `seq` (monotonic per process), `at`
-(RFC 3339), and `payload`. Event names are additive-only; renaming one is a
-breaking change.
+(RFC 3339, UTC, millisecond precision), and `payload`. Event names are
+additive-only; renaming one is a breaking change. The fixed fields win any
+collision with a payload field, and a payload field marked `?` is omitted when
+unknown rather than sent as `null`. Emission goes through the `EventSink` trait,
+so no core module imports Tauri to report progress: `commands` supplies the Tauri
+sink, tests supply `RecordingEventSink`, and headless runs use `NoopEventSink`.
 
 | Event                | Payload                                                                                             | Emitted when                                    |
 | -------------------- | --------------------------------------------------------------------------------------------------- | ----------------------------------------------- |
