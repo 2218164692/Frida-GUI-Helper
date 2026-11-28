@@ -1,0 +1,184 @@
+# AGENTS.md
+
+Repository rules for contributors and coding agents working on Frida GUI Helper.
+Read this before changing code. Domain terms: [docs/GLOSSARY.md](docs/GLOSSARY.md).
+Module boundaries and IPC contract: [docs/ARCHITECTURE.md](docs/ARCHITECTURE.md).
+
+## 1. What this repository is
+
+Frida GUI Helper is a Windows-first desktop workbench for Frida on rooted Android
+devices. Version 2.0 is a Tauri 2 + Rust core with a Vue 3 + TypeScript +
+Tailwind v4 + CodeMirror 6 frontend. The v1.0.9 Go + Wails + Vue code is still in
+the tree and **frozen**: fix bugs there, add no features, until M3 retires it.
+
+## 2. Three principles, with numbers
+
+**Lightweight.** The installer stays under 15 MB. No bundled Python, no
+four-ABI server bundle, no Monaco. The frontend dist stays under 1.5 MB, the
+initial JS under 250 KB gzip excluding the lazily loaded editor. Every dependency
+you add is weighed against those numbers, and a dependency that replaces ten
+lines of local code is a net loss.
+
+**Applicable.** A prepared host works with zero downloads: `adb` and `frida`
+resolve from PATH, an active venv, conda, pipx, or a custom override. Managed
+downloads are explicit, single-ABI, and verified. Windows is the primary target;
+macOS and Linux must keep compiling through the platform adapters.
+
+**Practical.** Every v1.0.9 capability must remain reachable in 2.0: devices,
+apps, processes, server push/start/stop, seven preflight checks with repair,
+concurrent sessions, `@frida-gui` forms, profiles, diagnostics, CodeShare trust,
+and the script hub. Apply the deletion test before adding a module: if deleting
+it moves no complexity, it was a pass-through.
+
+## 3. Repository map
+
+| Path                                                              | Role                                                              |
+| ----------------------------------------------------------------- | ----------------------------------------------------------------- |
+| `src-tauri/`                                                      | 2.0 Rust core, Tauri config, IPC commands (created in M0)         |
+| [`frontend/`](frontend)                                           | Vue 3 workbench; `dist/` is a build artifact, never committed     |
+| [`docs/ARCHITECTURE.md`](docs/ARCHITECTURE.md)                    | module map, toolchain precedence, IPC contract, ADRs, roadmap     |
+| [`docs/GLOSSARY.md`](docs/GLOSSARY.md)                            | canonical domain vocabulary                                       |
+| [`internal/`](internal), [`app.go`](app.go), [`main.go`](main.go) | legacy Go core, retired in M3                                     |
+| [`tools/check-version.ps1`](tools/check-version.ps1)              | version SSOT gate                                                 |
+| [`.github/workflows/`](.github/workflows)                         | CI and release pipelines                                          |
+| [`VERSION`](VERSION)                                              | product version, the single source of truth                       |
+| [`FRIDA_VERSION`](FRIDA_VERSION)                                  | pinned Frida component version                                    |
+
+## 4. Redlines
+
+### 4.1 Git content
+
+Build outputs, dependencies, and third-party binaries stay out of Git:
+`frontend/dist/`, `frontend/node_modules/`, `src-tauri/target/`, `build/bin/`,
+installer payloads, `release/`, `*.zip`, `*.exe`, `*.dll`, `*.so`, `*.pyd`,
+`frida/`, and downloaded `frida-server` files. `frontend/dist/` is currently
+tracked from v1.0.9 and is removed in M0; add nothing there. When a build
+artifact appears in `git status`, fix `.gitignore` or the build path, not the
+commit.
+
+### 4.2 VERSION is the single source of truth
+
+Four files must carry the identical version, taken from [`VERSION`](VERSION):
+
+| File                          | Field                     |
+| ----------------------------- | ------------------------- |
+| `VERSION`                     | the line itself           |
+| `frontend/package.json`       | `version`                 |
+| `src-tauri/tauri.conf.json`   | `version`                 |
+| `src-tauri/Cargo.toml`        | `[package] version`       |
+
+Current v1.0.9 gate: `VERSION`, `frontend/package.json`, and `wails.json`
+(`info.productVersion`). The M0 upgrade extends
+[`tools/check-version.ps1`](tools/check-version.ps1) to the four-file contract
+above and drops `wails.json`. Bump `VERSION` first, sync the rest, then run the
+gate. A release tag must equal `v$(VERSION)`.
+
+### 4.3 Commits and push
+
+Use [Conventional Commits](https://www.conventionalcommits.org/): `feat:`,
+`fix:`, `refactor:`, `docs:`, `test:`, `chore:`, `ci:`, `perf:`. Subject in the
+imperative, lowercase after the type, no trailing period, one concern per commit.
+Examples: `docs: add 2.0 architecture blueprint`, `fix: bound session stderr
+reads`, `feat(ui): add ctrl+k command palette`.
+
+Commit or push only when the task or the user asks for it. The workflow commits
+after audit. Automated workflows never run `git push`; the release pipeline
+starts only from a tag a human pushed. Never force-push, never rewrite `main`,
+never commit generated files.
+
+### 4.4 UI size and styling
+
+- Components target **≤400 lines**; **500 is the hard ceiling**. `App.vue` is a
+  shell, ≤120 lines. Split by region or concern, not by extracting one-off
+  helpers.
+- Colour values live only in `frontend/src/styles/tokens.css`. Components use
+  semantic utilities or `var(--token)`: `canvas`, `chrome`, `surface`,
+  `surface-raised`, `border`, `text`, `text-muted`, `accent`, `destructive`,
+  `warning`, `success`, `code-background`, `terminal-background`. A hex, `rgb()`,
+  or named colour in a `.vue` file fails review.
+- Dark is the default; light and system are supported through the same tokens.
+  Hierarchy comes from 1px borders, not shadows or stacked cards.
+- Sans for UI; `JetBrains Mono` for code, logs, versions, and paths. Icons are
+  `lucide` line icons at 1.5px stroke.
+- `@tauri-apps/api` is imported only in `frontend/src/lib/tauri-api.ts`.
+  Components call store actions, never `invoke`.
+
+### 4.5 Layering
+
+Rust: `commands/` contains transport only — DTO mapping, validation, event
+emission, error mapping. Business logic lives in `core/`. `cfg!(windows)` appears
+only inside `platform/`. No `unwrap()` on IO, no unbounded stream reads, no
+command that spawns a child without the platform adapter.
+
+Frontend: `components → stores → lib/tauri-api → ipc`; `domain/` is pure and
+imports no Vue. One copy of each piece of state. An `AppError` is handled by
+`lib/errors.ts`, not per component.
+
+### 4.6 Security and privacy
+
+Never commit secrets, `.env`, certificates, keystores, tokens, personal logs, or
+absolute local paths. Diagnostics and bundles are redacted before export: serials,
+usernames, home paths, and tokens. Downloaded artifacts are SHA-256 verified and
+fail closed when no digest is available; archives are checked for path traversal.
+CodeShare scripts are reviewed before they run and trusted by fingerprint only
+after review. The Tauri capability set stays minimal: no shell plugin, no
+arbitrary filesystem scope, no remote script origin.
+
+## 5. Verification
+
+Run from the repository root. Report actual output; never claim a gate you did
+not run.
+
+```powershell
+# Version SSOT (four files after the M0 upgrade)
+pwsh tools/check-version.ps1
+
+# Frontend type-check + build
+npm --prefix frontend run build
+
+# Rust format, lint, tests (once src-tauri/ exists)
+cargo fmt --manifest-path src-tauri/Cargo.toml --all -- --check
+cargo clippy --manifest-path src-tauri/Cargo.toml --all-targets -- -D warnings
+cargo test --manifest-path src-tauri/Cargo.toml
+
+# Legacy Go baseline until M3
+go test ./...
+go vet ./...
+```
+
+Definition of done for a code change: the relevant commands above pass, new
+behaviour has a test at the module interface (not a private helper), no redline in
+§4 is crossed, and any contract change updates [docs/ARCHITECTURE.md](docs/ARCHITECTURE.md)
+in the same commit.
+
+## 6. Task recipes
+
+**Add a Rust module.** Put it in `src-tauri/src/core/`, give it a small interface
+with typed errors, hide the implementation, add unit tests through that
+interface, and add a row to the module map. Wire it into `AppState`; do not call
+it from another core module's internals.
+
+**Add an IPC command.** Add the command to the matching file in `commands/`,
+add request/response DTOs to `commands/dto.rs`, mirror them in
+`frontend/src/lib/types.ts`, add the row to the command table in
+`docs/ARCHITECTURE.md`, and add an integration test for the group. The command
+body stays under ~20 lines; anything longer belongs in `core/`.
+
+**Add a UI component.** Place it in the owning region under
+`frontend/src/components/`, consume tokens only, keep state in a store, and keep
+the file under 400 lines. If it needs a new IPC call, add it through
+`lib/tauri-api.ts` and a store action.
+
+**Bump the version.** Edit `VERSION`, sync the four files in §4.2, run the gate,
+and update release notes. A tag without a matching `VERSION` fails the release
+workflow.
+
+## 7. Agent behaviour
+
+Read the relevant module and this document before writing. Prefer a test-first
+red/green cycle for behaviour, especially session lifecycle, bounded reads,
+storage atomicity, and parameter rendering. Do not leave `TODO` placeholders or
+stub returns in delivered code. Do not reformat unrelated files. Do not delete
+legacy code, weaken a test, or change a public DTO to make a gate pass. When a
+requirement conflicts with a redline, stop and report the conflict with the file
+and line that caused it.

@@ -1,0 +1,912 @@
+# Frida GUI Helper 2.0 — Architecture
+
+Target release: **2.0.0**. Supersedes the v1.0.9 Wails + Go + Vue architecture.
+Status: accepted for M0. Vocabulary is defined in [GLOSSARY.md](GLOSSARY.md);
+entry wording rules in [GLOSSARY-FORMAT.md](GLOSSARY-FORMAT.md).
+
+This document is the contract for the Rust core, the IPC boundary, and the
+workbench UI. If an implementation disagrees with it, either the code or this
+document is wrong — decide which before merging.
+
+---
+
+## 1. Design vocabulary
+
+The architecture is described with **deep modules**: a large amount of behaviour
+behind a small interface, sitting at a clean seam.
+
+| Term               | Meaning here                                                                                                                                               |
+| ------------------ | ---------------------------------------------------------------------------------------------------------------------------------------------------------- |
+| **Module**         | Anything with an interface and an implementation. A Rust module, a trait plus its adapters, a Vue component, a store, or a tier-spanning slice.            |
+| **Interface**      | Everything a caller must know: signatures, invariants, ordering, error modes, configuration, performance bounds. Not just the type signature.              |
+| **Implementation** | The code behind the interface. Internal helpers are not part of the interface, even when they are separately tested.                                       |
+| **Depth**          | Leverage per unit of interface. `Frida::start` is deep: one call hides process launch, stream pumping, buffering, and exit classification.                 |
+| **Seam**           | The place where behaviour can be swapped without editing the caller. The platform trait and the tool-source resolution are seams; the IPC boundary is one. |
+| **Adapter**        | A concrete implementation of a seam: `WindowsPlatform`, `UnixPlatform`, `SystemToolSource`, `ManagedToolSource`.                                           |
+| **Leverage**       | What callers gain. Every command and every test crosses the same small surfaces.                                                                           |
+| **Locality**       | What maintainers gain. A Windows console-window fix happens once, in the platform adapter, not in twenty call sites.                                       |
+
+**One adapter means a hypothetical seam; two adapters mean a real one.** This
+repository has two real seams: the platform (Windows, Unix) and the tool source
+(system, managed). The IPC boundary has one adapter (Tauri), and storage has one
+backend (files), so neither gets a trait: both are tested through their concrete
+interface. Script provenance varies by composition — hub, local, imported,
+CodeShare — rather than by a trait with four adapters.
+
+---
+
+## 2. System shape
+
+```
+┌──────────────────────────────────────────────────────────────────────────────┐
+│ Vue 3 workbench — views, stores, domain helpers                              │
+│   Sidebar · WorkbenchHeader · ScriptEditor · ParameterBar · TerminalDrawer   │
+└───────────────────────────────┬──────────────────────────────────────────────┘
+                                │ lib/tauri-api.ts  (the only @tauri-apps/api import)
+┌───────────────────────────────▼──────────────────────────────────────────────┐
+│ IPC seam — typed commands (Result<T, AppError>) + 4 events                   │
+├──────────────────────────────────────────────────────────────────────────────┤
+│ commands/  (thin adapters: DTO mapping, validation, event emission)          │
+├──────────────────────────────────────────────────────────────────────────────┤
+│ Deep modules                                                                │
+│  toolchain · adb · frida · preflight · script_params · diagnostics           │
+│  storage · codeshare · script_hub                                            │
+├──────────────────────────────────────────────────────────────────────────────┤
+│ platform seam — WindowsPlatform / UnixPlatform                               │
+└───────────────────────────────┬──────────────────────────────────────────────┘
+                                │ child processes, files, AppCache
+                     adb · frida CLI · single-ABI frida-server
+```
+
+Dependency rule: **arrows point down only**. `commands` may call any core module;
+core modules never call `commands`; no core module imports Tauri except through
+`platform` (paths) and the event emitter injected by `commands`. The frontend
+never talks to a process or a file directly.
+
+---
+
+## 3. Target layout
+
+Only the paths under "Today" exist in the repository at M0 start. The `src-tauri/`
+tree is introduced by M0 and filled by M1–M3; treat it as the agreed target, not
+as a description of current files.
+
+```
+src-tauri/
+  Cargo.toml
+  tauri.conf.json
+  src/
+    main.rs                 # binary shell
+    lib.rs                  # Tauri builder, state, capability wiring
+    error.rs                # AppError + ErrorCode + RecoveryAction
+    events.rs               # event names, envelopes, emit helpers
+    state.rs                # AppState: Arc<...> handles for core modules
+    platform/
+      mod.rs                # Platform trait (the platform seam)
+      windows.rs            # CREATE_NO_WINDOW, Job Objects, taskkill /T
+      unix.rs               # process groups, kill(-pgid), permissions
+    core/
+      toolchain.rs          # resolution precedence + version probes
+      adb.rs                # devices, apps, processes, shell, push, forward
+      frida.rs              # session lifecycle, bounded streams, temp scripts
+      preflight.rs          # 7 checks + repairs
+      script_params.rs      # @frida-gui schema parse + safe JS rendering
+      diagnostics.rs        # classifier, log ring, redacted bundle
+      storage.rs            # profiles, settings, local scripts, trust store
+      codeshare.rs          # search, fetch, review, fingerprint trust
+      script_hub.rs         # embedded, versioned script catalog
+    commands/
+      mod.rs                # invoke_handler registration
+      dto.rs                # request/response types (camelCase over the wire)
+      device.rs  session.rs  script.rs  profile.rs
+      settings.rs  toolchain.rs  codeshare.rs  diagnostics.rs
+frontend/
+  index.html
+  package.json
+  vite.config.ts
+  tsconfig.json
+  src/
+    main.ts
+    App.vue                 # 3-region shell only (budget: ≤120 lines)
+    styles/tokens.css       # the only file with colour values
+    styles/base.css         # Tailwind v4 entry + base typography
+    lib/tauri-api.ts        # typed invoke + event subscriptions
+    lib/types.ts            # DTO mirrors of commands/dto.rs
+    lib/errors.ts           # AppError guards + recovery dispatch
+    stores/                 # module-scoped reactive stores
+    domain/                 # pure functions: palette catalog, log filter, param form
+    components/
+      layout/  device/  editor/  params/  terminal/
+      command-palette/  preflight/  profiles/  scripts/  codeshare/  settings/  ui/
+```
+
+**Today** (v1.0.9, frozen until M3): [`app.go`](../app.go),
+[`app_preflight.go`](../app_preflight.go), [`internal/`](../internal),
+[`frontend/src/`](../frontend/src), [`wails.json`](../wails.json),
+[`go.mod`](../go.mod), [`build/windows/installer/`](../build/windows/installer).
+Product metadata: [`VERSION`](../VERSION), [`FRIDA_VERSION`](../FRIDA_VERSION).
+Gates and tooling: [`tools/check-version.ps1`](../tools/check-version.ps1),
+[`tools/prepare-frida-bundle.ps1`](../tools/prepare-frida-bundle.ps1),
+[`.github/workflows/ci.yml`](../.github/workflows/ci.yml).
+
+### Legacy → 2.0 map
+
+The 2.0 modules are ports, not rewrites from memory. Every v1.0.9 behaviour has a
+named source.
+
+| v1.0.9 source                                                                                                                                                                                     | 2.0 owner                        | Change                                                     |
+| ------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------- | -------------------------------- | ---------------------------------------------------------- |
+| [`internal/toolchain/toolchain.go`](../internal/toolchain/toolchain.go)                                                                                                                           | `platform` + `core/toolchain`    | App-dir-first becomes system-first; managed dir is opt-in. |
+| [`internal/runtime/manager.go`](../internal/runtime/manager.go)                                                                                                                                   | `core/toolchain` server cache    | Four ABI servers become one on-demand ABI.                 |
+| [`internal/adb/adb.go`](../internal/adb/adb.go)                                                                                                                                                   | `core/adb.rs`                    | Same operations, structured errors, no UI strings.         |
+| [`internal/frida/frida.go`](../internal/frida/frida.go)                                                                                                                                           | `core/frida.rs`                  | Keep bounded readers; sessions gain typed state.           |
+| [`app_preflight.go`](../app_preflight.go)                                                                                                                                                         | `core/preflight.rs`              | Seven checks extracted out of `App`.                       |
+| [`internal/scriptparams/scriptparams.go`](../internal/scriptparams/scriptparams.go)                                                                                                               | `core/script_params.rs`          | Unchanged `@frida-gui` contract, no `eval`.                |
+| [`internal/diagnostics/classifier.go`](../internal/diagnostics/classifier.go), [`redact.go`](../internal/diagnostics/redact.go)                                                                   | `core/diagnostics.rs`            | Same rules, added bundle and log ring.                     |
+| [`internal/logstream/logstream.go`](../internal/logstream/logstream.go)                                                                                                                           | `core/diagnostics` ring          | Becomes the `app:log` producer.                            |
+| [`internal/profiles/store.go`](../internal/profiles/store.go), [`internal/settings/store.go`](../internal/settings/store.go), [`internal/scriptstore/store.go`](../internal/scriptstore/store.go) | `core/storage.rs`                | One atomic-write primitive for all stores.                 |
+| [`internal/codeshare/client.go`](../internal/codeshare/client.go)                                                                                                                                 | `core/codeshare.rs`              | Review-before-run and fingerprint trust preserved.         |
+| [`internal/scripts/scripts.go`](../internal/scripts/scripts.go)                                                                                                                                   | `core/script_hub.rs`             | Catalog becomes data, aligned to Frida 16/17.              |
+| [`internal/processutil/process_windows.go`](../internal/processutil/process_windows.go)                                                                                                           | `platform/windows.rs`            | Trait-isolated; Unix adapter added.                        |
+| [`app.go`](../app.go)                                                                                                                                                                             | `commands/*`                     | Split per domain; zero business logic.                     |
+| [`internal/operations/operations.go`](../internal/operations/operations.go)                                                                                                                       | `commands` + palette catalog     | Same 18 actions, now discoverable via `Ctrl+K`.            |
+| [`internal/updater/checker.go`](../internal/updater/checker.go)                                                                                                                                   | `core/toolchain` + Tauri updater | Version checks split by owned component.                   |
+
+---
+
+## 4. Rust deep-module map
+
+All eleven modules live under `src-tauri/src/`. Each entry states the **external
+interface**, what the **implementation** hides, the invariant that must never
+leak, and the milestone that lands it.
+
+### 4.1 `platform` — the OS seam (M1)
+
+```rust
+pub trait Platform: Send + Sync {
+    fn cache_dir(&self) -> Result<PathBuf, AppError>;
+    fn config_dir(&self) -> Result<PathBuf, AppError>;
+    fn find_on_path(&self, exe: &str) -> Option<PathBuf>;
+    fn command(&self, program: &Path) -> Command;        // never shows a console
+    fn terminate_tree(&self, child: &mut Child) -> Result<(), AppError>;
+    fn reveal(&self, path: &Path) -> Result<(), AppError>;
+}
+```
+
+- **Implementation hides:** Win32 `CREATE_NO_WINDOW` plus Job Objects; Unix
+  process groups and `kill(-pgid)`; per-OS executable suffixes; path encoding.
+- **Invariant:** no `cfg!(windows)` outside `platform/`. Callers never build a
+  process or kill a tree directly, so a child process can never flash a console
+  window and never outlive its session.
+- **Depth:** one trait, two adapters, every child process and every path in the
+  application.
+- **Tests:** adapter unit tests for path candidates and termination; the rest of
+  the suite runs against a fake `Platform` with a temp PATH.
+
+### 4.2 `toolchain` — resolution and version truth (M1)
+
+```rust
+pub struct Toolchain { /* resolver state */ }
+
+impl Toolchain {
+    pub fn resolve(&self, tool: Tool) -> Result<ToolBinding, AppError>;
+    pub fn snapshot(&self) -> ToolchainSnapshot;
+    pub fn set_override(&self, tool: Tool, path: Option<PathBuf>);
+}
+
+pub struct ToolBinding {
+    pub path: PathBuf,
+    pub version: Version,
+    pub source: ToolSource,       // Custom | Path | Venv | Conda | Pipx | Managed
+}
+```
+
+- **Implementation hides:** the precedence ladder (§5.1), candidate generation,
+  version probes with timeouts, probe caching, and the "explicit override must
+  not silently fall through" rule.
+- **Invariant:** every returned binding has a probed version. A path without a
+  working version probe is not a binding.
+- **Depth:** callers receive path + version + provenance; the ladder, mirror
+  policy, and install state stay inside.
+
+### 4.3 `adb` — device transport (M1)
+
+```rust
+impl Adb {
+    pub async fn devices(&self) -> Result<Vec<Device>, AppError>;
+    pub async fn apps(&self, serial: &str, include_system: bool) -> Result<Vec<AppInfo>, AppError>;
+    pub async fn processes(&self, serial: &str) -> Result<Vec<ProcessInfo>, AppError>;
+    pub async fn shell(&self, serial: &str, argv: &[String]) -> Result<ShellOutput, AppError>;
+    pub async fn push(&self, serial: &str, local: &Path, remote: &Path) -> Result<(), AppError>;
+    pub async fn forward(&self, serial: &str, local: u16, remote: u16) -> Result<(), AppError>;
+}
+```
+
+- **Implementation hides:** `adb devices -l` and `ps` parsing, multi-device
+  selection, authorization states, retries with deadlines, `su` identity
+  probing, `getprop` reads, remote path discovery, and silent subprocesses.
+- **Invariant:** a serial is always explicit; no command may implicitly target
+  "the only connected device".
+- **Depth:** the UI asks for devices/apps/processes; parsing quirks and OEM
+  differences stay here.
+
+### 4.4 `frida` — session engine (M1)
+
+```rust
+impl Frida {
+    pub async fn start(&self, req: StartRequest) -> Result<SessionInfo, AppError>;
+    pub async fn stop(&self, id: &SessionId) -> Result<SessionInfo, AppError>;
+    pub async fn restart(&self, id: &SessionId) -> Result<SessionInfo, AppError>;
+    pub fn list(&self) -> Vec<SessionInfo>;
+    pub fn logs(&self, id: &SessionId) -> Vec<SessionLogEntry>;
+}
+```
+
+- **Implementation hides:** temp script materialisation and cleanup, `-f`/`-n`
+  argument construction, bounded line readers (a 2 MB single line must not
+  deadlock or exhaust memory), per-stream ring buffers, exit-code/exit-reason
+  classification, duration, reinjection, and process-tree termination.
+- **Invariant:** stopping a session always terminates its whole tree and removes
+  its temp script, including on application shutdown; one session's output never
+  appears under another session id.
+- **Depth:** five calls replace the entire lifecycle; the registry, buffers, and
+  cleanup are invisible.
+
+### 4.5 `preflight` — preconditions (M1)
+
+```rust
+impl Preflight {
+    pub async fn run(&self, ctx: PreflightContext) -> Result<PreflightReport, AppError>;
+    pub async fn repair(&self, check: CheckId, ctx: &PreflightContext) -> Result<PreflightReport, AppError>;
+}
+```
+
+- **Implementation hides:** the seven checks (device/ADB authorization, root,
+  ABI, desktop CLI, matching server artifact, server state/version, target
+  presence), their order and short-circuiting, version compatibility, and which
+  repair belongs to which failure.
+- **Invariant:** every failing check carries a non-empty repair action; a
+  preflight never mutates the device except through `repair`.
+- **Depth:** one report drives the header badge, the dialog, and the optional
+  automatic pre-injection check.
+
+### 4.6 `script_params` — declarative inputs (M1)
+
+```rust
+pub fn parse(source: &str) -> Result<ParameterSchema, AppError>;
+pub fn render(source: &str, values: &ParamValues) -> Result<RenderedScript, AppError>;
+```
+
+- **Implementation hides:** comment-block scanning, JSON extraction, type
+  normalisation (`string`, `number`, `boolean`, `select`), default and required
+  validation, and JavaScript-literal encoding.
+- **Invariant:** values are rendered as JS literals, never concatenated; nothing
+  is evaluated. Unresolved placeholders are a validation error, not a runtime
+  surprise.
+- **Depth:** the editor parses on idle, the form renders from schema, the runner
+  renders once. No caller knows the pragma syntax.
+
+### 4.7 `diagnostics` — evidence and recovery (M1)
+
+```rust
+pub fn classify(source: &str, message: &str) -> Option<DiagnosticFinding>;
+
+impl Diagnostics {
+    pub fn bundle(&self, req: BundleRequest) -> Result<BundleOutcome, AppError>;
+}
+
+pub struct LogBuffer { /* bounded ring, redacting */ }
+```
+
+- **Implementation hides:** the rule table (spawn timeout, gadget required,
+  early end-of-stream, permission denied, version mismatch, attach target
+  missing, device unavailable), redaction of serials, usernames, home paths and
+  tokens, bundle size caps, and the bounded application log.
+- **Invariant:** anything crossing the IPC boundary or leaving in a bundle is
+  already redacted; a bundle never contains a raw environment block.
+- **Depth:** every error path gains a cause and a recovery action without local
+  matching logic.
+
+### 4.8 `storage` — durable local state (M1)
+
+```rust
+impl Storage {
+    pub fn profiles(&self) -> &ProfileStore;
+    pub fn settings(&self) -> &SettingsStore;
+    pub fn scripts(&self) -> &LocalScriptStore;
+    pub fn trust(&self) -> &TrustStore;
+}
+```
+
+- **Implementation hides:** one atomic-write primitive (temp file, flush, rename,
+  backup), cross-process locking, schema versioning and migration, corruption
+  recovery, per-store size limits, and default locations from `Platform`.
+- **Invariant:** a crash mid-write leaves either the old file or the new file,
+  never a truncated one; a corrupt file is quarantined and reported, not
+  silently replaced.
+- **Depth:** stores expose list/get/save/delete; durability is not a caller
+  concern.
+
+### 4.9 `codeshare` — third-party scripts (M1)
+
+```rust
+impl CodeShare {
+    pub async fn search(&self, query: &str, page: u32) -> Result<SearchResult, AppError>;
+    pub async fn project(&self, reference: &str) -> Result<SharedProject, AppError>;
+    pub fn trust(&self, reference: &str, fingerprint: &str) -> Result<TrustState, AppError>;
+}
+```
+
+- **Implementation hides:** HTTP with connect/read deadlines, redirect policy,
+  response size caps, JSON-with-HTML fallback parsing, on-disk response cache,
+  and fingerprint comparison against the reviewed source.
+- **Invariant:** a project's source is fetched for review before any run; a
+  changed fingerprint invalidates trust.
+- **Depth:** three calls cover browse → review → trust; transport and cache
+  failures become typed, explainable errors.
+
+### 4.10 `script_hub` — curated catalog (M3)
+
+```rust
+impl ScriptHub {
+    pub fn list(&self) -> Vec<ScriptTemplate>;
+    pub fn get(&self, id: &str) -> Option<ScriptTemplate>;
+}
+```
+
+- **Implementation hides:** embedded catalog assets, category ordering,
+  `@frida-gui` metadata parsing at load, and the Frida 16/17 API alignment
+  (deferred `hookNowOrOnLoad`, DEX dump, SSL pinning, native trace/patch).
+- **Invariant:** every shipped template parses to a valid schema and compiles as
+  JavaScript at build time; catalog order is stable across releases.
+- **Depth:** growing the hub is data, not code. The UI never knows where a
+  template came from.
+
+### 4.11 `commands` — the IPC adapter (M1)
+
+```rust
+#[tauri::command]
+pub async fn session_start(state: State<'_, AppState>, req: StartRequest)
+    -> Result<SessionInfo, AppError>;
+```
+
+- **Implementation hides:** DTO ↔ domain conversion, boundary validation, state
+  lookup, event emission (`app:log`, `session:updated`, `session:log`,
+  `runtime:progress`), and error mapping.
+- **Invariant:** a command contains no business logic and no direct process or
+  file access. Deleting a command must not delete behaviour, only transport.
+- **Depth:** intentionally shallow. It is an adapter at the IPC seam, and it
+  earns its place by keeping every other module ignorant of Tauri.
+
+---
+
+## 5. Dual-Mode Elastic Toolchain
+
+"Elastic" means resolution is **per tool**, not per install: `adb` may come from
+the system while `frida` comes from the managed directory. There is no
+all-or-nothing bundle.
+
+### 5.1 Resolution precedence
+
+| #   | Source                          | Rule                                                                                                                                     | On failure                                                     |
+| --- | ------------------------------- | ---------------------------------------------------------------------------------------------------------------------------------------- | -------------------------------------------------------------- |
+| 1   | **Custom override**             | Settings path for that tool. Must exist, be executable, and pass a version probe.                                                        | Hard error with "reset override" recovery. Never fall through. |
+| 2   | **System — PATH**               | First match on the process `PATH` (`.exe` suffix on Windows).                                                                            | Continue.                                                      |
+| 3   | **System — active venv**        | `VIRTUAL_ENV` (Windows: `Scripts`, Unix: `bin`). Matters for GUI launches that inherit no activated shell.                               | Continue.                                                      |
+| 4   | **System — conda**              | `CONDA_PREFIX` and the active environment's binary directory.                                                                            | Continue.                                                      |
+| 5   | **System — pipx**               | `PIPX_HOME` / `PIPX_BIN_DIR`, then the platform's per-user pipx binary directory.                                                        | Continue.                                                      |
+| 6   | **Optional managed dir**        | Only when the user opted in or set `toolchain.managedDir`. Installed by an explicit "prepare" action, never during a run.                | Continue to missing.                                           |
+| 7   | **Missing**                     | Typed `toolchain_missing` error naming the tool, probes attempted, and a recovery action.                                                | Fail the command.                                              |
+
+Version probing: `adb version`, `frida --version` (and `frida-ps --version` when
+present), each with a deadline and no console window. Probes are cached for the
+life of a snapshot and invalidated when an override or managed install changes.
+The snapshot is always visible in the UI, with the source label, so a surprising
+version is explainable before a run.
+
+### 5.2 Managed directory (opt-in)
+
+```
+AppCache/toolchain/managed/
+  adb/<version>/...
+  frida/<version>/...
+  meta.json            # version, source URL, sha256, installedAt
+```
+
+Installation is explicit (`toolchain_prepare`), reports through
+`runtime:progress`, verifies the archive digest before extraction, refuses path
+traversal in archives, and activates the new version only after a successful
+probe. Removal is safe at any time; the resolver falls back down the ladder.
+
+### 5.3 On-demand single-ABI server cache
+
+```
+AppCache/toolchain/server/
+  <frida-version>/
+    <abi>/frida-server          # exactly one executable
+    <abi>/meta.json             # sha256, size, source, fetchedAt, abi
+```
+
+Flow:
+
+1. Read the device ABI (`getprop ro.product.cpu.abi`) and normalise
+   `arm64-v8a → android-arm64`, `armeabi-v7a → android-arm`,
+   `x86 → android-x86`, `x86_64 → android-x86_64`. Unknown ABI fails with
+   `abi_unsupported`; there is no "best guess".
+2. Require the desktop Frida version, then look for
+   `server/<version>/<abi>/frida-server`. A cache hit re-verifies the digest
+   before use.
+3. On miss, fetch **only that ABI** from the configured mirror base URL (default:
+   official GitHub releases), honouring the system proxy and an explicit proxy
+   setting. Downloads stream to a temp file in the cache, with progress events.
+4. Verify SHA-256 against the release metadata digest, or the pinned index entry
+   shipped with the app when the host publishes no digest. **Fail closed:** no
+   digest means no install, and a mismatch deletes the temp file and reports
+   `checksum_mismatch`.
+5. Atomically rename into place, write `meta.json`, and hand the path to the
+   server manager. Nothing is executed before step 4 succeeds.
+
+Only the ABI in use is ever downloaded; changing devices fetches at most the
+new ABI. Nothing here is committed to Git.
+
+### 5.4 Version consistency
+
+The desktop CLI version and the device server version must be **exactly equal**.
+Preflight reports the pair and offers the one-click repair: stop the running
+server, fetch the matching single ABI, push, restart, re-probe. Managed mode
+pins the pair together; system mode follows whatever the user's CLI reports and
+fetches the matching artifact on demand.
+
+---
+
+## 6. Tauri 2 IPC contract
+
+### 6.1 Principles
+
+- Commands are **transport**, never behaviour. Each one is a thin adapter over a
+  core module.
+- Every command returns `Result<T, AppError>` and can therefore fail usefully.
+- Command names are `snake_case`; JSON fields are `camelCase`
+  (`#[serde(rename_all = "camelCase")]`); identifiers are strings at the
+  boundary and newtypes inside.
+- The frontend mirrors DTOs in `frontend/src/lib/types.ts`. Changing a DTO means
+  changing both sides and this table in the same commit.
+- Long-running work is a cancellable job keyed by session id or job id, never a
+  blocking call on the UI thread.
+
+### 6.2 Commands
+
+| Group       | Command                                                                                                     | Request → Response                                                     | Module        |
+| ----------- | ----------------------------------------------------------------------------------------------------------- | ---------------------------------------------------------------------- | ------------- |
+| Toolchain   | `toolchain_snapshot`                                                                                        | `()` → `ToolchainSnapshot`                                             | toolchain     |
+| Toolchain   | `toolchain_set_override`                                                                                    | `{ tool, path? }` → `ToolchainSnapshot`                                | toolchain     |
+| Toolchain   | `toolchain_prepare`                                                                                         | `{ tool, version? }` → `ToolchainSnapshot`                             | toolchain     |
+| Server      | `server_ensure`                                                                                             | `{ abi, version? }` → `ServerArtifactStatus`                           | toolchain     |
+| Server      | `server_status` / `server_start` / `server_stop`                                                            | `{ serial, remotePath? }` → `ServerStatus`                             | adb           |
+| Device      | `device_list`                                                                                               | `()` → `Device[]`                                                      | adb           |
+| Device      | `device_apps`                                                                                               | `{ serial, includeSystem }` → `AppInfo[]`                              | adb           |
+| Device      | `device_processes`                                                                                          | `{ serial }` → `ProcessInfo[]`                                         | adb           |
+| Session     | `session_start`                                                                                             | `StartRequest` → `SessionInfo`                                         | frida         |
+| Session     | `session_stop` / `session_restart`                                                                          | `{ sessionId }` → `SessionInfo`                                        | frida         |
+| Session     | `session_list`                                                                                              | `()` → `SessionInfo[]`                                                 | frida         |
+| Session     | `session_logs`                                                                                              | `{ sessionId, afterSeq? }` → `SessionLogEntry[]`                       | frida         |
+| Preflight   | `preflight_run`                                                                                             | `PreflightContext` → `PreflightReport`                                 | preflight     |
+| Preflight   | `preflight_repair`                                                                                          | `{ checkId, context }` → `PreflightReport`                             | preflight     |
+| Script      | `script_parse`                                                                                              | `{ source }` → `ParameterSchema`                                       | script_params |
+| Script      | `script_hub_list`                                                                                           | `()` → `ScriptTemplate[]`                                              | script_hub    |
+| Script      | `script_local_list` / `script_local_save` / `script_local_delete` / `script_local_record_run`               | local script DTOs                                                      | storage       |
+| Script      | `script_import`                                                                                             | `()` → `ImportedScript?` (native dialog)                               | storage       |
+| Profile     | `profile_list` / `profile_get` / `profile_save` / `profile_delete` / `profile_last` / `profile_mark_run`    | profile DTOs                                                           | storage       |
+| Settings    | `settings_get` / `settings_save`                                                                            | `Settings`                                                             | storage       |
+| CodeShare   | `codeshare_search`                                                                                          | `{ query, page }` → `SearchResult`                                     | codeshare     |
+| CodeShare   | `codeshare_project`                                                                                         | `{ reference }` → `SharedProject`                                      | codeshare     |
+| CodeShare   | `codeshare_trust`                                                                                           | `{ reference, fingerprint }` → `TrustState`                            | codeshare     |
+| Diagnostics | `diagnostics_classify`                                                                                      | `{ source, message }` → `DiagnosticFinding?`                           | diagnostics   |
+| Diagnostics | `diagnostics_bundle`                                                                                        | `BundleRequest` → `BundleOutcome { path, sizeBytes, redactions }`      | diagnostics   |
+| Logs        | `log_list` / `log_clear`                                                                                    | `{ afterSeq? }` → `LogEntry[]`                                         | diagnostics   |
+
+Validation at the boundary: non-empty serial, non-empty script source, values
+matching the schema, paths inside allowed roots for import, and bundle output
+inside the chosen directory. Failures are `AppError` values, not panics.
+
+### 6.3 `AppError` envelope
+
+```rust
+#[derive(Debug, Serialize)]
+#[serde(rename_all = "camelCase")]
+pub struct AppError {
+    pub code: ErrorCode,
+    pub message: String,              // safe to display, already redacted
+    pub detail: Option<String>,       // redacted, capped at 4 KiB
+    pub recovery: Option<RecoveryAction>,
+    pub retryable: bool,
+}
+
+#[derive(Debug, Serialize)]
+#[serde(rename_all = "camelCase")]
+pub struct RecoveryAction {
+    pub kind: RecoveryKind,           // Retry | Redetect | StartServer | FetchServer |
+                                      // AttachInstead | OpenSettings | ResetOverride |
+                                      // RunPreflight | ReviewScript
+    pub label: String,
+    pub target: Option<String>,       // check id, session id, reference, tool name
+}
+```
+
+`ErrorCode` (stable, string-serialised): `toolchain_missing`,
+`toolchain_version_mismatch`, `toolchain_probe_failed`, `adb_unavailable`,
+`device_not_found`, `device_unauthorized`, `abi_unsupported`,
+`server_not_running`, `server_version_mismatch`, `server_push_failed`,
+`target_not_found`, `spawn_timeout`, `session_not_found`, `session_exited`,
+`script_invalid`, `params_invalid`, `storage_corrupt`, `storage_io`,
+`codeshare_unreachable`, `codeshare_fingerprint_mismatch`, `download_failed`,
+`checksum_mismatch`, `cancelled`, `internal`.
+
+TypeScript mirror:
+
+```ts
+export interface AppError {
+  code: ErrorCode;
+  message: string;
+  detail?: string;
+  recovery?: { kind: RecoveryKind; label: string; target?: string };
+  retryable: boolean;
+}
+```
+
+Rules: `message` is user-facing and localisable; `detail` is for the terminal and
+the bundle; a raw command line may appear in `detail` only after path and serial
+redaction. Panics never cross the boundary — the command wrapper converts them to
+`internal`.
+
+### 6.4 Events
+
+Three fields of the envelope are fixed: `seq` (monotonic per process), `at`
+(RFC 3339), and `payload`. Event names are additive-only; renaming one is a
+breaking change.
+
+| Event                | Payload                                                                                             | Emitted when                                    |
+| -------------------- | --------------------------------------------------------------------------------------------------- | ----------------------------------------------- |
+| `app:log`            | `{ seq, at, level, source, message, finding? }`                                                     | any application/ADB/CLI log line                |
+| `session:updated`    | `SessionInfo`                                                                                       | session state, exit code, or duration changes   |
+| `session:log`        | `{ sessionId, seq, at, stream, level, message }`                                                    | per-session stdout/stderr/system line           |
+| `runtime:progress`   | `{ jobId, phase, stage, version?, asset?, abi?, downloadedBytes, totalBytes?, percent?, message? }` | tool or server download/verify/install          |
+
+```ts
+type LogLevel = "debug" | "info" | "warn" | "error";
+type SessionState = "starting" | "running" | "stopping" | "exited" | "failed";
+type RuntimePhase = "resolve" | "download" | "verify" | "install" | "done" | "failed";
+```
+
+`app:log` is the renamed v1.0.9 `log:new`, so the log console keeps working while
+the name matches the 2.0 domain. `session:updated` and `session:log` keep their
+v1.0.9 names; `runtime:progress` keeps its name and gains `jobId` and `abi`.
+
+The frontend subscribes once in `lib/tauri-api.ts`, fans out to stores by event
+name, and never registers ad-hoc listeners inside components. Events are
+best-effort: anything needed for correctness is also returned by a command
+(`session_logs`, `log_list`, `toolchain_snapshot`).
+
+### 6.5 Lifecycle and capabilities
+
+On startup: resolve the toolchain snapshot, load settings, and start no
+processes. On window close: stop all sessions, wait with a deadline, remove temp
+scripts, flush stores. Tauri capabilities allow `core:default`, dialog open/save,
+and opener for documentation links only — no shell plugin, no arbitrary FS
+scope. CSP: local scripts and styles only; inline styles are permitted because
+CodeMirror injects them; no remote script or font origin.
+
+---
+
+## 7. Frontend architecture
+
+### 7.1 Layers and dependency rule
+
+```
+components/  (views, no business rules; emit intents)
+    ↓
+stores/      (reactive state, one module per concern, commands as actions)
+    ↓
+lib/tauri-api.ts  (typed invoke + event fan-out; the only Tauri import)
+    ↓
+lib/types.ts      (DTO mirrors)
+
+domain/      (pure functions; imported by stores and components; imports none of the above)
+```
+
+A component may read a store, call an action, and render. It may not call
+`invoke`, parse an `AppError`, or keep a second copy of server state. A store may
+not contain JSX or Tailwind classes. `domain/` has no Vue import, which makes it
+testable with plain unit tests.
+
+No router. The workbench is one screen; Settings, Script Library, CodeShare, and
+Preflight are overlays or sidebar panels. Deep links are not a product
+requirement and a router would add a second navigation model beside the sidebar.
+
+### 7.2 Semantic tokens (T3 Code)
+
+Colour values exist **only** in `frontend/src/styles/tokens.css`. Components use
+Tailwind utilities generated from those tokens or `var(--token)`; a hex, `rgb()`,
+or named colour in a `.vue` file is a review failure (except inside
+`tokens.css`).
+
+| Token                   | Role                                             |
+| ----------------------- | ------------------------------------------------ |
+| `--canvas`              | application background, the lowest layer         |
+| `--chrome`              | sidebar and header chrome                        |
+| `--surface`             | panels, editor gutter background                 |
+| `--surface-raised`      | dialogs, popovers, active rows                   |
+| `--border`              | 1px separators; hierarchy comes from borders     |
+| `--text`                | primary text                                     |
+| `--text-muted`          | secondary labels, metadata, placeholders         |
+| `--accent`              | primary action, focus ring, selected state       |
+| `--destructive`         | stop, delete, failed state                       |
+| `--warning`             | degraded state, version mismatch                 |
+| `--success`             | connected, verified, running                     |
+| `--code-background`     | CodeMirror canvas                                |
+| `--terminal-background` | terminal drawer canvas                           |
+
+Tailwind v4 wiring (single entry, values swapped by theme):
+
+```css
+@import "tailwindcss";
+
+@theme inline {
+  --color-canvas: var(--canvas);
+  --color-chrome: var(--chrome);
+  --color-surface: var(--surface);
+  --color-surface-raised: var(--surface-raised);
+  --color-border: var(--border);
+  --color-text: var(--text);
+  --color-text-muted: var(--text-muted);
+  --color-accent: var(--accent);
+  --color-destructive: var(--destructive);
+  --color-warning: var(--warning);
+  --color-success: var(--success);
+  --font-sans: "Inter", system-ui, sans-serif;
+  --font-mono: "JetBrains Mono", ui-monospace, monospace;
+}
+
+:root { color-scheme: light; --canvas: #f7f8fa; /* ... */ }
+:root[data-theme="dark"] { color-scheme: dark; --canvas: #0b0c0e; /* ... */ }
+```
+
+Dark is the default. The theme store writes `data-theme="light|dark"`; the
+`system` preference resolves through `matchMedia("(prefers-color-scheme: dark)")`
+and keeps listening. Components never branch on the theme.
+
+Visual rules: 1px borders instead of shadows and cards; `lucide` line icons at
+1.5px stroke; sans for UI and `JetBrains Mono` for code, logs, versions, and
+paths; focus is always visible via `--accent`; motion is limited to 120–160 ms
+opacity/transform and respects `prefers-reduced-motion`.
+
+### 7.3 Three-region workbench
+
+```
+┌──────────────────┬──────────────────────────────────────────────────────────────┐
+│ Sidebar          │ WorkbenchHeader                                              │
+│ (collapsible)    │ target · Attach/Spawn · preflight badge · Inject/Stop/Save   │
+│                  ├───────────────────────────────────────────┬──────────────────┤
+│ DeviceSwitcher   │ ScriptEditor (CodeMirror 6)               │ ParameterBar     │
+│ Profiles         │                                           │ (collapsible)    │
+│ Targets          │                                           │                  │
+│ Scripts/CodeShare├───────────────────────────────────────────┴──────────────────┤
+│                  │ TerminalDrawer (resizable, collapsible)                      │
+│ Toolchain status │ Session tabs · log stream · filters · error recovery         │
+└──────────────────┴──────────────────────────────────────────────────────────────┘
+```
+
+| Region              | Components                                                                                       | Owns                                                                              | Line budget |
+| ------------------- | ------------------------------------------------------------------------------------------------ | --------------------------------------------------------------------------------- | ----------- |
+| **Sidebar**         | `layout/Sidebar`, `device/DeviceSwitcher`, `profiles/ProfileMenu`, `scripts/ScriptLibrary`       | device selection, root/ABI/server pills, context navigation, toolchain status     | 300 each    |
+| **WorkbenchHeader** | `layout/WorkbenchHeader`, `preflight/PreflightDialog`                                            | target selector, mode switch, preflight badge, inject/stop/reinject, save profile | 250 each    |
+| **Editor**          | `editor/ScriptEditor`, `EditorToolbar`, `FindBar`, `params/ParameterBar`                         | CodeMirror instance, find/format, schema refresh, parameter values                | 300 each    |
+| **TerminalDrawer**  | `layout/TerminalDrawer`, `terminal/SessionTabs`, `LogStream`, `LogFilterBar`, `ErrorRecoveryBar` | per-session tabs, live logs, filtering, recovery actions, drag height             | 300 each    |
+| **Overlays**        | `command-palette/CommandPalette`, `settings/SettingsDialog`, `codeshare/FingerprintReview`       | command search, settings, review-before-run                                       | 350 each    |
+
+`App.vue` is the shell only: grid, region visibility, resize state, global
+keybindings, and event subscription. Budget ≤120 lines. Hard ceiling for any
+component is 500 lines; the target is 400. A file that approaches the ceiling is
+split by region or concern, not by "helpers".
+
+Responsive rule: at ≥1280px `ParameterBar` is a right rail; below that it
+collapses into a toggleable panel under the header. `TerminalDrawer` remembers
+its height in settings and clamps between 160px and 50% of the viewport.
+
+### 7.4 CodeMirror 6 seam
+
+`ScriptEditor.vue` is the only component that constructs an `EditorView`.
+Extensions are assembled in `editor/editor-extensions.ts`: JavaScript language,
+history/keymap, search panel, lint gutter, Frida completion source, and a theme
+built from the semantic tokens. The editor talks to the rest of the app through
+three props/emits only: `source` in, `change` out, `parse-parameters` intent out.
+Schema parsing is debounced (300 ms) and performed by `script_parse`, keeping the
+pragma implementation entirely out of the frontend. The editor chunk is lazy
+loaded (`defineAsyncComponent`) so first paint does not pay for it.
+
+### 7.5 Command palette (Ctrl+K)
+
+The palette is a single overlay over a static catalog in
+`domain/command-catalog.ts`. It carries the eighteen v1.0.9 operations, so the
+diagnostic surface does not regress:
+
+`device-abi`, `android-version`, `root-check`, `toolchain-report`,
+`frida-server-pid`, `frida-server-user`, `frida-server-path`,
+`frida-server-version`, `frida-compat-report`, `frida-server-start`,
+`frida-server-stop`, `frida-server-log`, `frida-logcat`, `adb-forward-frida`,
+`frida-devices`, `frida-smoke-usb`, `frida-processes`, `frida-apps`.
+
+Each entry has `id`, `title`, `group` (Diagnostics / Server / Device / Run),
+`keywords`, `enabled(state)`, and `run(context)`. Palette navigation commands
+(open settings, switch theme, save profile, toggle terminal) are grouped
+separately and do not count toward the eighteen. Keyboard: `Ctrl+K` opens,
+arrows move, `Enter` runs, `Esc` closes; focus is trapped and restored.
+
+### 7.6 Terminal drawer behaviour
+
+One tab per session plus a System tab. Each tab shows level and stream badges,
+auto-follows the tail until the user scrolls up, and caps rendering at 1,000
+lines (backend ring keeps 2,000 per session). Filtering is level + keyword,
+performed in `domain/log-filter.ts`. When `diagnostics_classify` returns a
+finding for the newest error, `ErrorRecoveryBar` shows the cause and the recovery
+action instead of a raw stack. Copy/export operate on the visible selection, and
+export always passes through redaction.
+
+---
+
+## 8. Architecture decisions
+
+### ADR-001 — Tauri 2 instead of Wails
+
+**Decision.** Build the 2.0 desktop shell on Tauri 2 with a Rust core and a
+system WebView.
+
+**Why.** v1.0.9 ships a 418 MB portable Python runtime plus a Wails/Go bridge.
+Tauri produces a small executable, uses the OS WebView instead of bundling
+Chromium, and gives a typed, serialisable boundary between UI and core. Rust
+makes process, path, and error handling explicit, which is exactly where the v1
+bugs lived (console windows, orphaned children, unbounded stream reads). The
+Tauri 2 plugin set covers dialogs, opener, and updater without a custom bridge.
+
+**Costs.** WebView2 must exist on old Windows 10 machines; Rust raises the
+contribution bar; every DTO must be declared twice (Rust and TypeScript).
+Mitigations: Windows-first support with a WebView2 bootstrapper in the installer,
+DTO mirrors checked in the same commit, and commands kept thin so most tests live
+in Rust where no webview is needed.
+
+**Rejected.** Staying on Wails keeps Go and the Python payload; Electron wins on
+uniformity but loses the size and memory goals by an order of magnitude.
+
+### ADR-002 — Dual-Mode Elastic Toolchain instead of a bundled Python runtime
+
+**Decision.** Resolve `adb` and `frida` from the host first, with an optional
+managed directory and an on-demand single-ABI server cache.
+
+**Why.** Most users already have a working Frida install, often pinned by their
+own environment. Bundling duplicates it, freezes the version, and dominates the
+installer. System-first removes the download entirely for prepared hosts;
+managed mode remains available for offline or version-locked setups. Fetching one
+ABI instead of four removes three unused executables from every install.
+
+**Costs.** Host variance: a broken PATH, a stale venv, or a mismatched server.
+Mitigations: visible provenance in the snapshot, hard failure for invalid
+explicit overrides, exact version comparison in preflight, and one-click repair.
+
+**Rejected.** Bundling a Python runtime (size, version lock); requiring a global
+`pip install frida-tools` (excludes non-Python users and CI images).
+
+### ADR-003 — CodeMirror 6 instead of Monaco
+
+**Decision.** Use CodeMirror 6 for the script editor.
+
+**Why.** Monaco is roughly 11 MB of assets before any language feature and brings
+a worker-based language service this product does not need. CodeMirror 6 provides
+JavaScript editing, search, linting, and a small extension surface for Frida
+snippets and `@frida-gui` diagnostics at a fraction of the size, and its theme is
+plain CSS variables, matching the token system. Lazy loading keeps it off the
+first-paint path.
+
+**Costs.** Fewer out-of-the-box IDE features (no built-in multi-file project
+model, no TypeScript service). Mitigations: explicit find/replace keymap, a
+snippet completion source generated from `script_hub`, and lint diagnostics
+produced by `script_parse` rather than a full language server.
+
+**Rejected.** Monaco (size, worker complexity); a plain `<textarea>` (no
+highlighting, search, or extension seam).
+
+---
+
+## 9. Migration roadmap
+
+Legacy Go/Wails code stays in the tree and remains buildable through M2 so
+v1.0.9 can still be released from a tag. It is frozen: bug fixes only, no new
+features.
+
+| Milestone | Scope                                                                                                                                                                                  | Exit criteria                                                                                                                               |
+| --------- | -------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------- | ------------------------------------------------------------------------------------------------------------------------------------------- |
+| **M0**    | These docs; Git hygiene (no `dist/`, no binaries); Tauri 2 skeleton in `src-tauri/`; Tailwind v4 tokens; CodeMirror placeholder; four-file version check; minimal CI.                  | `cargo check`, frontend type-check + build, and the version gate pass; `.gitignore` blocks every build artifact; docs link-check clean.     |
+| **M1**    | All eleven Rust modules with unit tests; IPC commands and the four events wired; no UI redesign yet.                                                                                   | `cargo test` and `cargo clippy --all-targets -- -D warnings` green; every command maps to a module; no `cfg!(windows)` outside `platform/`. |
+| **M2**    | Three-region workbench; tokens; CodeMirror editor; parameter bar; command palette; terminal drawer; preflight dialog.                                                                  | No component over 500 lines; no colour literal outside `tokens.css`; v1.0.9 injection, stop, reinject, and log flows usable end to end.     |
+| **M3**    | Script Hub aligned to Frida 16/17; Profiles one-click run; local scripts and CodeShare review/trust; settings and toolchain switching; **retire Go/Wails**.                            | Parity checklist signed against v1.0.9; full Rust + frontend suite green; legacy files deleted only after parity.                           |
+| **M4**    | CI/release on Tauri (clippy, test, frontend build, Windows NSIS + portable, SHA256SUMS); bilingual README; `v2.0.0` release notes; polish.                                             | Tagged release installs on clean Windows 10/11; installer < 15 MB; CI green on `main`; no binary or secret in Git history for the tag.      |
+
+### Legacy retirement (M3, gated on parity)
+
+Delete in one atomic commit after the parity checklist passes:
+[`main.go`](../main.go), [`app.go`](../app.go),
+[`app_preflight.go`](../app_preflight.go),
+[`app_preflight_test.go`](../app_preflight_test.go),
+[`app_profiles.go`](../app_profiles.go),
+[`app_diagnostics.go`](../app_diagnostics.go), [`internal/`](../internal),
+[`wails.json`](../wails.json), [`go.mod`](../go.mod), [`go.sum`](../go.sum),
+[`frontend/wailsjs/`](../frontend/wailsjs), and the Wails installer payload under
+[`build/windows/installer/`](../build/windows/installer). Keep the v1.0.9 tag and
+its release notes as the historical record.
+
+Parity means every v1.0.9 capability listed in the project north star is
+reachable in 2.0 with equal or better behaviour: device discovery, app/process
+lists, server push/start/stop, seven preflight checks with repair, concurrent
+sessions with bounded output and reinjection, `@frida-gui` forms, profiles,
+error classification and redacted bundles, CodeShare review/trust, and the script
+hub.
+
+### Success measures
+
+| Measure                             | Target                                  |
+| ----------------------------------- | --------------------------------------- |
+| Windows installer                   | < 15 MB                                 |
+| Frontend dist, all chunks           | < 1.5 MB, no chunk near Monaco's 11 MB  |
+| Initial JS (gzip, editor excluded)  | < 250 KB                                |
+| Editor chunk (gzip, lazy)           | < 350 KB                                |
+| Cold start to interactive shell     | < 1.5 s on a clean Windows 11 machine   |
+| Idle memory, one device, no session | < 150 MB                                |
+| UI component size                   | ≤400 lines target, 500 hard ceiling     |
+
+---
+
+## 10. Quality gates
+
+Run from the repository root. Gates marked "now" work at M0 start; gates marked
+"2.0" apply as soon as `src-tauri/` lands.
+
+```powershell
+# Version SSOT across VERSION, frontend/package.json, tauri.conf.json, Cargo.toml
+pwsh tools/check-version.ps1
+
+# Frontend type-check + production build
+npm --prefix frontend run build
+
+# Rust format, lint, tests (2.0)
+cargo fmt --manifest-path src-tauri/Cargo.toml --all -- --check
+cargo clippy --manifest-path src-tauri/Cargo.toml --all-targets -- -D warnings
+cargo test --manifest-path src-tauri/Cargo.toml
+
+# Legacy baseline, until M3 retires it (now)
+go test ./...
+go vet ./...
+```
+
+Test strategy follows the interfaces: `toolchain` runs against a fake `Platform`
+with controlled PATH fixtures; `frida` runs against a stub CLI that emits scripted
+streams, with the bounded reader tested directly; `storage` runs against temp
+directories including truncated and corrupt files; `codeshare` uses an injected
+transport so no test touches the network; `preflight` uses fake ADB/frida
+bindings. `commands` is covered by a small integration test per group, not by
+duplicating core assertions.
+
+---
+
+## 11. Risks and open questions
+
+- **WebView2 on managed Windows 10 images.** The installer must bootstrap it or
+  fail with a clear message; otherwise the size win becomes a support burden.
+- **Corporate proxies and mirrors.** The server cache must honour system proxy
+  settings and a user-supplied mirror; TLS errors need the same actionable
+  treatment as missing artifacts.
+- **Frida API drift.** Frida 17 removed long-deprecated APIs; the script hub is
+  versioned data and must declare the API generation it targets.
+- **CodeShare availability and terms.** Fetches are cached, size-capped, and
+  review-first; an outage degrades to cached content and local scripts.
+- **Legacy freeze discipline.** Until M3, a v1.0.9 fix must be applied to Go and,
+  when the equivalent exists, to the Rust port. Duplicate work is accepted for
+  one milestone to keep releases possible.

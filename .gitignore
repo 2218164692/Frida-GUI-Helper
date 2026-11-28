@@ -54,3 +54,6 @@ id_ed25519*
 .idea/
 .vscode/
 *.swp
+
+# Local T3 Code workflows
+.t3/
