@@ -583,18 +583,34 @@ pub struct SharedProject { pub reference: String, pub id: String, pub name: Stri
 
 ```rust
 impl ScriptHub {
-    pub fn list(&self) -> Vec<ScriptTemplate>;
-    pub fn get(&self, id: &str) -> Option<ScriptTemplate>;
+    pub fn list() -> Vec<ScriptTemplate>;   // catalog order, always
+    pub fn get(id: &str) -> Option<ScriptTemplate>;
+}
+
+pub struct ScriptTemplate {
+    pub id: &'static str,               // kebab-case, legacy ids frozen
+    pub name: &'static str,
+    pub category: &'static str,         // one of the ordered CATEGORIES
+    pub description: &'static str,
+    pub api_generation: &'static str,   // "16/17"
+    pub tags: &'static [&'static str],
+    pub source: String,                 // loader prelude already prepended
+    pub parameter_count: usize,         // derived from the @frida-gui block
 }
 ```
 
-- **Implementation hides:** embedded catalog assets, category ordering,
-  `@frida-gui` metadata parsing at load, and the Frida 16/17 API alignment
-  (deferred `hookNowOrOnLoad`, DEX dump, SSL pinning, native trace/patch).
-- **Invariant:** every shipped template parses to a valid schema and compiles as
-  JavaScript at build time; catalog order is stable across releases.
-- **Depth:** growing the hub is data, not code. The UI never knows where a
-  template came from.
+- **Implementation hides:** embedded catalog assets (`core/script_hub/templates/`,
+  `include_str!`), category ordering, the shared `hookNowOrOnLoad` prelude, the
+  `@frida-gui` metadata parsing that derives `parameter_count`, and the Frida
+  16/17 API alignment (deferred module hooking, DEX dump, SSL pinning, native
+  trace/patch, pointer-instance reads and writes).
+- **Invariant:** every shipped template parses to a valid schema, renders from its
+  own defaults with no `{{…}}` left, and uses no API Frida 17 removed
+  (`Module.findExportByName(null, …)`, `Memory.read*`, `Memory.write*`,
+  `enumerateRangesSync`, `enumerateModulesSync`). Catalog order follows
+  `CATEGORIES` and is pinned by a test.
+- **Depth:** growing the hub is data, not code — one table row and one asset. The
+  UI never knows where a template came from.
 
 ### 4.11 `commands` — the IPC adapter (M1)
 

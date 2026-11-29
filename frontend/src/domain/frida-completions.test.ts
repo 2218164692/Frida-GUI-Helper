@@ -47,6 +47,40 @@ describe("completion catalog", () => {
     assert.equal(moduleLabels.includes("getExportByName"), false);
   });
 
+  it("offers the pointer's own memory accessors instead of the removed Memory globals", () => {
+    const labels = FRIDA_COMPLETIONS.filter((entry) => entry.owner === "Memory").map(
+      (entry) => entry.label
+    );
+
+    for (const removed of [
+      "readByteArray",
+      "writeByteArray",
+      "readUtf8String",
+      "writeUtf8String",
+      "readPointer",
+      "writePointer",
+      "readU32",
+      "writeU32"
+    ]) {
+      assert.equal(
+        labels.includes(removed),
+        false,
+        `Memory.${removed} was removed in Frida 17`
+      );
+    }
+
+    assert.ok(labels.includes("alloc"));
+    assert.ok(labels.includes("patchCode"));
+
+    for (const entry of FRIDA_COMPLETIONS) {
+      assert.equal(
+        /Memory\.(read|write)/.test(entry.detail),
+        false,
+        `${entry.owner}.${entry.label} still documents a removed Memory accessor`
+      );
+    }
+  });
+
   it("writes snippets that use only globals the catalog also offers", () => {
     for (const snippet of FRIDA_SNIPPETS) {
       const insert = snippet.insert ?? "";

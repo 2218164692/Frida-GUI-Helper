@@ -10,6 +10,7 @@ pub mod diagnostics;
 pub mod frida;
 pub mod operations;
 pub mod preflight;
+pub mod script_hub;
 pub mod script_params;
 pub mod storage;
 pub mod toolchain;

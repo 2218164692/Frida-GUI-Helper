@@ -7,7 +7,10 @@
  * CodeMirror completions, so the catalog and the formatter stay testable under
  * plain Node. The catalog prefers the Frida 17 spelling of every global and
  * keeps the deprecated 16 alias in `detail` instead of the completion label, so
- * a completed line never lands on an API that 17 removed.
+ * a completed line never lands on an API that 17 removed. Memory reads and
+ * writes follow the same rule: they are the pointer's own methods
+ * (`pointer.readU32()`, `pointer.writeByteArray(bytes)`), so only the allocation,
+ * scan, and patch helpers are offered under `Memory`.
  */
 
 /** What a completion inserts: a value, a call, or a whole block. */
@@ -157,12 +160,6 @@ const MEMBERS: Readonly<Record<string, readonly Row[]>> = {
     ["allocUtf16String", "function", "Memory.allocUtf16String(text) → NativePointer"],
     ["allocAnsiString", "function", "Memory.allocAnsiString(text) → NativePointer"],
     ["allocSize", "function", "Memory.allocSize(pointer) → number (Frida 17)"],
-    ["readByteArray", "function", "Memory.readByteArray(address, length) → ArrayBuffer"],
-    ["writeByteArray", "function", "Memory.writeByteArray(address, bytes)"],
-    ["readUtf8String", "function", "Memory.readUtf8String(address[, size]) → string"],
-    ["writeUtf8String", "function", "Memory.writeUtf8String(address, text)"],
-    ["readPointer", "function", "Memory.readPointer(address) → NativePointer"],
-    ["writePointer", "function", "Memory.writePointer(address, value)"],
     ["scan", "function", "Memory.scan(address, size, pattern, callbacks)"],
     ["scanSync", "function", "Memory.scanSync(address, size, pattern) → Match[]"],
     ["patchCode", "function", "Memory.patchCode(address, size, apply)"],

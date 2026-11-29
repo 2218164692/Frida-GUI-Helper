@@ -236,3 +236,50 @@ fn script_parse_and_diagnostics_classify_round_trip_through_the_wire() {
     );
     assert_eq!(field(&finding, "code"), &json!("spawn-timeout"));
 }
+
+#[test]
+fn script_hub_list_answers_the_catalog_over_the_wire() {
+    let harness = Harness::new();
+    let ipc = harness.dispatch();
+
+    let templates: Vec<Value> = ipc.invoke("script_hub_list", json!({}));
+
+    assert_eq!(templates.len(), 14, "the hub ships fourteen templates");
+    assert_eq!(
+        wire_keys(&templates[0]),
+        [
+            "apiGeneration",
+            "category",
+            "description",
+            "id",
+            "name",
+            "parameterCount",
+            "source",
+            "tags"
+        ],
+        "the template field names are camelCase on the wire"
+    );
+    assert_eq!(field(&templates[0], "id"), &json!("connection-probe"));
+
+    let ids: Vec<&str> = templates
+        .iter()
+        .map(|template| {
+            template
+                .get("id")
+                .and_then(Value::as_str)
+                .expect("every template carries an id")
+        })
+        .collect();
+    assert!(ids.contains(&"ssl-pinning-basic"));
+    assert!(ids.contains(&"native-hook-deferred"));
+
+    let dump = templates
+        .iter()
+        .find(|template| field(template, "id") == &json!("dex-memory-dump"))
+        .expect("the DEX dump is listed");
+    assert_eq!(field(dump, "parameterCount"), &json!(4));
+    assert!(field(dump, "source")
+        .as_str()
+        .expect("the source is a string")
+        .contains("@frida-gui"));
+}

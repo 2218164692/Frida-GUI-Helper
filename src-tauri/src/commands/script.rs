@@ -1,14 +1,16 @@
-//! Scripts: the `@frida-gui` schema and the local library.
+//! Scripts: the `@frida-gui` schema, the curated hub, and the local library.
 //!
 //! `script_parse` is pure — it reads a string and returns the form the script
 //! declares — so the editor can show the parameter panel before anything is
-//! saved or run (docs/ARCHITECTURE.md §4.6). The library commands are the store's
-//! own interface, one call each.
+//! saved or run (docs/ARCHITECTURE.md §4.6). `script_hub_list` hands the editor
+//! the shipped templates, and the library commands are the store's own
+//! interface, one call each.
 
 use std::path::Path;
 
 use tauri::State;
 
+use crate::core::script_hub::{ScriptHub, ScriptTemplate};
 use crate::core::script_params::{self, ParameterSchema};
 use crate::core::storage::{LocalScript, ScriptSaveRequest};
 use crate::error::AppError;
@@ -29,6 +31,21 @@ pub fn script_parse(request: dto::ScriptParseRequest) -> Result<Option<Parameter
     let source = required(&request.source, "source")?;
 
     script_params::parse(source)
+}
+
+/// Every curated Script Hub template, in catalog order.
+///
+/// The hub is compiled-in data: this command reads no file, no device, and no
+/// setting, so it answers identically in browser preview and offline. The
+/// parameter schema travels with the source, which is what lets the editor show
+/// a template's form before the `script_parse` round trip lands.
+///
+/// # Errors
+///
+/// Currently infallible; the `Result` keeps the seam uniform.
+#[tauri::command]
+pub fn script_hub_list() -> Result<Vec<ScriptTemplate>, AppError> {
+    Ok(ScriptHub::list())
 }
 
 /// Every saved script, favourites first within the store's own order.

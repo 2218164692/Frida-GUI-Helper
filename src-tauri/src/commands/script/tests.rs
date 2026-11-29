@@ -158,3 +158,39 @@ fn script_import_refuses_a_directory_and_a_blank_path() {
         .expect_err("a blank path names nothing");
     assert_eq!(error.code, ErrorCode::ParamsInvalid);
 }
+
+#[test]
+fn script_hub_list_returns_the_curated_catalog_in_order() {
+    let listed = script_hub_list().expect("the hub is embedded data");
+
+    assert_eq!(listed.len(), 14);
+    assert_eq!(listed[0].id, "connection-probe", "catalog order is stable");
+    assert!(
+        listed.iter().all(|template| template.parameter_count <= 5),
+        "a template form stays small enough to fill in"
+    );
+
+    let with_schema = listed
+        .iter()
+        .filter(|template| template.parameter_count > 0)
+        .count();
+    assert!(
+        with_schema >= 6,
+        "the hub must exercise the @frida-gui form, not only raw scripts"
+    );
+
+    let encoded = serde_json::to_value(&listed[1]).expect("a template serialises");
+    assert_eq!(
+        wire_keys(&encoded),
+        [
+            "apiGeneration",
+            "category",
+            "description",
+            "id",
+            "name",
+            "parameterCount",
+            "source",
+            "tags"
+        ]
+    );
+}

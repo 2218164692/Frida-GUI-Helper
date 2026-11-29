@@ -42,6 +42,7 @@ import type {
   RuntimeProgressEvent,
   ScriptParseRequest,
   ScriptSaveRequest,
+  ScriptTemplate,
   SearchResult,
   ServerArtifact,
   ServerStatus,
@@ -191,6 +192,14 @@ export const preflightRepair = (
 /** `script_parse` — the `@frida-gui` schema, or `null` when the script has none. */
 export const scriptParse = (request: ScriptParseRequest): Promise<ParameterSchema | null> =>
   call("script_parse", request);
+
+/**
+ * `script_hub_list` — the curated template catalog, in catalog order.
+ *
+ * Embedded data on the Rust side, so the hub renders in browser preview and on a
+ * host with no toolchain resolved.
+ */
+export const scriptHubList = (): Promise<ScriptTemplate[]> => call("script_hub_list");
 
 /** `script_local_list` — scripts saved on this machine. */
 export const scriptLocalList = (): Promise<LocalScript[]> => call("script_local_list");

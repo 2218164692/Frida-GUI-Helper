@@ -504,6 +504,24 @@ export interface ScriptParseRequest {
   source: string;
 }
 
+/**
+ * Mirrors `script_hub::ScriptTemplate` — one curated catalog entry.
+ *
+ * `parameterCount` is derived from the source's `@frida-gui` block on the Rust
+ * side, so a hub card can show "3 inputs" without parsing the script a second
+ * time here; `source` is what actually loads into the editor.
+ */
+export interface ScriptTemplate {
+  id: string;
+  name: string;
+  category: string;
+  description: string;
+  apiGeneration: string;
+  tags: string[];
+  source: string;
+  parameterCount: number;
+}
+
 /** Mirrors `storage::LocalScript`. */
 export interface LocalScript {
   id: string;
@@ -855,6 +873,7 @@ export interface Commands {
   preflight_repair: { request: PreflightRepairRequest; response: PreflightReport };
 
   script_parse: { request: ScriptParseRequest; response: ParameterSchema | null };
+  script_hub_list: { request: null; response: ScriptTemplate[] };
   script_local_list: { request: null; response: LocalScript[] };
   script_local_save: { request: ScriptSaveRequest; response: LocalScript };
   script_local_delete: { request: RecordIdRequest; response: null };

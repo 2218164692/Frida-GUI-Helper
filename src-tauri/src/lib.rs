@@ -70,6 +70,7 @@ ipc_commands![
     commands::preflight::preflight_run,
     commands::preflight::preflight_repair,
     commands::script::script_parse,
+    commands::script::script_hub_list,
     commands::script::script_local_list,
     commands::script::script_local_save,
     commands::script::script_local_delete,
@@ -184,7 +185,7 @@ mod tests {
     }
 
     /// Every command in the §6.2 contract this milestone ships.
-    const EXPECTED_COMMANDS: [&str; 40] = [
+    const EXPECTED_COMMANDS: [&str; 41] = [
         "get_app_info",
         "toolchain_snapshot",
         "toolchain_set_override",
@@ -204,6 +205,7 @@ mod tests {
         "preflight_run",
         "preflight_repair",
         "script_parse",
+        "script_hub_list",
         "script_local_list",
         "script_local_save",
         "script_local_delete",

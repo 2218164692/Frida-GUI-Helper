@@ -2,7 +2,7 @@
  * Preview fixtures: what the workbench answers when there is no Tauri host.
  *
  * `npm run dev` in a plain browser tab is how the UI gets reviewed, so every one
- * of the 40 commands needs an answer that renders — but a preview must never
+ * of the 41 commands needs an answer that renders — but a preview must never
  * pass for a live host. Three rules keep that honest:
  *
  * - every payload is obviously synthetic (serial `PREVIEW0001`, packages under
@@ -39,6 +39,7 @@ import type {
   ProfileSaveRequest,
   ScriptParseRequest,
   ScriptSaveRequest,
+  ScriptTemplate,
   SearchResult,
   ServerArtifact,
   ServerStatus,
@@ -253,6 +254,37 @@ const LOCAL_SCRIPT: LocalScript = {
   lastUsedAt: AT
 };
 
+/**
+ * Two hub entries, not fourteen: the preview proves the shape and the ordering,
+ * and inventing a full catalog here would let the fixture drift away from
+ * `core/script_hub.rs` unnoticed. Real sources come from the host.
+ */
+const SCRIPT_TEMPLATES: ScriptTemplate[] = [
+  {
+    id: "preview-probe",
+    name: "Preview probe",
+    category: "Diagnostics",
+    description: `${PREVIEW_PREFIX} a template from ipc/preview-mock.ts`,
+    apiGeneration: "16/17",
+    tags: ["preview", "probe"],
+    source: "console.log(\"[preview] probe loaded\");\n",
+    parameterCount: 0
+  },
+  {
+    id: "preview-hook",
+    name: "Preview hook",
+    category: "Java",
+    description: `${PREVIEW_PREFIX} a template with a declared parameter`,
+    apiGeneration: "16/17",
+    tags: ["preview", "java"],
+    source:
+      "/* @frida-gui {\"parameters\":[{\"name\":\"targetClass\",\"type\":\"string\",\"required\":true}]} */\n" +
+      "const targetClass = {{targetClass}};\n" +
+      "console.log(\"[preview] hooking \" + targetClass);\n",
+    parameterCount: 1
+  }
+];
+
 const PROFILE: Profile = {
   id: "preview-profile-1",
   name: "Preview profile",
@@ -447,8 +479,8 @@ const RESPONDERS: Record<CommandName, Responder> = {
     String((request as ScriptParseRequest).source ?? "").includes("@frida-gui")
       ? PARAMETER_SCHEMA
       : null,
-  script_local_list: () => [LOCAL_SCRIPT],
-  script_local_save: (request) => savedScript(request as ScriptSaveRequest),
+  script_hub_list: () => SCRIPT_TEMPLATES,
+  script_local_list: () => [LOCAL_SCRIPT],  script_local_save: (request) => savedScript(request as ScriptSaveRequest),
   script_local_delete: () => null,
   script_local_record_run: () => null,
   script_import: (request): ImportedScript => ({
@@ -502,7 +534,7 @@ const RESPONDERS: Record<CommandName, Responder> = {
 /**
  * Resolves one command to its fixture.
  *
- * The single cast is the price of answering 40 differently-typed commands from
+ * The single cast is the price of answering 41 differently-typed commands from
  * one table: `RESPONDERS` is a total map over `CommandName`, so the value a key
  * returns is the one `Commands[K]["response"]` declares.
  */
