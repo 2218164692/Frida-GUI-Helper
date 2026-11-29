@@ -998,6 +998,8 @@ component:
 | `stores/run.ts`         | the target, injection mode, active profile, the pre-flight gate, and start/stop/restart |
 | `stores/editor.ts`      | the script document: source, display name, and the saved script it came from      |
 | `stores/params.ts`      | the debounced `@frida-gui` schema and one typed value per declared parameter      |
+| `stores/palette.ts`     | the Ctrl+K dispatch: the row in flight, the drawer reveal before an operation runs, and the navigation rows as store actions |
+| `stores/alert.ts`       | the newest shell-owned `AppError` the global banner shows (`boot` → `device` → `toolchain` → `settings`) and its dismissal |
 | `stores/profiles.ts`    | saved run profiles, the last-run pointer, and their storage commands               |
 | `stores/scripts.ts`     | saved local scripts, their ordering, and the save/delete/record-run commands       |
 | `stores/toolchain.ts`   | the last `adb`/`frida`/`frida-ps` binding snapshot the sidebar strip renders       |
@@ -1152,12 +1154,28 @@ window state in the workbench store, so the header, a blocked injection, and the
 capsules raise the same flag. A run announces its outcome once: `stores/run.ts`
 opens the pre-flight dialog on a block, opens the terminal on a start, and writes
 one line for every start, stop, block, and failure. `ModalSurface` owns the scrim,
-the focus trap, Escape, and focus restore, so no dialog re-implements them.
+the focus trap, Escape, and focus restore, so no dialog re-implements them; a
+dialog that needs a specific field focuses it with `data-autofocus`, which is how
+the palette's search box takes focus without a second focus rule.
 
-`App.vue` is the shell only: grid, region visibility, resize state, global
-keybindings, and event subscription. Budget ≤120 lines. Hard ceiling for any
-component is 500 lines; the target is 400. A file that approaches the ceiling is
-split by region or concern, not by "helpers".
+Failures with no region of their own — a handshake that never resolved, a
+settings read that failed — surface in `ui/ErrorToastBanner`. `stores/alert.ts`
+orders the candidates `boot` → `device` → `toolchain` → `settings`; dismissal is
+per failure, not per banner: a dismissed error is filtered out before the first
+candidate is picked, so closing the device failure reveals a toolchain failure
+already waiting, while a fresh `AppError` object raises the banner again. The
+button dispatches the same `RecoveryAction` through `stores/recovery.ts` that the
+terminal bar does, so there is one recovery path rather than a toast-specific one.
+
+`App.vue` renders `AppShell` and nothing else, so the file stays far inside its
+120-line budget. `AppShell` owns the grid, region visibility, the window
+lifecycle (subscribe on mount, release on unmount — the bridge re-subscribes on
+every mount, only the handshake is once), and the global keybindings
+(`Ctrl/Cmd+K`, `Ctrl/Cmd+B`, `Ctrl/Cmd+\``, `Ctrl/Cmd+↵`). Those keys are inert
+while `PreflightDialog` or `SaveProfileDialog` owns the screen, so `Ctrl+↵`
+cannot inject behind a modal and `Ctrl+K` cannot stack an overlay on one. Hard
+ceiling for any component is 500 lines; the target is 400. A file that
+approaches the ceiling is split by region or concern, not by "helpers".
 
 Responsive rule: at ≥1280px `ParameterBar` is a right rail; below that it
 collapses into a toggleable panel under the header. `TerminalDrawer` remembers
@@ -1226,15 +1244,36 @@ diagnostic surface does not regress:
 
 Each entry has `id`, `title`, `group` (Diagnostics / Server / Device / Run),
 `keywords`, `enabled(state)`, and `run(context)`. Palette navigation commands
-(open settings, switch theme, save profile, toggle terminal) are grouped
-separately and do not count toward the eighteen. Keyboard: `Ctrl+K` opens,
-arrows move, `Enter` runs, `Esc` closes; focus is trapped and restored.
+(toggle sidebar, toggle terminal, switch theme, clear the log, save profile, run
+pre-flight) are grouped separately and do not count toward the eighteen. The
+availability predicate mirrors the backend exactly: the three device-free ids
+(`toolchain-report`, `frida-devices`, `frida-smoke-usb`) run with no device, and
+the other fifteen show their reason instead of failing as `params_invalid`.
+`Ctrl+K` toggles, arrows move, `Enter` runs, `Esc` closes; `ModalSurface` traps
+focus and restores the trigger element, and the palette's `data-autofocus` search
+box is its initial target.
 
 Every entry runs through the same seam: `domain/command-catalog.ts` holds the id,
 `stores` call `diagnosticsRunOperation` (`ipc/client.ts`), and the backend
 `diagnostics_run_operation` command dispatches into `core/operations.rs` §4.12. A
 row renders `OperationOutput.summary`; `lines` are already in the terminal,
-because the operation published them through the log ring before it answered.
+because the operation published them through the log ring before it answered,
+and the drawer is revealed on its **System** tab before the call so a selected
+session tab cannot hide that output.
+
+Ordering is part of the contract. `layoutCommands(query)` returns both the
+rendered sections and the flat row order, and the keyboard indexes the flat
+order, so `↑`/`↓` always move top to bottom in DOM order even when a query
+matches rows in several groups — indexing the rank order makes the highlight
+jump. Rows are not tab stops (`tabindex="-1"`), so Tab never leaves the search
+box, and the keydown handler sits on the palette root rather than on the input.
+The trap's own rule lives in `domain/focus-trap.ts`: the DOM query excludes
+`tabindex="-1"`, the tab-stop list re-checks `tabIndex >= 0`, and a one-stop
+modal wraps both Tab and Shift+Tab onto that stop instead of falling through to
+the browser's own order.
+A navigation row closes the palette and waits a tick **before** it dispatches, so
+the closing `ModalSurface` restores focus to the real trigger and the dialog that
+opens next records that element instead of the palette's input.
 
 ### 7.6 Terminal drawer behaviour
 

@@ -38,9 +38,9 @@ import {
   stopActiveRun
 } from "../../stores/run";
 import {
-  openPalette,
   openPreflight,
   openSaveProfile,
+  togglePalette,
   toggleParameters,
   toggleTerminal,
   workbenchParametersOpen,
@@ -226,7 +226,7 @@ const terminalCollapsed = computed(() => workbenchTerminalCollapsed.value);
         class="flex items-center gap-1.5 rounded-md border border-border px-2 py-1 text-text-muted transition-colors duration-150 hover:bg-surface hover:text-text"
         title="Command palette (Ctrl+K)"
         aria-label="Command palette"
-        @click="openPalette()"
+        @click="togglePalette()"
       >
         <Command :size="13" :stroke-width="1.5" />
         <kbd class="hidden font-mono text-[10.5px] 2xl:inline">Ctrl K</kbd>

@@ -21,6 +21,7 @@ const APP_INFO: AppInfo = {
 const transport = {
   subscribeCalls: 0,
   unlistenCalls: 0,
+  infoCalls: 0,
   subscribe: async (): Promise<() => void> => () => {}
 };
 
@@ -28,7 +29,10 @@ const transport = {
 // loads the session store, whose client imports must resolve here too.
 mock.module("../ipc/client.ts", {
   namedExports: {
-    getAppInfo: async () => APP_INFO,
+    getAppInfo: async () => {
+      transport.infoCalls += 1;
+      return APP_INFO;
+    },
     isPreviewMode: () => false,
     subscribeAppEvents: () => {
       transport.subscribeCalls += 1;
@@ -67,6 +71,7 @@ beforeEach(() => {
   workbench.stopEventBridge();
   transport.subscribeCalls = 0;
   transport.unlistenCalls = 0;
+  transport.infoCalls = 0;
   transport.subscribe = async () => () => {
     transport.unlistenCalls += 1;
   };
@@ -114,5 +119,17 @@ describe("the event bridge", () => {
 
     assert.equal(handshake?.origin, "tauri");
     assert.equal(workbench.workbenchTransport.value, "tauri");
+  });
+
+  it("re-subscribes after an unmount, and keeps the handshake", async () => {
+    await workbench.initWorkbench();
+    const reads = transport.infoCalls;
+
+    // `AppShell` teardown, then a hot-reload remount.
+    workbench.stopEventBridge();
+    await workbench.initWorkbench();
+
+    assert.equal(transport.subscribeCalls, 2, "the bridge is live again");
+    assert.equal(transport.infoCalls, reads, "the identity is not re-read");
   });
 });

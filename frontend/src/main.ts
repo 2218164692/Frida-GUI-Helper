@@ -5,7 +5,6 @@ import { refreshProfiles } from "./stores/profiles";
 import { refreshScripts } from "./stores/scripts";
 import { initTheme } from "./stores/theme";
 import { refreshToolchain } from "./stores/toolchain";
-import { initWorkbench } from "./stores/workbench";
 import { loadSettings } from "./stores/workspace";
 import "./styles/base.css";
 
@@ -16,11 +15,11 @@ initTheme();
 createApp(App).mount("#app");
 
 // Hydration must not delay first paint: the shell renders with defaults, then
-// settings, the IPC handshake, and the first store reads settle underneath it.
-// None of these calls throws; each reports a failure through its store, where
-// the terminal can show it.
+// settings and the first store reads settle underneath it. None of these calls
+// throws; each reports a failure through its store. `AppShell` owns the
+// workbench lifecycle — it subscribes on mount and releases the listeners on
+// unmount — so a hot reload cannot leak a second subscription.
 void Promise.all([
-  initWorkbench(),
   loadSettings(),
   refreshDevices(),
   refreshToolchain(),

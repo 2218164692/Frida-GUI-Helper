@@ -4,10 +4,18 @@
  *
  * Dialogs own their content and their actions; this component owns the behaviour
  * every overlay must have. It stays mounted while closed so the element that
- * opened it can be refocused when it closes.
+ * opened it can be refocused when it closes. A dialog that wants a specific
+ * field focused on open marks it `data-autofocus`; the palette uses that for its
+ * search box, so no caller re-implements an initial-focus rule.
+ *
+ * The Tab rule itself lives in `domain/focus-trap.ts`: a `tabindex="-1"` element
+ * is focusable but not a tab stop, so the palette's arrow-only rows can never
+ * receive Tab, and a modal with a single tab stop (its search box) wraps onto
+ * that stop in both directions instead of letting focus leave the overlay.
  */
 
 import { nextTick, ref, watch } from "vue";
+import { TAB_STOP_SELECTOR, nextTabStop, tabStops } from "../../domain/focus-trap";
 
 const props = withDefaults(
   defineProps<{
@@ -23,8 +31,25 @@ const emit = defineEmits<{ close: [] }>();
 const panel = ref<HTMLElement | null>(null);
 let previous: HTMLElement | null = null;
 
-const FOCUSABLE =
-  'a[href], button:not([disabled]), input:not([disabled]), select:not([disabled]), textarea:not([disabled]), [tabindex]:not([tabindex="-1"])';
+/** One panel control with the facts the trap decides on. */
+interface DomTabStop {
+  element: HTMLElement;
+  tabIndex: number;
+  visible: boolean;
+  disabled: boolean;
+}
+
+/** The panel's tab stops, in document order; `tabindex="-1"` is excluded twice. */
+function focusStops(root: HTMLElement): DomTabStop[] {
+  return tabStops(
+    Array.from(root.querySelectorAll<HTMLElement>(TAB_STOP_SELECTOR)).map((element) => ({
+      element,
+      tabIndex: element.tabIndex,
+      visible: element.offsetParent !== null,
+      disabled: element.matches(":disabled")
+    }))
+  );
+}
 
 watch(
   () => props.open,
@@ -32,7 +57,8 @@ watch(
     if (open) {
       previous = document.activeElement instanceof HTMLElement ? document.activeElement : null;
       await nextTick();
-      panel.value?.focus();
+      const initial = panel.value?.querySelector<HTMLElement>("[data-autofocus]");
+      (initial ?? panel.value)?.focus();
       return;
     }
 
@@ -57,27 +83,27 @@ function onKeydown(event: KeyboardEvent): void {
     return;
   }
 
-  const items = Array.from(root.querySelectorAll<HTMLElement>(FOCUSABLE)).filter(
-    (element) => element.offsetParent !== null
-  );
+  const stops = focusStops(root);
+  const active = document.activeElement;
+  const index =
+    active instanceof HTMLElement
+      ? stops.findIndex((stop) => stop.element === active)
+      : -1;
+  const decision = nextTabStop(stops.length, index, event.shiftKey);
 
-  if (items.length === 0) {
+  if (decision.kind === "none") {
     event.preventDefault();
     root.focus();
     return;
   }
 
-  const first = items[0];
-  const last = items[items.length - 1];
-  const active = document.activeElement;
-
-  if (event.shiftKey && (active === first || active === root)) {
+  if (decision.kind === "stop") {
     event.preventDefault();
-    last?.focus();
-  } else if (!event.shiftKey && active === last) {
-    event.preventDefault();
-    first?.focus();
+    stops[decision.index]?.element.focus();
   }
+
+  // `default` lets the browser advance, which is correct mid-dialog; the ends
+  // wrap above so focus never leaves the overlay.
 }
 </script>
 

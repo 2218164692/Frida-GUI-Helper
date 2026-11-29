@@ -1,29 +1,57 @@
 <script setup lang="ts">
 /**
- * Shell only: the three regions in one grid, plus the two overlays.
+ * Shell only: the three regions in one grid, the overlays, and the global keys.
  *
  * Region state, the editor document, the run context, and every dialog flag come
- * from the stores. This file composes; it does not decide.
+ * from the stores. This file composes; it does not decide. It also owns the
+ * window lifecycle — one event subscription opened on mount and released on
+ * unmount — and the four shortcuts that reach past a focused region:
+ *
+ * | Keys          | Action                                        |
+ * | ------------- | --------------------------------------------- |
+ * | `Ctrl/Cmd+K`  | command palette, open or close                |
+ * | `Ctrl/Cmd+B`  | collapse or expand the sidebar                |
+ * | `Ctrl/Cmd+\`` | collapse or expand the terminal drawer        |
+ * | `Ctrl/Cmd+↵`  | inject the current script                     |
+ *
+ * `Ctrl+K` is checked before the palette-open guard so it can close the palette
+ * it opened. A dialog that owns the screen also owns the keyboard: while
+ * pre-flight or save-profile is open every shortcut is inert, so `Ctrl+Enter`
+ * cannot inject behind it and `Ctrl+K` cannot stack an overlay on top of it.
+ * Sidebar and drawer toggles are skipped while a text field has focus, because
+ * those keys belong to the field there.
  */
 
-import { watch } from "vue";
+import { onBeforeUnmount, onMounted, watch } from "vue";
 import Sidebar from "./Sidebar.vue";
 import WorkbenchHeader from "./WorkbenchHeader.vue";
 import TerminalDrawer from "./TerminalDrawer.vue";
 import EditorSurface from "../editor/EditorSurface.vue";
 import PreflightDialog from "../preflight/PreflightDialog.vue";
 import SaveProfileDialog from "../profiles/SaveProfileDialog.vue";
+import CommandPalette from "../command-palette/CommandPalette.vue";
+import ErrorToastBanner from "../ui/ErrorToastBanner.vue";
 import { parameterSchema } from "../../stores/params";
+import { inject } from "../../stores/run";
 import {
   closePreflight,
   closeSaveProfile,
+  initWorkbench,
+  stopEventBridge,
+  togglePalette,
+  toggleSidebar,
   toggleTerminal,
   toggleParameters,
+  workbenchPaletteOpen,
   workbenchPreflightOpen,
   workbenchSaveProfileOpen,
   workbenchTerminalCollapsed
 } from "../../stores/workbench";
-import { setTerminalHeight, workspaceTerminalHeight } from "../../stores/workspace";
+import {
+  flushSettings,
+  setTerminalHeight,
+  workspaceTerminalHeight
+} from "../../stores/workspace";
 
 // A script that declares parameters opens the rail once, so the form is not
 // something the user has to know to look for. Closing it stays closed until the
@@ -32,6 +60,69 @@ watch(parameterSchema, (next, previous) => {
   if (previous === null && next !== null && next.parameters.length > 0) {
     toggleParameters(true);
   }
+});
+
+const EDITABLE = "input, textarea, select, [contenteditable='true']";
+
+/** True when a field, not the shell, owns the keystroke. */
+function inEditable(target: EventTarget | null): boolean {
+  return target instanceof HTMLElement && target.closest(EDITABLE) !== null;
+}
+
+function onKeydown(event: KeyboardEvent): void {
+  if (!(event.ctrlKey || event.metaKey) || event.altKey || event.shiftKey) {
+    return;
+  }
+
+  if (workbenchPreflightOpen.value || workbenchSaveProfileOpen.value) {
+    return;
+  }
+
+  const key = event.key.toLowerCase();
+
+  if (key === "k" || event.code === "KeyK") {
+    event.preventDefault();
+    togglePalette();
+    return;
+  }
+
+  // The palette has its own Enter and arrow handling; nothing below may fire.
+  if (workbenchPaletteOpen.value) {
+    return;
+  }
+
+  if (event.code === "Backquote") {
+    if (!inEditable(event.target)) {
+      event.preventDefault();
+      toggleTerminal();
+    }
+    return;
+  }
+
+  if (key === "b") {
+    if (!inEditable(event.target)) {
+      event.preventDefault();
+      toggleSidebar();
+    }
+    return;
+  }
+
+  if (event.key === "Enter") {
+    event.preventDefault();
+    void inject();
+  }
+}
+
+onMounted(() => {
+  window.addEventListener("keydown", onKeydown);
+  void initWorkbench();
+});
+
+onBeforeUnmount(() => {
+  window.removeEventListener("keydown", onKeydown);
+  stopEventBridge();
+  // A height drag settles into a debounced write; unmounting must not drop it.
+  void flushSettings();
 });
 </script>
 
@@ -57,6 +148,8 @@ watch(parameterSchema, (next, previous) => {
 
     <PreflightDialog :open="workbenchPreflightOpen" @close="closePreflight()" />
     <SaveProfileDialog :open="workbenchSaveProfileOpen" @close="closeSaveProfile()" />
+    <CommandPalette />
+    <ErrorToastBanner />
   </div>
 </template>
 

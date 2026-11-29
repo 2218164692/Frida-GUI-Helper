@@ -59,7 +59,7 @@ let lineSequence = 0;
 let unsubscribe: Unsubscribe | null = null;
 let subscribing: Promise<void> | null = null;
 let stopRequested = false;
-let booted = false;
+let handshakeRead = false;
 
 const transport = computed<"tauri" | "preview" | "pending">(() =>
   handshake.value === null ? "pending" : handshake.value.origin
@@ -234,15 +234,24 @@ export function stopEventBridge(): void {
 /**
  * Boots the shell: subscribe first, then read the identity, so a line emitted
  * during start-up is not lost between the two.
+ *
+ * The bridge is re-established on every mount. `startEventBridge` is idempotent
+ * while a subscription is live and re-subscribes after `stopEventBridge`, so a
+ * teardown followed by a remount — a window reopened, a hot reload — cannot
+ * leave the window deaf to `app:log`. Only the handshake is once: the identity
+ * does not change while the window lives, and a failed read is retried by the
+ * next mount rather than remembered.
  */
 export async function initWorkbench(): Promise<void> {
-  if (booted) {
+  await startEventBridge();
+
+  if (handshakeRead) {
     return;
   }
 
-  booted = true;
-  await startEventBridge();
-  await refreshAppInfo();
+  if ((await refreshAppInfo()) !== null) {
+    handshakeRead = true;
+  }
 }
 
 /** Selected sidebar section. */
@@ -259,18 +268,23 @@ export function toggleTerminal(force?: boolean): void {
   terminalCollapsed.value = force ?? !terminalCollapsed.value;
 }
 
-/** Opens the Ctrl+K palette; the catalog itself lands with the palette task. */
+/**
+ * Opens the Ctrl+K palette. The catalog, the search, and the run action live in
+ * `domain/command-catalog.ts` and `stores/palette.ts`; this store only owns
+ * whether the overlay is up, because that is window state.
+ */
 export function openPalette(): void {
   paletteOpen.value = true;
-  recordLine(
-    "info",
-    "palette",
-    "Ctrl+K palette: the 18 diagnostic commands land with the command catalog (M2)."
-  );
 }
 
+/** Closes the palette without running anything. */
 export function closePalette(): void {
   paletteOpen.value = false;
+}
+
+/** Ctrl+K: open when closed, close when open. */
+export function togglePalette(): void {
+  paletteOpen.value = !paletteOpen.value;
 }
 
 /**
