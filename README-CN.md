@@ -88,11 +88,45 @@ const moduleName = {{moduleName}};
 - 使用 `frida-server` 工作流时，Android 设备通常需要 Root
 - 电脑端 Frida CLI 与 Android 端 `frida-server` 版本必须完全一致
 
+## 分发形态
+
+每次发布都基于同一次构建提供两个 Windows x64 产物，并附带双条目 `SHA256SUMS`：
+
+| 产物            | 文件                                                | 用途                                                                                                         |
+| --------------- | --------------------------------------------------- | ------------------------------------------------------------------------------------------------------------ |
+| NSIS 安装包     | `Frida-GUI-Helper-v2.0.0-windows-x64-setup.exe`     | 为当前用户安装并提供开始菜单入口；系统缺少 WebView2 时下载并安装其引导程序。                                  |
+| Portable 便携包 | `Frida-GUI-Helper-v2.0.0-windows-x64-portable.zip`  | 解压即运行 `Frida-GUI-Helper.exe`，无需安装；`LICENSE`、`README.md`、`README-CN.md` 随包携带。                 |
+
+`SHA256SUMS` 采用 `sha256sum -c` 格式（`<小写摘要> *<文件名>`），两种工具都能校验：
+
+```powershell
+# Windows PowerShell：把打印出的摘要与 SHA256SUMS 中对应行对比
+gc .\SHA256SUMS
+get-filehash .\Frida-GUI-Helper-v2.0.0-windows-x64-setup.exe -Algorithm SHA256
+```
+
+```bash
+# Linux、macOS 或 Git Bash，在产物所在目录执行
+sha256sum -c SHA256SUMS
+```
+
+发布工作流对两个产物均强制 15 MB 上限，超标即失败，不会带着超限体积发布。
+
+### 轻量化指标
+
+| 指标                          | 目标        | 卡点                              |
+| ----------------------------- | ----------- | --------------------------------- |
+| NSIS 安装包与便携 ZIP         | 低于 15 MB  | `release.yml`，生成 Release 之前  |
+| `frontend/dist` 全部产物      | 低于 1.5 MB | `ci.yml` 与 `release.yml`         |
+| 首屏 JS（gzip，不含编辑器）   | 低于 250 KB | 编辑迭代时人工核对                |
+| 不内置 Python / Monaco        | 零字节      | 依赖评审                          |
+
+本次发布对标的 Frida 版本固定写在 [FRIDA_VERSION](FRIDA_VERSION)（`17.16.4`），并在发布
+说明中同步，因此设备端 server 与电脑端 CLI 始终只有一个可比的权威值。
+
 ## 快速开始
 
-1. 从 Release 下载 `Frida-GUI-Helper-v*-windows-x64-setup.exe`（安装包）或
-   `Frida-GUI-Helper-v*-windows-x64-portable.zip`（解压即用），并用
-   `SHA256SUMS` 校验。
+1. 从 Release 下载 NSIS 安装包或 Portable 便携包，并按上文用 `SHA256SUMS` 校验。
 2. 启动 Frida GUI Helper，在左侧设备切换器中选择设备。
 3. 查看底部工具链状态。若 `adb` 或 `frida` 缺失，在设置中填写路径覆盖，或按设备
    ABI 拉取单个受管文件。
@@ -159,6 +193,25 @@ cargo tauri build --bundles nsis
 `src-tauri/target/release/bundle/nsis/Frida GUI Helper_<version>_x64-setup.exe`。
 CI 与发布工作流执行相同的前端、Rust 和版本门禁；发布时会同时提供安装包、便携
 ZIP 以及覆盖两者的双条目 `SHA256SUMS`。
+
+### 本地 release 验证
+
+执行 `cargo tauri build --bundles nsis` 后，可在本地复现发布体积卡点：
+
+```powershell
+$ceiling = 15MB
+$distBudget = 1572864  # 1.5 MB：frontend/dist 会被嵌进可执行文件
+
+$artifacts = @(Get-ChildItem -Path src-tauri/target/release/frida-gui-helper.exe,
+  src-tauri/target/release/bundle/nsis/*-setup.exe -ErrorAction SilentlyContinue)
+foreach ($file in $artifacts) {
+  "{0,-46} {1,10:N2} MB" -f $file.Name, ($file.Length / 1MB)
+  if ($file.Length -ge $ceiling) { Write-Error "$($file.Name) reached the 15 MB ceiling" }
+}
+
+$dist = (Get-ChildItem frontend/dist -Recurse -File | Measure-Object Length -Sum).Sum
+"frontend/dist {0:N0} bytes (budget {1:N0})" -f $dist, $distBudget
+```
 
 ## 常见问题排查
 

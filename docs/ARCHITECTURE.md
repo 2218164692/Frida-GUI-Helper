@@ -1,7 +1,7 @@
 # Frida GUI Helper 2.0 — Architecture
 
 Target release: **2.0.0**. Supersedes the v1.0.9 Wails + Go + Vue architecture.
-Status: accepted; M0–M3 are complete, M4 (release and polish) is pending.
+Status: accepted; M0–M4 are complete and `v2.0.0` is ready to tag.
 Vocabulary is defined in [GLOSSARY.md](GLOSSARY.md);
 entry wording rules in [GLOSSARY-FORMAT.md](GLOSSARY-FORMAT.md).
 
@@ -1612,9 +1612,11 @@ highlighting, search, or extension seam).
 
 ## 9. Migration roadmap
 
-M0–M3 are complete. The legacy Go/Wails code stayed in the tree and remained
-buildable through M2 so v1.0.9 could still be released from a tag; that tree is
-now deleted, and M4 is the remaining release milestone.
+M0–M4 are complete. The legacy Go/Wails code stayed in the tree and remained
+buildable through M2 so v1.0.9 could still be released from a tag; that tree was
+deleted in M3. M4 closed the release work: two Windows x64 artifacts from one
+build, a bilingual README pair, and `.github/release-notes/v2.0.0.md`. The next
+tag is `v2.0.0`.
 
 | Milestone | Scope                                                                                                                                                                                  | Exit criteria                                                                                                                               |
 | --------- | -------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------- | ------------------------------------------------------------------------------------------------------------------------------------------- |
@@ -1645,17 +1647,42 @@ hub. The sign-off ran the v1.0.9 Go suite green before deletion, then the full
 2.0 gates below; the `v1.0.9` tag and its release notes stay as the historical
 record.
 
+### Release polish (M4, complete)
+
+Four changes closed the milestone:
+
+- `ScriptLocalPanel.vue` was split out of `ScriptList.vue`, so the sidebar's
+  script region keeps each file under the 400-line target. The largest component
+  in `frontend/src` is 347 lines and `App.vue` is a shell.
+- `CodeShareDialog` keeps its query state in step with the inspected script: a
+  stale inspect no longer leaves the dialog loading, and an edited source drops
+  the previous trust decision.
+- Script Hub templates retain their `Interceptor` replacement handles and guard
+  empty crypto buffers, so a repeated patch or an empty `Cipher` update cannot
+  throw from the template itself.
+- The release workflow produces both Windows x64 artifacts from one build,
+  gates each below 15 MB, writes the two-entry `SHA256SUMS`, and expands
+  `{{SHA256_NSIS}}` and `{{SHA256_PORTABLE}}` from
+  `.github/release-notes/v2.0.0.md`.
+
+The measured footprint of that build, on a local Windows x64 machine, is
+`frida-gui-helper.exe` at 5,757,952 bytes (5.49 MB) with `frontend/dist` at
+825,430 bytes across four files. The lazily loaded editor is the largest chunk at
+497,014 bytes raw and 166.96 KB gzip; the initial JS is 90.66 KB gzip. The NSIS
+installer and the portable ZIP are the only artifacts with a 15 MB ceiling, and
+the executable leaves roughly 9 MB of headroom for the installer wrapper.
+
 ### Success measures
 
-| Measure                             | Target                                  |
-| ----------------------------------- | --------------------------------------- |
-| Windows installer                   | < 15 MB                                 |
-| Frontend dist, all chunks           | < 1.5 MB, no chunk near Monaco's 11 MB  |
-| Initial JS (gzip, editor excluded)  | < 250 KB                                |
-| Editor chunk (gzip, lazy)           | < 350 KB                                |
-| Cold start to interactive shell     | < 1.5 s on a clean Windows 11 machine   |
-| Idle memory, one device, no session | < 150 MB                                |
-| UI component size                   | ≤400 lines target, 500 hard ceiling     |
+| Measure                             | Target                                 | At `v2.0.0`                                          |
+| ----------------------------------- | -------------------------------------- | ---------------------------------------------------- |
+| Windows installer                   | < 15 MB                                | gated in `release.yml`; both artifacts fail at 15 MB |
+| Frontend dist, all chunks           | < 1.5 MB, no chunk near Monaco's 11 MB | 825,430 bytes; largest chunk 497,014 bytes           |
+| Initial JS (gzip, editor excluded)  | < 250 KB                               | 90.66 KB gzip                                        |
+| Editor chunk (gzip, lazy)           | < 350 KB                               | 166.96 KB gzip                                       |
+| Cold start to interactive shell     | < 1.5 s on a clean Windows 11 machine  | not instrumented yet                                 |
+| Idle memory, one device, no session | < 150 MB                               | not instrumented yet                                 |
+| UI component size                   | ≤400 lines target, 500 hard ceiling    | largest component 347 lines; `App.vue` is a shell    |
 
 ---
 
@@ -1704,8 +1731,10 @@ artifacts from one build: the NSIS installer and a portable ZIP holding
 `Frida-GUI-Helper.exe` with `LICENSE`, `README.md`, and `README-CN.md`. Both are
 hard-gated below 15 MB, checksummed into a two-entry `SHA256SUMS`
 (`<hash> *<filename>`), and published to the workflow run and the tag release.
-Release-notes templates expand `{{SHA256_NSIS}}` and `{{SHA256_PORTABLE}}`; the
-legacy `{{SHA256}}` placeholder still resolves, to the NSIS digest.
+Release-notes templates live in `.github/release-notes/` as `v<version>.md`;
+the workflow expands `{{SHA256_NSIS}}` and `{{SHA256_PORTABLE}}`, and the legacy
+`{{SHA256}}` placeholder still resolves, to the NSIS digest. `v2.0.0.md` is the
+current template and the one the `v2.0.0` tag publishes.
 
 The frontend budget is a CI gate, not a convention: `frontend/dist` is embedded
 in the executable, so a Monaco-sized chunk would surface in the installer first.

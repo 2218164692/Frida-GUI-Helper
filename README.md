@@ -97,11 +97,50 @@ const moduleName = {{moduleName}};
 - A rooted device for `frida-server` workflows
 - Matching desktop Frida CLI and Android `frida-server` versions
 
+## Distribution
+
+Every release publishes two Windows x64 artifacts built from the same binary,
+plus a two-entry `SHA256SUMS`:
+
+| Artifact       | File                                               | Use                                                                                                                        |
+| -------------- | -------------------------------------------------- | -------------------------------------------------------------------------------------------------------------------------- |
+| NSIS installer | `Frida-GUI-Helper-v2.0.0-windows-x64-setup.exe`    | Per-user install with a Start Menu entry; downloads the WebView2 bootstrapper when the runtime is missing.                    |
+| Portable ZIP   | `Frida-GUI-Helper-v2.0.0-windows-x64-portable.zip` | Unpack and run `Frida-GUI-Helper.exe`. Nothing is installed; `LICENSE`, `README.md`, and `README-CN.md` ship alongside it.   |
+
+`SHA256SUMS` uses the `sha256sum -c` format (`<lowercase digest> *<file name>`),
+so either tool verifies both downloads:
+
+```powershell
+# Windows PowerShell: compare the printed digest with the SHA256SUMS line
+gc .\SHA256SUMS
+get-filehash .\Frida-GUI-Helper-v2.0.0-windows-x64-setup.exe -Algorithm SHA256
+```
+
+```bash
+# Linux, macOS, or Git Bash in the same folder as the artifacts
+sha256sum -c SHA256SUMS
+```
+
+Both artifacts are hard-gated below 15 MB in the release workflow; a build that
+reaches the ceiling fails instead of shipping.
+
+### Lightweight targets
+
+| Measure                     | Target       | Gate                                      |
+| --------------------------- | ------------ | ----------------------------------------- |
+| NSIS installer and ZIP      | under 15 MB  | `release.yml`, before the release exists   |
+| `frontend/dist`, all chunks | under 1.5 MB | `ci.yml` and `release.yml`                 |
+| Initial JS, gzip, no editor | under 250 KB | build review while editing                 |
+| No bundled Python or Monaco | zero bytes   | dependency review                          |
+
+The Frida version this release targets is pinned in [FRIDA_VERSION](FRIDA_VERSION)
+(`17.16.4`) and repeated in the release notes, so a device server and a desktop
+CLI always have one authority to compare against.
+
 ## Quick Start
 
-1. Download `Frida-GUI-Helper-v*-windows-x64-setup.exe` (installer) or
-   `Frida-GUI-Helper-v*-windows-x64-portable.zip` (unpack and run) from Releases,
-   and verify it against `SHA256SUMS`.
+1. Download the NSIS installer or the portable ZIP from Releases and verify it
+   against `SHA256SUMS` as shown above.
 2. Start Frida GUI Helper and select the device in the sidebar.
 3. Open the toolchain status strip. If `adb` or `frida` is missing, set an
    override in Settings, or fetch the single ABI artifact for this device.
@@ -175,6 +214,25 @@ The artifact is written to
 CI and the release workflow run the same frontend, Rust, and version gates; the
 release publishes the installer, a portable ZIP, and a two-entry `SHA256SUMS`
 covering both.
+
+### Local release check
+
+Reproduce the release ceilings locally after `cargo tauri build --bundles nsis`:
+
+```powershell
+$ceiling = 15MB
+$distBudget = 1572864  # 1.5 MB: frontend/dist is embedded in the executable
+
+$artifacts = @(Get-ChildItem -Path src-tauri/target/release/frida-gui-helper.exe,
+  src-tauri/target/release/bundle/nsis/*-setup.exe -ErrorAction SilentlyContinue)
+foreach ($file in $artifacts) {
+  "{0,-46} {1,10:N2} MB" -f $file.Name, ($file.Length / 1MB)
+  if ($file.Length -ge $ceiling) { Write-Error "$($file.Name) reached the 15 MB ceiling" }
+}
+
+$dist = (Get-ChildItem frontend/dist -Recurse -File | Measure-Object Length -Sum).Sum
+"frontend/dist {0:N0} bytes (budget {1:N0})" -f $dist, $distBudget
+```
 
 ## Troubleshooting
 

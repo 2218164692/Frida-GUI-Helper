@@ -41,6 +41,7 @@ it moves no complexity, it was a pass-through.
 | [`docs/GLOSSARY.md`](docs/GLOSSARY.md)                            | canonical domain vocabulary                                       |
 | [`tools/check-version.ps1`](tools/check-version.ps1)              | version SSOT gate (the only `tools/` entry)                       |
 | [`.github/workflows/`](.github/workflows)                         | CI and release pipelines                                          |
+| [`.github/release-notes/`](.github/release-notes)                 | bilingual release notes, one `v<version>.md` per release          |
 | [`VERSION`](VERSION)                                              | product version, the single source of truth                       |
 | [`FRIDA_VERSION`](FRIDA_VERSION)                                  | pinned Frida component version                                    |
 
@@ -74,6 +75,13 @@ it, so the M3 deletion needed no script change. It parses
 `version = "…"` lines can never mask a mismatch. Bump `VERSION` first, sync the
 rest, then run the gate; run it with `-SelfTest` after changing the gate itself.
 A release tag must equal `v$(VERSION)`.
+
+Two lockfiles carry the product version and are not covered by the gate, so both
+must move by hand or by a tool: `frontend/package-lock.json` (the top-level
+`version` and `packages[""].version`) and `src-tauri/Cargo.lock` (the
+`frida-gui-helper` entry, which `cargo metadata` or any `cargo` build rewrites on
+its own). Edit only the product entries; a third-party crate such as `swift-rs`
+keeps whatever version it pins.
 
 ### 4.3 Commits and push
 
@@ -147,6 +155,29 @@ cargo clippy --manifest-path src-tauri/Cargo.toml --all-targets -- -D warnings
 cargo test --manifest-path src-tauri/Cargo.toml
 ```
 
+Release packaging is a separate, local check. It needs `tauri-cli` and NSIS and is
+the only way to see the shipped footprint before a tag:
+
+```powershell
+# 15 MB ceiling on both artifacts, 1.5 MB on the embedded bundle
+cd src-tauri
+cargo tauri build --bundles nsis
+cd ..
+
+$ceiling = 15MB
+$distBudget = 1572864
+
+$artifacts = @(Get-ChildItem -Path src-tauri/target/release/frida-gui-helper.exe,
+  src-tauri/target/release/bundle/nsis/*-setup.exe -ErrorAction SilentlyContinue)
+foreach ($file in $artifacts) {
+  "{0,-46} {1,10:N2} MB" -f $file.Name, ($file.Length / 1MB)
+  if ($file.Length -ge $ceiling) { Write-Error "$($file.Name) reached the 15 MB ceiling" }
+}
+
+$dist = (Get-ChildItem frontend/dist -Recurse -File | Measure-Object Length -Sum).Sum
+"frontend/dist {0:N0} bytes (budget {1:N0})" -f $dist, $distBudget
+```
+
 Definition of done for a code change: the relevant commands above pass, new
 behaviour has a test at the module interface (not a private helper), no redline in
 §4 is crossed, and any contract change updates [docs/ARCHITECTURE.md](docs/ARCHITECTURE.md)
@@ -171,9 +202,11 @@ command body stays under ~20 lines; anything longer belongs in `core/`.
 the file under 400 lines. If it needs a new IPC call, add it through
 `lib/tauri-api.ts` and a store action.
 
-**Bump the version.** Edit `VERSION`, sync the four files in §4.2, run the gate,
-and update release notes. A tag without a matching `VERSION` fails the release
-workflow.
+**Bump the version.** Edit `VERSION`, sync the four files in §4.2, sync both
+lockfiles (§4.2), run the gate, and update release notes. A release note lives at
+`.github/release-notes/v$(VERSION).md` and must keep the `{{SHA256_NSIS}}` and
+`{{SHA256_PORTABLE}}` placeholders the release workflow replaces. A tag without a
+matching `VERSION` fails the release workflow.
 
 ## 7. Agent behaviour
 
