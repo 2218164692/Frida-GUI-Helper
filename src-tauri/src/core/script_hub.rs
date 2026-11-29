@@ -17,6 +17,12 @@
 //!   `getExportByName`, `Process.enumerateRanges`, pointer instance
 //!   read/write methods — so a script the hub ships runs on a current runtime,
 //!   not on the 16 API that 17 deleted.
+//! - **Self-preserving sources.** `Interceptor.replace` keeps the raw pointer it
+//!   is handed, so a template that replaces an export with a `Memory.alloc` code
+//!   page or a `NativeCallback` must pin that JS object in module scope; a hook
+//!   callback and a hex helper that throw on `null` break the app it observes
+//!   rather than the script. The regression tests below hold the two hardened
+//!   templates to that rule through [`ScriptHub::get`].
 //! - **Stable order.** Categories are ordered by [`CATEGORIES`] and the catalog
 //!   table is authored in that order, so the hub's first paint does not move
 //!   between releases. The legacy v1.0.9 ids survive verbatim, so a saved
@@ -456,6 +462,85 @@ mod tests {
                 );
             }
         }
+    }
+
+    /// `Interceptor.replace` stores the raw pointer it is handed, not a JS
+    /// reference, so a code page and a callback trampoline it owns are live only
+    /// while the script heap still references them. Both must be pinned in
+    /// module scope, before the pointer is handed over.
+    #[test]
+    fn the_replace_template_pins_its_native_handles_in_module_scope() {
+        let template =
+            ScriptHub::get("interceptor-replace-writer").expect("the replace template is shipped");
+        let source = template.source.as_str();
+
+        let retained = source
+            .find("const retainedHandles = [];")
+            .expect("the replace template declares no module-scope handle list");
+        let replacing = source
+            .find("hookNowOrOnLoad(moduleName, function (mod)")
+            .expect("the replace template no longer installs its hook");
+        assert!(
+            retained < replacing,
+            "retainedHandles must live in module scope, declared before the hook is installed"
+        );
+
+        for handle in ["code", "replacement"] {
+            let pinned = source
+                .find(&format!("retainedHandles.push({handle});"))
+                .unwrap_or_else(|| {
+                    panic!("the replace template does not retain its {handle} handle")
+                });
+            let handover = source
+                .find(&format!("Interceptor.replace(target, {handle});"))
+                .unwrap_or_else(|| {
+                    panic!("the replace template no longer replaces the export with {handle}")
+                });
+            assert!(
+                pinned < handover,
+                "{handle} must be retained before Interceptor.replace() takes the raw pointer"
+            );
+        }
+    }
+
+    /// A Java hook runs inside the target's own Cipher and MessageDigest paths,
+    /// so a `TypeError` in the hex helper breaks the app rather than the script:
+    /// a keystore returning `null` and an empty buffer are both ordinary, and a
+    /// zero or negative byte budget must print nothing instead of throwing.
+    #[test]
+    fn the_crypto_monitor_hex_helper_tolerates_null_and_empty_input() {
+        let template = ScriptHub::get("crypto-monitor").expect("the crypto template is shipped");
+        let source = template.source.as_str();
+
+        let helper = source
+            .find("function toHex(bytes)")
+            .expect("the crypto template has no toHex helper");
+        let scanning = source
+            .find("let hex = \"\";")
+            .expect("the crypto template no longer builds a hex string");
+        let helper_body = &source[helper..];
+
+        for (guard, label, expected) in [
+            ("bytes === null || bytes === undefined", "null", "<null>"),
+            ("bytes.length === 0", "empty", "<empty>"),
+        ] {
+            let position = source
+                .find(guard)
+                .unwrap_or_else(|| panic!("toHex has no {label} guard"));
+            assert!(
+                position > helper && position < scanning,
+                "toHex must answer the {label} case before it scans a single byte"
+            );
+            assert!(
+                helper_body.contains(&format!("return \"{expected}\";")),
+                "toHex must report {expected} for the {label} case"
+            );
+        }
+
+        assert!(
+            helper_body.contains("Math.max(0, maxBytes)"),
+            "toHex must clamp a zero or negative byte budget instead of throwing"
+        );
     }
 
     #[test]

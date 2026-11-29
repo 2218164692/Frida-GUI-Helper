@@ -6,8 +6,18 @@ const watchCipher = {{watchCipher}};
 const watchDigest = {{watchDigest}};
 const maxBytes = {{maxBytes}};
 
+// Runs inside the app's own Cipher and MessageDigest paths, so it must never
+// throw: a keystore that returns null and an empty buffer are both ordinary
+// inputs, and a zero or negative budget must print nothing rather than crash the
+// operation the hook is only supposed to observe.
 function toHex(bytes) {
-    const count = Math.min(bytes.length, maxBytes);
+    if (bytes === null || bytes === undefined) {
+        return "<null>";
+    }
+    if (bytes.length === 0) {
+        return "<empty>";
+    }
+    const count = Math.min(bytes.length, Math.max(0, maxBytes));
     let hex = "";
     for (let index = 0; index < count; index += 1) {
         const value = bytes[index] & 0xff;
