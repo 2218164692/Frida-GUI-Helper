@@ -105,6 +105,39 @@ describe("refresh", () => {
   });
 });
 
+describe("hydration", () => {
+  it("reads the list and the last-run pointer in one call", async () => {
+    transport.list = async () => [
+      profile("known", { lastRunAt: "2025-01-02T00:00:00.000Z" }),
+      profile("older", { lastRunAt: "2025-01-01T00:00:00.000Z" })
+    ];
+    transport.last = async () => profile("known", { lastRunAt: "2025-01-02T00:00:00.000Z" });
+
+    const list = await store.hydrateProfiles();
+
+    assert.equal(list.length, 2);
+    assert.equal(store.profileListState.value.length, 2);
+    assert.equal(store.profileLastRun.value?.id, "known");
+    assert.equal(store.profileError.value, null);
+  });
+
+  it("resolves without inventing a profile when storage fails", async () => {
+    transport.list = async () => {
+      throw new Error("profiles.json is corrupt");
+    };
+    transport.last = async () => {
+      throw new Error("profile_last must not be read after a failed list");
+    };
+
+    await assert.doesNotReject(store.hydrateProfiles());
+
+    // The failed list read stops the hydration, and the error that explains the
+    // empty list is still the one on screen.
+    assert.equal(store.profileError.value?.code, "internal");
+    assert.match(store.profileError.value?.message ?? "", /profiles\.json is corrupt/);
+  });
+});
+
 describe("loadLastProfile", () => {
   it("adopts a last-run profile that the list did not carry", async () => {
     transport.last = async () => profile("from-backend", { lastRunAt: "2025-02-01T00:00:00.000Z" });

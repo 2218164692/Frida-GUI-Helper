@@ -82,6 +82,15 @@ mock.module("./workspace.ts", {
   }
 });
 
+mock.module("./run.ts", {
+  namedExports: {
+    runLastProfile: () => {
+      events.push("run-last-profile");
+      return Promise.resolve({ status: "unavailable", reason: "no profile" });
+    }
+  }
+});
+
 mock.module("../ipc/client.ts", {
   namedExports: {
     diagnosticsRunOperation: (request: OperationRequest) => {
@@ -205,5 +214,15 @@ describe("navigation rows", () => {
 
     assert.deepEqual(events, ["codeshare:null"]);
     assert.deepEqual(operations, []);
+  });
+
+  it("re-runs the last profile through the run store, with no device selected", async () => {
+    // The profile carries its own device, so the row is not gated here; the run
+    // store's pre-flight gate and terminal line are the ones that apply.
+    await store.executePaletteCommand(command("nav-run-last-profile"));
+
+    assert.deepEqual(events, ["run-last-profile"]);
+    assert.deepEqual(operations, []);
+    assert.equal(store.paletteRunningId.value, null);
   });
 });

@@ -5,6 +5,7 @@
 
 import assert from "node:assert/strict";
 import { beforeEach, describe, it, mock } from "node:test";
+import { watch } from "vue";
 
 import type {
   AppInfo,
@@ -114,6 +115,12 @@ const transport = {
   restarts: [] as string[],
   saves: [] as ProfileSaveRequest[],
   schema: null as ParameterSchema | null,
+  /** Per-source override, so a test can give two scripts two schemas. */
+  schemaFor: null as ((source: string) => ParameterSchema | null) | null,
+  /** Adds an async tick to `script_parse`, so a race has a window to happen in. */
+  parseTick: false,
+  /** Transport calls in the order they landed: `parse:<source>` and `start`. */
+  order: [] as string[],
   startFails: false,
   profiles: [] as Profile[],
   removedProfiles: [] as string[]
@@ -131,6 +138,7 @@ mock.module("../ipc/client.ts", {
       if (transport.startFails) {
         throw new Error("the engine refused the start");
       }
+      transport.order.push("start");
       transport.starts.push(request);
       return session({
         sessionId: `session-${transport.starts.length}`,
@@ -178,7 +186,20 @@ mock.module("../ipc/client.ts", {
     },
     preflightRepair: async () => transport.preflight,
 
-    scriptParse: async () => transport.schema,
+    scriptParse: async (request: { source: string }) => {
+      transport.order.push(`parse:${request.source}`);
+
+      // A real `script_parse` is an IPC round trip, so the answer never lands in
+      // the same tick the call started. The regression tests that mirror the
+      // parameter bar's watcher need that gap to be real.
+      if (transport.parseTick) {
+        await new Promise((resolve) => setTimeout(resolve, 0));
+      }
+
+      return transport.schemaFor === null
+        ? transport.schema
+        : transport.schemaFor(request.source);
+    },
     scriptHubList: async () => [],
     scriptImport: async () => {
       throw new Error("not stubbed");
@@ -201,7 +222,13 @@ mock.module("../ipc/client.ts", {
       return null;
     },
     profileLast: async () => null,
-    profileMarkRun: async (request: { id: string }) => profile({ id: request.id }),
+    // Mirrors `profile_mark_run`: the record comes back with a fresh timestamp,
+    // and everything else it already held is preserved.
+    profileMarkRun: async (request: { id: string }) => ({
+      ...(transport.profiles.find((entry) => entry.id === request.id) ??
+        profile({ id: request.id })),
+      lastRunAt: "2025-02-02T00:00:00.000Z"
+    }),
 
     scriptLocalList: async () => [],
     scriptLocalSave: async () => {
@@ -230,9 +257,16 @@ beforeEach(async () => {
   transport.restarts = [];
   transport.saves = [];
   transport.schema = null;
+  transport.schemaFor = null;
+  transport.parseTick = false;
+  transport.order = [];
   transport.startFails = false;
   transport.profiles = [];
   transport.removedProfiles = [];
+
+  // The profile store is a module singleton; emptying it also clears its
+  // "last run" pointer, so no test inherits another one's records.
+  await profiles.refreshProfiles();
 
   device.clearDevices();
   await device.refreshDevices();
@@ -499,8 +533,8 @@ describe("stop and re-inject", () => {
 });
 
 describe("profiles", () => {
-  it("loads a profile into the target, the mode, and the editor", () => {
-    run.applyProfile(
+  it("loads a profile into the target, the mode, and the editor", async () => {
+    await run.applyProfile(
       profile({
         mode: "spawn",
         target: "com.example.demo",
@@ -527,10 +561,215 @@ describe("profiles", () => {
     assert.equal(transport.starts[0]?.target, "com.example.demo");
   });
 
+  /** Script A: the document that was open before the profile load. */
+  const SCRIPT_A: ParameterSchema = {
+    name: "A",
+    description: "",
+    parameters: [
+      {
+        name: "hits",
+        label: "Hits",
+        description: "",
+        placeholder: "",
+        type: "number",
+        required: false,
+        hasDefault: true,
+        default: 1
+      },
+      {
+        name: "verbose",
+        label: "Verbose",
+        description: "",
+        placeholder: "",
+        type: "string",
+        required: false,
+        hasDefault: true,
+        default: ""
+      }
+    ]
+  };
+
+  /** Script B, carried by the profile: another string, another number, and a */
+  /** `verbose` whose declared type changed from string to boolean. */
+  const SCRIPT_B: ParameterSchema = {
+    name: "B",
+    description: "",
+    parameters: [
+      {
+        name: "targetClass",
+        label: "Target class",
+        description: "",
+        placeholder: "",
+        type: "string",
+        required: true,
+        hasDefault: false
+      },
+      {
+        name: "maxHits",
+        label: "Max hits",
+        description: "",
+        placeholder: "",
+        type: "number",
+        required: false,
+        hasDefault: true,
+        default: 16
+      },
+      {
+        name: "verbose",
+        label: "Verbose",
+        description: "",
+        placeholder: "",
+        type: "boolean",
+        required: false,
+        hasDefault: true,
+        default: false
+      }
+    ]
+  };
+
+  /** What Script B's form must hold after a profile load: types, not strings. */
+  const RESTORED_B = { targetClass: "com.example.Baz", maxHits: 32, verbose: true };
+
+  /**
+   * Mirrors `ParameterBar.vue`: the panel is always mounted, so every document
+   * change debounces a re-parse — including the change a profile load makes while
+   * `applyProfile()` is awaiting its own parse.
+   */
+  function watchEditorLikeParameterBar(): () => void {
+    return watch(editor.editorSource, (source) => {
+      params.scheduleSchemaRefresh(source);
+    });
+  }
+
+  it("parses the profile's own script before restoring its typed parameter values", async () => {
+    transport.schemaFor = (source) => (source === "// script-b" ? SCRIPT_B : SCRIPT_A);
+
+    // Script A's schema and the values typed against it are what the store holds
+    // when the profile is loaded — the stale state the restore must not reuse.
+    editor.loadEditorDocument({ source: "// script-a", name: "a.js", id: null });
+    await params.refreshSchema("// script-a");
+    params.setParameterDraft("hits", "7");
+    params.setParameterValue("verbose", "inherited");
+
+    transport.order = [];
+
+    await run.applyProfile(
+      profile({
+        scriptSource: "// script-b",
+        scriptName: "b.js",
+        variables: { targetClass: "com.example.Baz", maxHits: "32", verbose: "true" }
+      })
+    );
+
+    assert.deepEqual(
+      transport.order,
+      ["parse:// script-b"],
+      "the profile's own document is parsed before any value is restored"
+    );
+    assert.equal(params.parameterSchema.value?.name, "B");
+    assert.deepEqual(params.parameterValuesState.value, RESTORED_B);
+
+    const outcome = await run.inject();
+
+    assert.equal(outcome.status, "started");
+    assert.deepEqual(transport.starts[0]?.values, RESTORED_B);
+
+    // Types, not strings: `session_start` validates against the same schema, so
+    // `32` has to leave as a number and `true` as a boolean — and the parse that
+    // produced them has to be the one before the start.
+    const parsedAt = transport.order.indexOf("parse:// script-b");
+    assert.ok(parsedAt >= 0 && parsedAt < transport.order.indexOf("start"));
+  });
+
+  it("keeps the profile's schema when the parameter bar debounces the same edit", async () => {
+    transport.schemaFor = (source) => (source === "// script-b" ? SCRIPT_B : SCRIPT_A);
+    // The answer lands a tick later, which is the window the race needed.
+    transport.parseTick = true;
+
+    editor.loadEditorDocument({ source: "// script-a", name: "a.js", id: null });
+    await params.refreshSchema("// script-a");
+    params.setParameterDraft("hits", "7");
+
+    const stop = watchEditorLikeParameterBar();
+    try {
+      const outcome = await run.runProfile(
+        profile({
+          scriptSource: "// script-b",
+          scriptName: "b.js",
+          variables: { targetClass: "com.example.Baz", maxHits: "32", verbose: "true" }
+        })
+      );
+
+      assert.equal(outcome.status, "started", "one-click run must not abort mid-parse");
+      assert.equal(params.parameterSchema.value?.name, "B", "Script B's schema survived");
+      assert.equal(params.parametersParsing.value, false, "parsing settled");
+      assert.deepEqual(transport.starts[0]?.values, RESTORED_B);
+    } finally {
+      stop();
+      params.resetParameters();
+    }
+  });
+
+  it("keeps the last profile's schema when one-click re-running it", async () => {
+    transport.schemaFor = () => SCRIPT_B;
+    transport.parseTick = true;
+    transport.profiles = [
+      profile({
+        id: "profile-b",
+        target: "com.example.demo",
+        scriptSource: "// script-b",
+        scriptName: "b.js",
+        variables: { targetClass: "com.example.Baz", maxHits: "32", verbose: "true" },
+        lastRunAt: "2025-02-02T00:00:00.000Z"
+      })
+    ];
+    await profiles.refreshProfiles();
+
+    const stop = watchEditorLikeParameterBar();
+    try {
+      const outcome = await run.runLastProfile();
+
+      assert.equal(outcome.status, "started", "run last must not abort mid-parse");
+      assert.equal(params.parameterSchema.value?.name, "B");
+      assert.equal(params.parametersParsing.value, false);
+      assert.deepEqual(transport.starts[0]?.values, RESTORED_B);
+    } finally {
+      stop();
+      params.resetParameters();
+    }
+  });
+
+  it("takes the session request after the parse, so a fresh value is what runs", async () => {
+    transport.parseTick = true;
+    // The schema's re-parse is what fixes `maxHits` from `1e` to the declared
+    // default; a request snapshotted before the parse would carry no value.
+    transport.schema = {
+      name: "Params",
+      description: "",
+      parameters: [
+        {
+          name: "maxHits",
+          label: "Max hits",
+          description: "",
+          placeholder: "",
+          type: "number",
+          required: false,
+          hasDefault: true,
+          default: 16
+        }
+      ]
+    };
+
+    const outcome = await run.inject();
+
+    assert.equal(outcome.status, "started");
+    assert.deepEqual(transport.starts[0]?.values, { maxHits: 16 });
+  });
+
   it("updates the active profile in place and pre-fills its name", async () => {
     transport.profiles = [profile({ id: "profile-1", name: "Demo profile" })];
     await profiles.refreshProfiles();
-    run.applyProfile(transport.profiles[0] as Profile);
+    await run.applyProfile(transport.profiles[0] as Profile);
 
     assert.equal(run.runDefaultProfileName.value, "Demo profile");
     assert.equal(run.runUpdatingProfile.value, true);
@@ -542,10 +781,26 @@ describe("profiles", () => {
     assert.equal(transport.saves[0]?.name, "Renamed profile");
   });
 
+  it("saves as a new profile without carrying the active profile's id", async () => {
+    transport.profiles = [profile({ id: "profile-1", name: "Loaded" })];
+    await profiles.refreshProfiles();
+    await run.applyProfile(transport.profiles[0] as Profile);
+
+    const updated = await run.saveCurrentProfile("Loaded again");
+    assert.equal(updated?.id, "profile-1");
+    assert.equal(transport.saves[0]?.id, "profile-1");
+
+    const created = await run.saveCurrentProfile("A copy", { asNew: true });
+
+    assert.equal(created?.id, "saved", "the backend mints a fresh profile");
+    assert.equal(transport.saves[1]?.id, undefined, "no id travels with `asNew`");
+    assert.equal(transport.saves[1]?.name, "A copy");
+  });
+
   it("does not carry a deleted profile id into the next save", async () => {
     transport.profiles = [profile({ id: "profile-1", name: "Demo profile" })];
     await profiles.refreshProfiles();
-    run.applyProfile(transport.profiles[0] as Profile);
+    await run.applyProfile(transport.profiles[0] as Profile);
     assert.equal(run.runActiveProfileId.value, "profile-1");
 
     const removed = await run.deleteRunProfile("profile-1");
@@ -558,6 +813,49 @@ describe("profiles", () => {
 
     assert.equal(transport.saves[0]?.id, undefined);
     assert.deepEqual(transport.removedProfiles, ["profile-1"]);
+  });
+
+  it("keys pre-flight and a save on the profile's server path until the device answers", async () => {
+    await run.applyProfile(profile({ serverPath: "/data/local/tmp/profile-server" }));
+
+    assert.equal(run.preflightContext()?.serverPath, "/data/local/tmp/profile-server");
+    assert.equal(run.runActiveServerPath.value, "/data/local/tmp/profile-server");
+
+    await run.saveCurrentProfile("With server");
+    assert.equal(transport.saves[0]?.serverPath, "/data/local/tmp/profile-server");
+
+    // Once the sidebar has re-read the device, the live answer wins: a profile
+    // path never overrides what the device just reported.
+    await device.refreshServerStatus();
+    assert.equal(run.preflightContext()?.serverPath, "/data/local/tmp/frida-server");
+  });
+
+  it("forgets the profile's server path when the context stops being that profile", async () => {
+    await run.applyProfile(profile({ serverPath: "/data/local/tmp/profile-server" }));
+    assert.equal(run.runActiveServerPath.value, "/data/local/tmp/profile-server");
+
+    run.setTargetKind("name");
+
+    assert.equal(run.runActiveProfileId.value, null);
+    assert.equal(run.preflightContext()?.serverPath, null);
+  });
+
+  it("does not leak a profile's server path to another device", async () => {
+    await run.applyProfile(profile({ serverPath: "/data/local/tmp/profile-server" }));
+    assert.equal(run.preflightContext()?.serverPath, "/data/local/tmp/profile-server");
+
+    // Switching the device clears its server facts but cannot run the run store's
+    // own cleanup, so the seed has to be scoped to the serial it was loaded for.
+    device.selectDevice("S2");
+
+    assert.equal(run.preflightContext()?.serial, "S2");
+    assert.equal(run.preflightContext()?.serverPath, null);
+    assert.equal(run.runActiveServerPath.value, null);
+
+    // Back on the profile's own device the seed applies again: it is a fact about
+    // that serial, not a global override.
+    device.selectDevice("S1");
+    assert.equal(run.preflightContext()?.serverPath, "/data/local/tmp/profile-server");
   });
 
   it("saves the current context and parameter values", async () => {
@@ -588,5 +886,46 @@ describe("profiles", () => {
     assert.equal(transport.saves[0]?.target, "com.example.target");
     assert.equal(transport.saves[0]?.scriptSource, "Java.perform(() => {});");
     assert.deepEqual(transport.saves[0]?.variables, { flag: "true" });
+  });
+
+  it("re-runs the last profile through the same gate and terminal line", async () => {
+    transport.profiles = [profile({ id: "profile-1", target: "com.example.demo" })];
+    await profiles.refreshProfiles();
+    await run.runProfile(transport.profiles[0] as Profile);
+    assert.equal(transport.starts.length, 1);
+
+    const outcome = await run.runLastProfile();
+
+    assert.equal(outcome.status, "started");
+    assert.equal(transport.starts.length, 2);
+    assert.equal(transport.starts[1]?.target, "com.example.demo");
+    assert.equal(run.runActiveProfileId.value, "profile-1");
+    assert.match(
+      workbench.workbenchLines.value.at(-1)?.message ?? "",
+      /^session session-2 · attach com\.example\.demo$/
+    );
+  });
+
+  it("gates a one-click repeat exactly like Inject", async () => {
+    transport.profiles = [profile({ id: "profile-1" })];
+    await profiles.refreshProfiles();
+    await run.runProfile(transport.profiles[0] as Profile);
+
+    preflight.setAutoBeforeInject(true);
+    transport.preflight = report(false, "server");
+
+    const outcome = await run.runLastProfile();
+
+    assert.equal(outcome.status, "blocked");
+    assert.equal(transport.starts.length, 1);
+    assert.equal(workbench.workbenchPreflightOpen.value, true);
+  });
+
+  it("refuses to run last before any profile ran", async () => {
+    const outcome = await run.runLastProfile();
+
+    assert.equal(outcome.status, "unavailable");
+    assert.equal(transport.starts.length, 0);
+    assert.match(workbench.workbenchLines.value.at(-1)?.message ?? "", /No run profile/);
   });
 });

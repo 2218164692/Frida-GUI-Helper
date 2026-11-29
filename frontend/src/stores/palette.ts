@@ -28,6 +28,7 @@ import type {
 } from "../domain/command-catalog";
 import { openCodeShare } from "./codeshare";
 import { deviceSelectedSerial } from "./device";
+import { runLastProfile } from "./run";
 import { setActiveSession } from "./sessions";
 import {
   clearWorkbenchLines,
@@ -62,6 +63,13 @@ function navigate(action: NavigationAction): void {
       return;
     case "save-profile":
       openSaveProfile();
+      return;
+    case "run-last-profile":
+      // One-click repeat is the run store's action, not a second run path: the
+      // pre-flight gate, the terminal line, and the blocked dialog are the ones
+      // the header and the profile menu already use. The profile carries its own
+      // device, so the row needs no selected serial.
+      void runLastProfile();
       return;
     case "run-preflight":
       openPreflight();

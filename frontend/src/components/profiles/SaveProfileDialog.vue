@@ -4,15 +4,23 @@
  *
  * The dialog collects only the name; everything else is the run context, already
  * mirrored in the profile request by the run store. A profile is the unit that
- * one-click re-execution loads, so the summary shows exactly what will be saved.
+ * one-click re-execution loads, so the summary shows exactly what will be saved —
+ * including the restored `@frida-gui` variable count and the device server path
+ * the profile would pre-flight against.
+ *
+ * When a profile is loaded, the dialog offers both intents: "Update profile"
+ * replaces it in place, and "Save as new" mints a second profile instead. The run
+ * store decides which request is sent, so this file never touches an id.
  */
 
 import { computed, nextTick, ref, watch } from "vue";
 import { Loader2, Save, X } from "@lucide/vue";
 import { deviceSelectedSerial } from "../../stores/device";
 import { editorScriptName } from "../../stores/editor";
+import { parameterValuesForProfile } from "../../stores/params";
 import { profileError } from "../../stores/profiles";
 import {
+  runActiveServerPath,
   runDefaultProfileName,
   runInjecting,
   runMode,
@@ -35,6 +43,8 @@ const serial = computed(() => deviceSelectedSerial.value);
 const target = computed(() => runTargetLabel.value);
 const scriptName = computed(() => editorScriptName.value);
 const editing = computed(() => runUpdatingProfile.value);
+const variableCount = computed(() => Object.keys(parameterValuesForProfile.value).length);
+const serverPath = computed(() => runActiveServerPath.value);
 const canSave = computed(
   () => serial.value !== null && name.value.trim() !== "" && !saving.value && !runInjecting.value
 );
@@ -43,14 +53,14 @@ function close(): void {
   emit("close");
 }
 
-async function save(): Promise<void> {
+async function save(asNew: boolean): Promise<void> {
   if (!canSave.value) {
     return;
   }
 
   saving.value = true;
   try {
-    const saved = await saveCurrentProfile(name.value);
+    const saved = await saveCurrentProfile(name.value, { asNew });
     if (saved !== null) {
       emit("close");
     }
@@ -75,7 +85,7 @@ watch(
 
 <template>
   <ModalSurface :open="open" title="Save run profile" width-class="max-w-lg" @close="close">
-    <form @submit.prevent="save()">
+    <form @submit.prevent="save(false)">
       <header class="flex items-center gap-2.5 border-b border-border px-4 py-3">
         <Save :size="16" :stroke-width="1.5" class="shrink-0 text-accent" />
         <div class="min-w-0 flex-1">
@@ -121,6 +131,12 @@ watch(
           <dd class="truncate">{{ runMode }}</dd>
           <dt class="text-text-muted uppercase">script</dt>
           <dd class="truncate">{{ scriptName }}</dd>
+          <dt class="text-text-muted uppercase">params</dt>
+          <dd class="truncate">
+            {{ variableCount === 0 ? "no saved values" : `${variableCount} saved` }}
+          </dd>
+          <dt class="text-text-muted uppercase">server</dt>
+          <dd class="truncate">{{ serverPath ?? "resolved on run" }}</dd>
         </dl>
 
         <p
@@ -132,6 +148,9 @@ watch(
         <p v-if="serial === null" class="text-[11px] text-warning">
           Select a device before saving a profile.
         </p>
+        <p v-else-if="editing" class="text-[11px] text-text-muted">
+          Updating keeps this profile's place in the list; saving as new leaves it untouched.
+        </p>
       </div>
 
       <footer class="flex items-center justify-end gap-1.5 border-t border-border px-4 py-2.5">
@@ -142,7 +161,31 @@ watch(
         >
           Cancel
         </button>
+
+        <template v-if="editing">
+          <button
+            type="button"
+            class="rounded-md border border-border px-2.5 py-1 text-[11.5px] text-text transition-colors duration-150 hover:bg-surface disabled:opacity-45"
+            :disabled="!canSave"
+            title="Keep the loaded profile and store this configuration as a second one"
+            @click="save(true)"
+          >
+            Save as new
+          </button>
+          <button
+            type="submit"
+            class="flex items-center gap-1.5 rounded-md bg-accent px-3 py-1.5 text-[11.5px] font-medium text-accent-foreground transition-opacity duration-150 disabled:opacity-45"
+            :disabled="!canSave"
+            title="Replace the loaded profile with this configuration"
+          >
+            <Loader2 v-if="saving" :size="12" :stroke-width="1.5" class="animate-spin" />
+            <Save v-else :size="12" :stroke-width="1.5" />
+            {{ saving ? "Saving" : "Update profile" }}
+          </button>
+        </template>
+
         <button
+          v-else
           type="submit"
           class="flex items-center gap-1.5 rounded-md bg-accent px-3 py-1.5 text-[11.5px] font-medium text-accent-foreground transition-opacity duration-150 disabled:opacity-45"
           :disabled="!canSave"

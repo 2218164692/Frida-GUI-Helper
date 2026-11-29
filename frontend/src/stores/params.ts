@@ -48,6 +48,16 @@ const lastError = ref<AppError | null>(null);
 
 let timer: ReturnType<typeof setTimeout> | null = null;
 let ticket = 0;
+/**
+ * The source of the newest explicit parse, or `null` when none is known.
+ *
+ * The debounce exists for edits, not to re-ask a question that is already being
+ * answered: without this, the parameter bar's always-mounted `watch(editorSource)`
+ * would schedule a refresh for the very document an explicit parse is awaiting
+ * and, by bumping the ticket, discard that parse's answer — the window between a
+ * profile load and its first `session_start`.
+ */
+let lastRequestedSource: string | null = null;
 
 /**
  * Drops drafts the schema no longer justifies.
@@ -84,6 +94,7 @@ export async function refreshSchema(source: string): Promise<ParameterSchema | n
     timer = null;
   }
 
+  lastRequestedSource = source;
   const current = ++ticket;
   parsing.value = true;
 
@@ -120,17 +131,35 @@ export async function refreshSchema(source: string): Promise<ParameterSchema | n
   }
 }
 
-/** Debounces a parse, so typing does not call the backend on every keystroke. */
+/**
+ * Debounces a parse, so typing does not call the backend on every keystroke.
+ *
+ * A schedule for the source an explicit parse is already handling is dropped
+ * whole: the caller that asked for that source is awaiting the answer, and
+ * invalidating it here would leave `parametersParsing` true until this timer
+ * fired and would hand a stale `null` schema back to the awaiting caller.
+ */
 export function scheduleSchemaRefresh(
   source: string,
   delayMs = PARAMETER_PARSE_DELAY_MS
 ): void {
+  if (source === lastRequestedSource && lastError.value === null) {
+    return;
+  }
+
   if (timer !== null) {
     clearTimeout(timer);
   }
 
   // An answer for the previous source is already obsolete; discard it when it
-  // lands instead of showing a schema the editor no longer holds.
+  // lands instead of showing a schema the editor no longer holds. Nothing is in
+  // flight to clear that flag for us, so it is cleared here — otherwise
+  // `parametersParsing` would stay true for the whole debounce window.
+  if (source !== lastRequestedSource) {
+    lastRequestedSource = null;
+    parsing.value = false;
+  }
+
   ticket += 1;
 
   timer = setTimeout(() => {
@@ -216,6 +245,7 @@ export function resetParameters(): void {
   }
 
   ticket += 1;
+  lastRequestedSource = null;
   schema.value = null;
   values.value = {};
   drafts.value = {};

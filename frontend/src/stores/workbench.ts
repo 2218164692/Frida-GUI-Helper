@@ -26,6 +26,7 @@ import type {
   RuntimeProgressEvent
 } from "../ipc/types";
 import { SIDEBAR_SECTIONS, sectionLabel, type SectionId } from "../domain/sections";
+import { hydrateProfiles } from "./profiles";
 import { appendSessionLog, applySessionUpdated } from "./sessions";
 
 /** Terminal retention in the UI; the backend keeps more. */
@@ -232,8 +233,8 @@ export function stopEventBridge(): void {
 }
 
 /**
- * Boots the shell: subscribe first, then read the identity, so a line emitted
- * during start-up is not lost between the two.
+ * Boots the shell: subscribe first, then read the identity and the profiles, so a
+ * line emitted during start-up is not lost between the two.
  *
  * The bridge is re-established on every mount. `startEventBridge` is idempotent
  * while a subscription is live and re-subscribes after `stopEventBridge`, so a
@@ -241,17 +242,22 @@ export function stopEventBridge(): void {
  * leave the window deaf to `app:log`. Only the handshake is once: the identity
  * does not change while the window lives, and a failed read is retried by the
  * next mount rather than remembered.
+ *
+ * Profiles hydrate beside the handshake, not before it: `profileLastRun` has to
+ * be ready at launch for one-click repeat, and an unreadable `profiles.json`
+ * must not keep the workbench from painting. The profile store reports that
+ * failure on its own, so this call cannot reject.
  */
 export async function initWorkbench(): Promise<void> {
   await startEventBridge();
 
-  if (handshakeRead) {
-    return;
-  }
+  const hydration = hydrateProfiles();
 
-  if ((await refreshAppInfo()) !== null) {
+  if (!handshakeRead && (await refreshAppInfo()) !== null) {
     handshakeRead = true;
   }
+
+  await hydration;
 }
 
 /** Selected sidebar section. */

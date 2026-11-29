@@ -11,6 +11,7 @@
 import { computed, type Component } from "vue";
 import {
   Command,
+  History,
   Loader2,
   PanelBottom,
   Play,
@@ -25,12 +26,14 @@ import { preflightBadge, type PreflightBadgeState } from "../../domain/preflight
 import type { InjectMode } from "../../ipc/types";
 import { deviceSelectedSerial } from "../../stores/device";
 import { preflightReportFor, preflightRunning } from "../../stores/preflight";
+import { profileLastRun } from "../../stores/profiles";
 import {
   inject,
   preflightContext,
   reinject,
   runCanInject,
   runInjecting,
+  runLastProfile,
   runMode,
   runSession,
   runSessionLive,
@@ -82,6 +85,7 @@ const injecting = computed(() => runInjecting.value);
 const canInject = computed(() => runCanInject.value);
 const parametersOpen = computed(() => workbenchParametersOpen.value);
 const terminalCollapsed = computed(() => workbenchTerminalCollapsed.value);
+const lastProfile = computed(() => profileLastRun.value);
 </script>
 
 <template>
@@ -134,6 +138,19 @@ const terminalCollapsed = computed(() => workbenchTerminalCollapsed.value);
     </button>
 
     <div class="ml-auto flex shrink-0 items-center gap-1">
+      <button
+        v-if="lastProfile !== null"
+        type="button"
+        class="flex items-center gap-1.5 rounded-md border border-border px-2 py-1 text-[11.5px] transition-colors duration-150 hover:bg-surface hover:text-text disabled:text-text-disabled"
+        :disabled="injecting"
+        :title="`Run the last profile again · ${lastProfile.name} (same pre-flight gate as Inject)`"
+        aria-label="Run last profile"
+        @click="runLastProfile()"
+      >
+        <History :size="13" :stroke-width="1.5" />
+        <span class="hidden xl:inline">Run last</span>
+      </button>
+
       <button
         v-if="hasRun"
         type="button"

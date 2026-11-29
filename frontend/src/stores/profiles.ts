@@ -114,6 +114,28 @@ export async function loadLastProfile(): Promise<Profile | null> {
   return profile;
 }
 
+/**
+ * Hydrates the list and the last-run pointer in one call.
+ *
+ * `initWorkbench()` awaits this once per launch, which is what makes
+ * `profileLastRun` ready before the first click. It never rejects: a storage
+ * failure is kept in `profileError` so the shell still paints and the sidebar
+ * can name the reason, and the previous list is left as-is.
+ */
+export async function hydrateProfiles(): Promise<Profile[]> {
+  const list = await refreshProfiles();
+
+  // A failed list read means the store is unreadable; asking for the last-run
+  // record next would only clear the error that explains the empty list.
+  if (lastError.value !== null) {
+    return list;
+  }
+
+  await loadLastProfile();
+
+  return list;
+}
+
 /** Creates or replaces one profile. */
 export async function saveProfile(request: ProfileSaveRequest): Promise<Profile | null> {
   const saved = await track(() => profileSave(request));

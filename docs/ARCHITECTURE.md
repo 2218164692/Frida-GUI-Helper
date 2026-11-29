@@ -1159,8 +1159,8 @@ opacity/transform and respects `prefers-reduced-motion`.
 
 | Region              | Components                                                                                       | Owns                                                                              | Line budget |
 | ------------------- | ------------------------------------------------------------------------------------------------ | --------------------------------------------------------------------------------- | ----------- |
-| **Sidebar**         | `layout/Sidebar`, `layout/SidebarPanel`, `device/DeviceSwitcher`, `profiles/ProfileMenu`, `targets/TargetList`, `scripts/ScriptList` | device selection, root/ABI/server capsules, context tree, toolchain status | 350 each    |
-| **WorkbenchHeader** | `layout/WorkbenchHeader`, `targets/TargetPicker`, `preflight/PreflightDialog`                     | target selector, mode switch, preflight badge, inject/stop/reinject, save profile | 260 each    |
+| **Sidebar**         | `layout/Sidebar`, `layout/SidebarPanel`, `device/DeviceSwitcher`, `profiles/ProfileMenu`, `targets/TargetList`, `scripts/ScriptList` | device selection, root/ABI/server capsules, context tree with profile search, toolchain status | 350 each    |
+| **WorkbenchHeader** | `layout/WorkbenchHeader`, `targets/TargetPicker`, `preflight/PreflightDialog`                     | target selector, mode switch, preflight badge, inject/stop/reinject/run-last, save profile | 260 each    |
 | **Editor**          | `editor/EditorSurface`, `editor/EditorToolbar`, `editor/CodeMirrorEditor`, `editor-extensions`, `params/ParameterBar`, `params/ParameterField` | CodeMirror instance, find/format/save, debounced schema refresh, parameter values | 300 each    |
 | **TerminalDrawer**  | `layout/TerminalDrawer`, `terminal/SessionTabs`, `LogStream`, `LogFilterBar`, `ErrorRecoveryBar` | per-session tabs, live logs, filtering, recovery actions, drag height             | 300 each    |
 | **Overlays**        | `common/ModalSurface`, `profiles/SaveProfileDialog`, `scripts/ScriptMetaDialog`, `command-palette/CommandPalette`, `settings/SettingsDialog`, `codeshare/CodeShareDialog`, `codeshare/FingerprintReview` | focus-trapped dialogs, run-profile save, script metadata, command search, settings, CodeShare browse, review-before-run | 350 each    |
@@ -1243,6 +1243,13 @@ boolean never keeps a blank (it resolves to its declared default, keeping the sw
 and the renderer in agreement); a parameter whose declared type changes starts again
 from its declared default, value and draft included; Reset restores every declared
 default. The panel is a right rail at ≥1280px and a collapsible top panel below it.
+One rule keeps the debounce and an explicit parse from cancelling each other: a
+scheduled refresh for the source an explicit `refreshSchema` is already awaiting is
+dropped, and a schedule that does invalidate an in-flight parse for another source
+clears `parametersParsing` itself. Without it, loading a profile — which changes the
+document, then awaits a parse of it — lets the panel's own watcher bump the parse
+ticket, and the awaited answer is discarded while `parsing` stays true until the
+timer fires.
 `domain/frida-completions.ts` also carries the `@frida-gui` pragma snippet and the
 whitespace-only formatter the toolbar's Format action applies as one undoable
 transaction. The editor chunk is lazy loaded (`defineAsyncComponent`) so first paint
@@ -1263,8 +1270,8 @@ diagnostic surface does not regress:
 Each entry has `id`, `title`, `group` (Diagnostics / Server / Device / Run),
 `keywords`, `enabled(state)`, and `run(context)`. Palette navigation commands
 (toggle sidebar, toggle terminal, switch theme, clear the log, save profile, run
-pre-flight, open the CodeShare browser) are grouped separately and do not count
-toward the eighteen. The
+the last profile, run pre-flight, open the CodeShare browser) are grouped
+separately and do not count toward the eighteen. The
 availability predicate mirrors the backend exactly: the three device-free ids
 (`toolchain-report`, `frida-devices`, `frida-smoke-usb`) run with no device, and
 the other fifteen show their reason instead of failing as `params_invalid`.
@@ -1389,6 +1396,54 @@ which enforces the 2 MiB cap, the UTF-8 check, and the regular-file check before
 the text reaches the webview (§6.2). The document loads with no id, and Save
 current is what puts it in the library. The panel collects the path in one field
 rather than adding a dialog plugin across the seam.
+
+---
+
+### 7.8 Run profiles
+
+A profile is one saved configuration and the unit of one-click re-execution
+([`GLOSSARY.md`](GLOSSARY.md)). `stores/profiles.ts` owns the records and the
+last-run pointer; `stores/run.ts` owns loading one, because loading changes the
+run context rather than the list.
+
+- **Hydration is part of boot and cannot block it.** `initWorkbench()` starts
+  `hydrateProfiles()` beside the `get_app_info` handshake, so `profileLastRun` is
+  ready before the first click. A failed `profile_list` keeps the previous list,
+  leaves its error on screen, and stops the hydration there: adopting a
+  `profile_last` record afterwards would clear the very message that explains the
+  empty list. The call never rejects, so an unreadable `profiles.json` cannot keep
+  the workbench from painting.
+- **A profile is restored schema-first.** `applyProfile()` loads the document,
+  forgets the previous document's `@frida-gui` schema, parses the profile's own
+  source, and only then reconciles `profile.variables` against that schema. Values
+  are strings in `profiles.json` and types in `session_start`, so the parse is what
+  turns `"32"` into a number and `"true"` into a boolean; restoring against the
+  previous schema would drop every key it did not declare or coerce them through
+  the wrong declaration. Starting from a fresh parse also means a parameter the two
+  scripts share cannot inherit the value typed for the other one. The parse is
+  explicit rather than debounced, and the panel's own watcher cannot cancel it
+  (§7.4), so a one-click run never aborts with "still being parsed".
+- **The server path travels with the profile, and stays with its device.**
+  `profile.serverPath` seeds `activeServerPath` as `{ serial, path }`, keyed on the
+  serial selected at load, which `preflightContext()` — and therefore the report
+  cache and a save — falls back to until the device store answers with its own
+  path; the live answer always wins. The seed is scoped, so another selected
+  device makes `serverPath()` `null` even though a device switch cannot run the
+  run store's cleanup. Only the run store's own context changes
+  (`setTargetKind`, `setRunMode` normalising a target, a profile delete,
+  `forgetRun()`) clear it outright, and re-selecting the profile's device makes it
+  apply again, because it is a fact about that serial.
+- **Update and Save as new are two intents.** `saveCurrentProfile(name)` keeps the
+  loaded profile's id and replaces it in place; `saveCurrentProfile(name, { asNew:
+  true })` omits it, so the backend mints a distinct profile and the loaded one is
+  untouched. `SaveProfileDialog` offers both, and only while a profile is loaded,
+  beside the saved-variable count and the server path it would pre-flight against.
+- **Run last is one action with three entry points.** The header button, the
+  profile menu's first row, and `nav-run-last-profile` all call
+  `runLastProfile()` → `runProfile()` → `applyProfile()` + `inject()`. The
+  pre-flight gate, the blocked dialog, and the terminal line are the ones any
+  other Inject uses, so no entry point re-implements them; the palette row is
+  device-free because the profile names the device it ran on.
 
 ---
 

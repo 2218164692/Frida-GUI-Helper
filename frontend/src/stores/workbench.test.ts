@@ -6,7 +6,7 @@
 import assert from "node:assert/strict";
 import { beforeEach, describe, it, mock } from "node:test";
 
-import type { AppInfo } from "../ipc/types.ts";
+import type { AppInfo, Profile } from "../ipc/types.ts";
 
 const APP_INFO: AppInfo = {
   name: "Frida GUI Helper",
@@ -17,11 +17,33 @@ const APP_INFO: AppInfo = {
   toolchainMode: "system"
 };
 
+const PROFILE: Profile = {
+  id: "profile-1",
+  name: "Last run",
+  deviceSerial: "S1",
+  packageName: "com.example.target",
+  target: "com.example.target",
+  mode: "attach",
+  targetKind: "package",
+  scriptName: "hook.js",
+  scriptSource: "Java.perform(() => {});",
+  scriptID: "",
+  variables: {},
+  serverPath: "",
+  createdAt: "2025-01-01T00:00:00.000Z",
+  updatedAt: "2025-01-01T00:00:00.000Z",
+  lastRunAt: "2025-01-02T00:00:00.000Z"
+};
+
 /** Mutable transport: each test swaps in the behaviour it needs. */
 const transport = {
   subscribeCalls: 0,
   unlistenCalls: 0,
   infoCalls: 0,
+  listCalls: 0,
+  lastCalls: 0,
+  list: async (): Promise<Profile[]> => [PROFILE],
+  last: async (): Promise<Profile | null> => PROFILE,
   subscribe: async (): Promise<() => void> => () => {}
 };
 
@@ -49,11 +71,32 @@ mock.module("../ipc/client.ts", {
     diagnosticsClassify: async () => null,
     sessionRestart: async () => {
       throw new Error("not stubbed");
+    },
+
+    // The workbench boots the profile store too, so its five commands must
+    // resolve here; a missing export would fail the module link, not a call.
+    profileList: () => {
+      transport.listCalls += 1;
+      return transport.list();
+    },
+    profileLast: () => {
+      transport.lastCalls += 1;
+      return transport.last();
+    },
+    profileSave: async () => {
+      throw new Error("not stubbed");
+    },
+    profileDelete: async () => {
+      throw new Error("not stubbed");
+    },
+    profileMarkRun: async () => {
+      throw new Error("not stubbed");
     }
   }
 });
 
 const workbench = await import("./workbench.ts");
+const profiles = await import("./profiles.ts");
 
 function deferred<T>(): { promise: Promise<T>; resolve: (value: T) => void } {
   let resolve: ((value: T) => void) | null = null;
@@ -72,6 +115,10 @@ beforeEach(() => {
   transport.subscribeCalls = 0;
   transport.unlistenCalls = 0;
   transport.infoCalls = 0;
+  transport.listCalls = 0;
+  transport.lastCalls = 0;
+  transport.list = async () => [PROFILE];
+  transport.last = async () => PROFILE;
   transport.subscribe = async () => () => {
     transport.unlistenCalls += 1;
   };
@@ -131,5 +178,30 @@ describe("the event bridge", () => {
 
     assert.equal(transport.subscribeCalls, 2, "the bridge is live again");
     assert.equal(transport.infoCalls, reads, "the identity is not re-read");
+  });
+});
+
+describe("launch hydration", () => {
+  it("hydrates the profiles so a one-click repeat is ready at launch", async () => {
+    await workbench.initWorkbench();
+
+    assert.equal(transport.listCalls, 1, "profile_list ran at launch");
+    assert.equal(transport.lastCalls, 1, "profile_last ran at launch");
+    assert.equal(profiles.profileLastRun.value?.id, "profile-1");
+    assert.equal(workbench.workbenchHandshake.value?.origin, "tauri");
+  });
+
+  it("still boots when the profile store is unreadable", async () => {
+    transport.list = async () => {
+      throw new Error("profiles.json is corrupt");
+    };
+    transport.last = async () => null;
+
+    await assert.doesNotReject(workbench.initWorkbench());
+
+    assert.equal(transport.listCalls, 1);
+    assert.equal(transport.lastCalls, 0, "one failed read is enough to stop");
+    assert.notEqual(workbench.workbenchHandshake.value, null, "the shell still has its identity");
+    assert.equal(profiles.profileError.value?.code, "internal");
   });
 });

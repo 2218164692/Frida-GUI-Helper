@@ -187,6 +187,19 @@ describe("availability", () => {
       assert.equal(command.enabled(DEVICE), true);
     }
   });
+
+  it("offers one-click run-last without a selected device", () => {
+    const row = commandById("nav-run-last-profile");
+
+    assert.ok(row !== undefined);
+    assert.equal(row.requiresDevice, false);
+    assert.equal(row.enabled(NO_DEVICE), true);
+    assert.equal(row.disabledReason(NO_DEVICE), null);
+
+    // A last profile names its own target, so the row works before a device is
+    // picked: the run store switches the device as part of loading it.
+    assert.equal(filterCommands("run last")[0]?.id, "nav-run-last-profile");
+  });
 });
 
 describe("keyword search", () => {
@@ -340,6 +353,15 @@ describe("dispatch", () => {
     await commandById("nav-toggle-terminal")?.run(context);
 
     assert.deepEqual(actions, ["toggle-terminal"]);
+    assert.deepEqual(operations, []);
+  });
+
+  it("runs run-last as a navigation action", async () => {
+    const { context, actions, operations } = recorder(null);
+
+    await commandById("nav-run-last-profile")?.run(context);
+
+    assert.deepEqual(actions, ["run-last-profile"]);
     assert.deepEqual(operations, []);
   });
 });

@@ -46,7 +46,8 @@ import {
   parametersParsing,
   parametersReady,
   applyStoredValues,
-  refreshSchema
+  refreshSchema,
+  resetParameters
 } from "./params";
 import {
   preflightAutoBeforeInject,
@@ -56,6 +57,7 @@ import {
 import {
   deleteProfile,
   markProfileRun,
+  profileLastRun,
   profileListState,
   saveProfile
 } from "./profiles";
@@ -81,6 +83,16 @@ const TARGET_KINDS: readonly SessionTargetKind[] = ["pid", "package", "name"];
 const mode = ref<InjectMode>("attach");
 const targetKind = ref<SessionTargetKind>("package");
 const targetValue = ref("");
+/**
+ * The server path the loaded profile asked for, and the device it belongs to.
+ *
+ * A profile carries the binary it ran against. The device store owns the live
+ * answer, but switching devices clears it, so until the sidebar re-reads the
+ * server state this is the only path a pre-flight report can be keyed on. The
+ * seed records the serial it was loaded for: a path is a fact about one device,
+ * and a later switch must not inherit it.
+ */
+const activeServerPath = ref<{ serial: string; path: string } | null>(null);
 const activeProfileId = ref<string | null>(null);
 const runSessionId = ref<string | null>(null);
 const injecting = ref(false);
@@ -112,8 +124,28 @@ export function preflightContext(): PreflightRequest | null {
     serial,
     mode: mode.value,
     target: value === "" ? null : { kind: targetKind.value, value },
-    serverPath: deviceServer.value?.path ?? null
+    serverPath: serverPath()
   };
+}
+
+/**
+ * The server path the current context would use: the live device answer first,
+ * then the path the loaded profile carried for this very device.
+ */
+function serverPath(): string | null {
+  const live = deviceServer.value?.path ?? null;
+  if (live !== null) {
+    return live;
+  }
+
+  const seeded = activeServerPath.value;
+  return seeded !== null && seeded.serial === deviceSelectedSerial.value ? seeded.path : null;
+}
+
+/** Drops the loaded profile's context, including the path it carried. */
+function forgetActiveProfile(): void {
+  activeProfileId.value = null;
+  activeServerPath.value = null;
 }
 
 /** The active profile, but only while it still exists in the loaded list. */
@@ -215,7 +247,7 @@ export function setRunMode(next: InjectMode): void {
   if (next === "spawn" && targetKind.value !== "package") {
     targetKind.value = "package";
     targetValue.value = "";
-    activeProfileId.value = null;
+    forgetActiveProfile();
   }
 }
 
@@ -232,7 +264,7 @@ export function setTargetKind(next: SessionTargetKind): void {
 
   targetKind.value = next;
   targetValue.value = "";
-  activeProfileId.value = null;
+  forgetActiveProfile();
 
   // Only spawning a package is possible; a pid or process name means attach.
   if (next !== "package" && mode.value === "spawn") {
@@ -257,11 +289,18 @@ export function chooseTarget(kind: SessionTargetKind, value: string): void {
 /**
  * Loads a saved profile into the run context.
  *
- * The device switch clears that device's facts in the device store; the sidebar
- * then re-reads the server state. A profile without source keeps the current
- * document rather than blanking the editor.
+ * The order is the contract. The device switch clears that device's facts in the
+ * device store; the sidebar then re-reads the server state, and until it does,
+ * `activeServerPath` keeps the path the profile ran against. A profile without
+ * source keeps the current document rather than blanking the editor.
+ *
+ * The script schema is parsed *before* the profile's values are restored. The
+ * schema in the parameter store describes whichever document was open a moment
+ * ago, and reconciling profile strings against it would either drop every key the
+ * old schema did not declare or coerce them through the old parameter types. A
+ * fresh parse makes the new schema the one that types the restored values.
  */
-export function applyProfile(profile: Profile): void {
+export async function applyProfile(profile: Profile): Promise<void> {
   if (profile.deviceSerial.trim() !== "") {
     selectDevice(profile.deviceSerial);
   }
@@ -272,6 +311,14 @@ export function applyProfile(profile: Profile): void {
     : "package";
   targetValue.value = profile.target;
   activeProfileId.value = profile.id;
+
+  const declaredPath = profile.serverPath.trim();
+  const serial = deviceSelectedSerial.value;
+
+  // The seed is scoped to the device the profile was loaded for; without a
+  // selected device there is nothing to scope it to, so it is dropped.
+  activeServerPath.value =
+    declaredPath === "" || serial === null ? null : { serial, path: declaredPath };
 
   if (mode.value === "spawn" && targetKind.value !== "package") {
     mode.value = "attach";
@@ -284,22 +331,27 @@ export function applyProfile(profile: Profile): void {
     id: profile.scriptID === "" ? null : profile.scriptID
   });
 
+  // Forget the previous document's schema and values: a parameter the two
+  // scripts share must not inherit the value typed for the other one, and the
+  // fresh parse below starts every control at its own declared default.
+  resetParameters();
+  await refreshSchema(editorSource.value);
   applyStoredValues(profile.variables ?? {});
 }
 
 /** Injects the current document into the current target. */
 export async function inject(): Promise<RunOutcome> {
   const context = preflightContext();
-  const request = sessionRequest();
+  const value = targetValue.value.trim();
 
-  if (context === null || request === null) {
+  if (context === null || value === "") {
     return announce({
       status: "unavailable",
       reason: "Select a device and a target before injecting."
     });
   }
 
-  const problem = targetProblem(targetValue.value, targetKind.value);
+  const problem = targetProblem(value, targetKind.value);
   if (problem !== null) {
     return announce({ status: "unavailable", reason: problem });
   }
@@ -311,8 +363,10 @@ export async function inject(): Promise<RunOutcome> {
     });
   }
 
-  // Parse before validating: a debounce may not have fired yet for an edit the
-  // user just made, and injecting a stale schema would use stale values.
+  // Parse before validating and before taking the request: a debounce may not
+  // have fired yet for an edit the user just made, and a request built from the
+  // pre-parse values would submit what the form held a moment ago instead of the
+  // reconciled values `parametersReady` just approved.
   await refreshSchema(editorSource.value);
 
   if (!parametersReady.value) {
@@ -322,6 +376,14 @@ export async function inject(): Promise<RunOutcome> {
         Object.values(parameterIssues.value),
         parameterMissingRequired.value
       )
+    });
+  }
+
+  const request = sessionRequest();
+  if (request === null) {
+    return announce({
+      status: "unavailable",
+      reason: "Select a device and a target before injecting."
     });
   }
 
@@ -445,8 +507,16 @@ export async function reinject(): Promise<RunOutcome> {
   }
 }
 
-/** Saves the current context as a run profile. */
-export async function saveCurrentProfile(name: string): Promise<Profile | null> {
+/**
+ * Saves the current context as a run profile.
+ *
+ * `asNew` always creates a profile, even while one is loaded: "Update" and
+ * "Save as new" are two deliberate intents, and only the first may carry an id.
+ */
+export async function saveCurrentProfile(
+  name: string,
+  options: { asNew?: boolean } = {}
+): Promise<Profile | null> {
   const context = preflightContext();
   if (name.trim() === "") {
     announce({ status: "unavailable", reason: "A profile needs a name." });
@@ -475,12 +545,13 @@ export async function saveCurrentProfile(name: string): Promise<Profile | null> 
     scriptSource: editorSource.value,
     scriptID: editorScriptId.value ?? "",
     variables: parameterValuesForProfile.value,
-    serverPath: deviceServer.value?.path ?? ""
+    serverPath: serverPath() ?? ""
   };
 
   // Updating an active profile keeps its id; omitting it would make the backend
-  // mint a duplicate. A deleted id is deliberately not sent.
-  if (active !== null) {
+  // mint a duplicate. A deleted id is deliberately not sent, and "Save as new"
+  // omits it on purpose so a second, distinct profile is created.
+  if (active !== null && options.asNew !== true) {
     request.id = active.id;
   }
 
@@ -497,8 +568,27 @@ export async function saveCurrentProfile(name: string): Promise<Profile | null> 
 
 /** Loads a profile and immediately injects it — "run last" in one action. */
 export async function runProfile(profile: Profile): Promise<RunOutcome> {
-  applyProfile(profile);
+  await applyProfile(profile);
   return inject();
+}
+
+/**
+ * Re-runs the profile that ran last.
+ *
+ * The header, the profile menu, and `nav-run-last-profile` all call this one
+ * action, so a one-click repeat is gated and announced exactly like any other
+ * run: same pre-flight gate, same terminal line, same blocked dialog.
+ */
+export async function runLastProfile(): Promise<RunOutcome> {
+  const profile = profileLastRun.value;
+  if (profile === null) {
+    return announce({
+      status: "unavailable",
+      reason: "No run profile has been saved yet."
+    });
+  }
+
+  return runProfile(profile);
 }
 
 /**
@@ -510,7 +600,7 @@ export async function runProfile(profile: Profile): Promise<RunOutcome> {
 export async function deleteRunProfile(id: string): Promise<boolean> {
   const removed = await deleteProfile(id);
   if (removed && activeProfileId.value === id) {
-    activeProfileId.value = null;
+    forgetActiveProfile();
   }
 
   return removed;
@@ -519,7 +609,7 @@ export async function deleteRunProfile(id: string): Promise<boolean> {
 /** Drops the run bookkeeping; used when a device switch invalidates it. */
 export function forgetRun(): void {
   runSessionId.value = null;
-  activeProfileId.value = null;
+  forgetActiveProfile();
   targetValue.value = "";
   lastError.value = null;
 }
@@ -531,6 +621,7 @@ export const runTargetLabel = computed(() =>
   targetValue.value.trim() === "" ? "Select target" : targetValue.value.trim()
 );
 export const runActiveProfileId = computed(() => activeProfileId.value);
+export const runActiveServerPath = computed(() => serverPath());
 export const runCanInject = computed(
   () =>
     deviceSelectedSerial.value !== null &&

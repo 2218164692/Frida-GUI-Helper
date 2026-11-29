@@ -38,6 +38,7 @@ export type NavigationAction =
   | "cycle-theme"
   | "clear-terminal"
   | "save-profile"
+  | "run-last-profile"
   | "run-preflight"
   | "open-codeshare";
 
@@ -319,6 +320,14 @@ export const NAVIGATION_COMMANDS: readonly PaletteCommand[] = [
     group: "Navigation",
     keywords: ["profile", "save", "configuration", "run"],
     requiresDevice: true
+  }),
+  navigationCommand({
+    id: "nav-run-last-profile",
+    action: "run-last-profile",
+    title: "Run last profile",
+    description: "Re-run the profile that ran last, through the same pre-flight gate as Inject.",
+    group: "Navigation",
+    keywords: ["profile", "run", "last", "repeat", "again", "one-click"]
   }),
   navigationCommand({
     id: "nav-run-preflight",

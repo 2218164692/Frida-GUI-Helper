@@ -66,6 +66,19 @@ mock.module("../ipc/client.ts", {
 
 const store = await import("./params.ts");
 
+/** A promise a test resolves by hand, to hold a parse open. */
+function deferred<T>(): { promise: Promise<T>; resolve: (value: T) => void } {
+  let resolve: ((value: T) => void) | null = null;
+  const promise = new Promise<T>((done) => {
+    resolve = done;
+  });
+
+  return {
+    promise,
+    resolve: (value: T) => (resolve as unknown as (value: T) => void)(value)
+  };
+}
+
 beforeEach(() => {
   transport.schema = SCHEMA;
   transport.parse = async () => transport.schema;
@@ -127,6 +140,63 @@ describe("schema refresh", () => {
     assert.equal(store.parameterSchema.value, null);
     assert.equal(store.parametersReady.value, true);
     assert.deepEqual(store.parameterValues.value, {});
+  });
+});
+
+describe("debounce versus an explicit parse", () => {
+  it("ignores a debounced refresh for the source an explicit parse is awaiting", async () => {
+    const pending = deferred<ParameterSchema | null>();
+    transport.parse = () => pending.promise;
+
+    const explicit = store.refreshSchema("source-a");
+    assert.equal(store.parametersParsing.value, true);
+
+    // `ParameterBar.vue`'s always-mounted watcher fires for the very document
+    // this parse is handling — exactly what a profile load produces.
+    store.scheduleSchemaRefresh("source-a");
+
+    pending.resolve(SCHEMA);
+    await explicit;
+
+    assert.equal(store.parameterSchema.value?.name, "Demo script");
+    assert.equal(store.parametersParsing.value, false);
+  });
+
+  it("clears the parsing flag when the debounce invalidates a parse for another source", async () => {
+    const pending = deferred<ParameterSchema | null>();
+    transport.parse = () => pending.promise;
+
+    const explicit = store.refreshSchema("source-a");
+    assert.equal(store.parametersParsing.value, true);
+
+    store.scheduleSchemaRefresh("source-b", 60_000);
+
+    // Nothing is left to clear the flag when the stale answer lands, so the
+    // debounce clears it now instead of leaving it true for the whole window.
+    assert.equal(store.parametersParsing.value, false);
+
+    pending.resolve(SCHEMA);
+    await explicit;
+
+    assert.equal(store.parameterSchema.value, null, "the answer belonged to another source");
+    assert.equal(store.parametersParsing.value, false);
+
+    store.resetParameters();
+  });
+
+  it("does not re-ask the backend for a source it has already parsed", async () => {
+    let calls = 0;
+    transport.parse = async () => {
+      calls += 1;
+      return SCHEMA;
+    };
+
+    await store.refreshSchema("source-a");
+    store.scheduleSchemaRefresh("source-a", 60_000);
+
+    assert.equal(calls, 1);
+
+    store.resetParameters();
   });
 });
 
