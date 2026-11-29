@@ -120,7 +120,7 @@ frontend/
     lib/tauri-api.ts        # the only @tauri-apps/api import
     lib/errors.ts           # AppError guards + recovery dispatch
     stores/                 # module-scoped reactive stores
-    domain/                 # pure: palette catalog, log filter, follow-tail, finding, param form
+    domain/                 # pure: palette catalog, script catalog, log filter, follow-tail, finding, param form
     components/
       layout/  device/  editor/  params/  terminal/
       command-palette/  preflight/  profiles/  scripts/  codeshare/  settings/  ui/
@@ -1017,7 +1017,7 @@ component:
 | `stores/palette.ts`     | the Ctrl+K dispatch: the row in flight, the drawer reveal before an operation runs, and the navigation rows as store actions |
 | `stores/alert.ts`       | the newest shell-owned `AppError` the global banner shows (`boot` → `device` → `toolchain` → `settings`) and its dismissal |
 | `stores/profiles.ts`    | saved run profiles, the last-run pointer, and their storage commands               |
-| `stores/scripts.ts`     | saved local scripts, their ordering, and the save/delete/record-run commands       |
+| `stores/scripts.ts`     | saved local scripts, the built-in hub catalog, their ordering, and the save/star/metadata/import commands |
 | `stores/toolchain.ts`   | the last `adb`/`frida`/`frida-ps` binding snapshot the sidebar strip renders       |
 
 Exactly one subscription exists per event per window, opened by
@@ -1162,7 +1162,7 @@ opacity/transform and respects `prefers-reduced-motion`.
 | **WorkbenchHeader** | `layout/WorkbenchHeader`, `targets/TargetPicker`, `preflight/PreflightDialog`                     | target selector, mode switch, preflight badge, inject/stop/reinject, save profile | 260 each    |
 | **Editor**          | `editor/EditorSurface`, `editor/EditorToolbar`, `editor/CodeMirrorEditor`, `editor-extensions`, `params/ParameterBar`, `params/ParameterField` | CodeMirror instance, find/format/save, debounced schema refresh, parameter values | 300 each    |
 | **TerminalDrawer**  | `layout/TerminalDrawer`, `terminal/SessionTabs`, `LogStream`, `LogFilterBar`, `ErrorRecoveryBar` | per-session tabs, live logs, filtering, recovery actions, drag height             | 300 each    |
-| **Overlays**        | `common/ModalSurface`, `profiles/SaveProfileDialog`, `command-palette/CommandPalette`, `settings/SettingsDialog`, `codeshare/FingerprintReview` | focus-trapped dialogs, run-profile save, command search, settings, review-before-run | 350 each    |
+| **Overlays**        | `common/ModalSurface`, `profiles/SaveProfileDialog`, `scripts/ScriptMetaDialog`, `command-palette/CommandPalette`, `settings/SettingsDialog`, `codeshare/FingerprintReview` | focus-trapped dialogs, run-profile save, script metadata, command search, settings, review-before-run | 350 each    |
 
 Two rules make the regions agree without prop drilling. Overlay visibility —
 the pre-flight dialog, the save-profile dialog, and the parameter rail — is
@@ -1323,6 +1323,48 @@ error lines, which is where Frida reports the signatures the classifier knows
 workbench has, and a handler that runs a store action inspects its outcome or
 its store's error, so an unregistered kind is reported as unavailable and a
 failed store call is reported as a failed recovery instead of "done".
+
+### 7.7 Script panel: the hub and the local library
+
+`components/scripts/ScriptList.vue` is one compact tabbed panel — **Local** and
+**Hub** — rather than two views, because both answer the same question ("which
+script do I open?") and a user moves between them in one click. The tab, the
+query, the tag chip, the favourites toggle, and the metadata dialog's visibility
+are component state; every command and every reported outcome is a store action.
+
+- **Pure rules in `domain/script-catalog.ts`.** `filterScripts` matches name,
+description, and tags case-insensitively and filters by one tag and the
+favourites flag; `filterTemplates` does the same for the catalog;
+`groupTemplatesByCategory` keeps catalog order and renders a blank category as
+`Other` instead of dropping the row; `normalizeTags` trims, strips `#`, dedupes
+case-insensitively, and caps at `MAX_TAGS` (12), mirroring `storage::MAX_TAGS`,
+and `parseTags`/`formatTags` are the one conversion between that rule and the
+dialog's free-form field. `reconcileTag` retires a tag selection whose last
+script was deleted or re-tagged: the chip bar hides itself when no tag is left,
+so a stale selection would otherwise trap the list behind a filter with no
+control to clear it. No Vue import and no IPC import, so the ranking is
+unit-tested without a DOM.
+- **A template is a starting point, not a record.** `openHubTemplate` loads the
+source with `editorScriptId === null`, so Save current creates a local copy and
+an edit can never write back into the compiled-in catalog. The catalog itself is
+read once and cached (`loadHubTemplates`), because it is compiled-in data that
+cannot change while the window is open.
+- **Metadata survives an edit.** `script_local_save` replaces the whole record,
+so `saveCurrentScript` starts from the stored record and overlays only the name
+and the source: the star, the tags, the description, and the origin survive an
+ordinary edit. `toggleScriptFavorite` and `saveScriptMetadata` work the same way
+in reverse — they submit the stored source with the one field they change — so
+starring a script never writes an unsaved editor buffer to disk, and a rename
+reaches the editor's document name so the next save cannot reintroduce the old
+one. A source that no record holds yet still saves with the empty metadata a
+create writes. A failed write keeps the dialog open and renders the store's
+message inside it (`ScriptMetaDialog`), so a refused save is never hidden behind
+the dialog's own scrim.
+- **Import is a read, not a save.** `importLocalScript` calls `script_import`,
+which enforces the 2 MiB cap, the UTF-8 check, and the regular-file check before
+the text reaches the webview (§6.2). The document loads with no id, and Save
+current is what puts it in the library. The panel collects the path in one field
+rather than adding a dialog plugin across the seam.
 
 ---
 

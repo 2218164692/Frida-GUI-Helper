@@ -179,6 +179,10 @@ mock.module("../ipc/client.ts", {
     preflightRepair: async () => transport.preflight,
 
     scriptParse: async () => transport.schema,
+    scriptHubList: async () => [],
+    scriptImport: async () => {
+      throw new Error("not stubbed");
+    },
 
     profileList: async () => transport.profiles,
     profileGet: async (request: { id: string }) => profile({ id: request.id }),

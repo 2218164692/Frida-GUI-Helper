@@ -6,7 +6,12 @@
 import assert from "node:assert/strict";
 import { beforeEach, describe, it, mock } from "node:test";
 
-import type { LocalScript, ScriptSaveRequest } from "../ipc/types.ts";
+import type {
+  ImportedScript,
+  LocalScript,
+  ScriptSaveRequest,
+  ScriptTemplate
+} from "../ipc/types.ts";
 
 function script(id: string, overrides: Partial<LocalScript> = {}): LocalScript {
   return {
@@ -24,6 +29,25 @@ function script(id: string, overrides: Partial<LocalScript> = {}): LocalScript {
   };
 }
 
+function template(id: string, category = "Java"): ScriptTemplate {
+  return {
+    id,
+    name: `Template ${id}`,
+    category,
+    description: `What ${id} does`,
+    apiGeneration: "16/17",
+    tags: ["template"],
+    source: `// template ${id}\n`,
+    parameterCount: 0
+  };
+}
+
+/** One catalog read, counted so a caching test can prove it happened once. */
+async function readHub(): Promise<ScriptTemplate[]> {
+  transport.hubReads += 1;
+  return transport.hub;
+}
+
 /** Mutable transport: each test swaps in the behaviour it needs. */
 const transport = {
   list: async (): Promise<LocalScript[]> => [],
@@ -32,12 +56,28 @@ const transport = {
     transport.saves.push(request);
     return script(request.id ?? "created", {
       name: request.name ?? "",
+      description: request.description ?? "",
+      tags: request.tags ?? [],
+      favorite: request.favorite ?? false,
       source: request.source ?? "",
       origin: request.origin ?? "local"
     });
   },
   remove: async (_request: { id: string }): Promise<null> => null,
-  runs: [] as string[]
+  runs: [] as string[],
+  hub: [template("probe", "Diagnostics"), template("hook")],
+  hubReads: 0,
+  readHub,
+  imports: [] as string[],
+  importFile: async (request: { path: string }): Promise<ImportedScript> => {
+    transport.imports.push(request.path);
+    return {
+      name: "dropped.js",
+      source: "// dropped\n",
+      sizeBytes: 12,
+      origin: "imported"
+    };
+  }
 };
 
 /** Application-log lines the store reported, in order. */
@@ -59,7 +99,9 @@ mock.module("../ipc/client.ts", {
     scriptLocalRecordRun: async (request: { id: string }) => {
       transport.runs.push(request.id);
       return null;
-    }
+    },
+    scriptHubList: () => transport.readHub(),
+    scriptImport: (request: { path: string }) => transport.importFile(request)
   }
 });
 
@@ -73,12 +115,19 @@ beforeEach(() => {
     transport.saves.push(request);
     return script(request.id ?? "created", {
       name: request.name ?? "",
+      description: request.description ?? "",
+      tags: request.tags ?? [],
+      favorite: request.favorite ?? false,
       source: request.source ?? "",
       origin: request.origin ?? "local"
     });
   };
   transport.remove = async () => null;
   transport.runs = [];
+  transport.hub = [template("probe", "Diagnostics"), template("hook")];
+  transport.hubReads = 0;
+  transport.readHub = readHub;
+  transport.imports = [];
   notes.length = 0;
   store.clearScripts();
   editor.loadEditorDocument({ source: "current();", name: "current.js", id: null });
@@ -172,6 +221,181 @@ describe("delete and record", () => {
   it("records a run", async () => {
     await store.recordScriptRun("hook");
     assert.deepEqual(transport.runs, ["hook"]);
+  });
+});
+
+describe("hub templates", () => {
+  it("reads the catalog once and caches it", async () => {
+    const first = await store.loadHubTemplates();
+    const second = await store.loadHubTemplates();
+
+    assert.equal(transport.hubReads, 1);
+    assert.deepEqual(
+      first.map((entry) => entry.id),
+      ["probe", "hook"]
+    );
+    assert.equal(second.length, 2);
+    assert.deepEqual(
+      store.scriptHubState.value.map((entry) => entry.id),
+      ["probe", "hook"]
+    );
+
+    await store.loadHubTemplates(true);
+    assert.equal(transport.hubReads, 2);
+  });
+
+  it("keeps the cached catalog when a forced read fails", async () => {
+    await store.loadHubTemplates();
+    transport.readHub = async () => {
+      throw new Error("catalog missing");
+    };
+
+    const templates = await store.loadHubTemplates(true);
+
+    assert.equal(templates.length, 2);
+    assert.equal(store.scriptError.value?.message, "catalog missing");
+    assert.match(notes.at(-1)?.message ?? "", /script hub read failed: catalog missing/);
+  });
+
+  it("opens a template as an unsaved document, so saving creates a copy", async () => {
+    const opened = await store.openHubTemplate("hook");
+
+    assert.equal(opened?.id, "hook");
+    assert.equal(editor.editorSource.value, "// template hook\n");
+    assert.equal(editor.editorScriptName.value, "Template hook");
+    assert.equal(editor.editorScriptId.value, null);
+
+    await store.saveCurrentScript();
+    assert.equal(transport.saves[0]?.id, undefined);
+  });
+
+  it("returns null for an id the catalog does not carry", async () => {
+    assert.equal(await store.openHubTemplate("nope"), null);
+    assert.equal(editor.editorSource.value, "current();");
+    assert.equal(editor.editorScriptId.value, null);
+  });
+});
+
+describe("metadata", () => {
+  it("preserves favorite, tags, description, and origin when editing a saved script", async () => {
+    transport.list = async () => [
+      script("hook", {
+        name: "Hook",
+        favorite: true,
+        tags: ["java", "hook"],
+        description: "Hooks methods",
+        origin: "hub"
+      })
+    ];
+    await store.refreshScripts();
+    store.openScript("hook");
+    editor.setEditorSource("hook({ retval: 1 });");
+
+    await store.saveCurrentScript();
+
+    assert.deepEqual(transport.saves[0], {
+      id: "hook",
+      name: "Hook",
+      source: "hook({ retval: 1 });",
+      favorite: true,
+      tags: ["java", "hook"],
+      description: "Hooks methods",
+      origin: "hub"
+    });
+    assert.equal(store.scriptListState.value[0]?.favorite, true);
+  });
+
+  it("toggles the star through script_local_save and keeps the other fields", async () => {
+    transport.list = async () => [
+      script("pin", {
+        name: "Pinning",
+        tags: ["ssl"],
+        description: "Bypass",
+        origin: "imported"
+      })
+    ];
+    await store.refreshScripts();
+
+    const starred = await store.toggleScriptFavorite("pin");
+
+    assert.equal(starred?.favorite, true);
+    assert.deepEqual(transport.saves[0], {
+      id: "pin",
+      name: "Pinning",
+      description: "Bypass",
+      tags: ["ssl"],
+      favorite: true,
+      source: "// pin\n",
+      origin: "imported"
+    });
+    assert.equal(store.scriptListState.value[0]?.favorite, true);
+
+    notes.length = 0;
+    await store.toggleScriptFavorite("pin");
+
+    assert.equal(store.scriptListState.value[0]?.favorite, false);
+    assert.match(notes[0]?.message ?? "", /script unstarred · Pinning/);
+  });
+
+  it("writes name, description, and normalised tags without touching the source", async () => {
+    transport.list = async () => [script("hook", { name: "Hook", source: "hook();" })];
+    await store.refreshScripts();
+    store.openScript("hook");
+
+    const saved = await store.saveScriptMetadata("hook", {
+      name: "  Hook v2 ",
+      description: "Second pass",
+      tags: ["#Java", "java", "dex"]
+    });
+
+    assert.equal(saved?.name, "Hook v2");
+    assert.deepEqual(transport.saves[0]?.tags, ["Java", "dex"]);
+    assert.equal(transport.saves[0]?.source, "hook();");
+    assert.equal(editor.editorScriptName.value, "Hook v2");
+  });
+
+  it("surfaces a failed metadata save through the store error", async () => {
+    transport.list = async () => [script("hook", { name: "Hook" })];
+    await store.refreshScripts();
+    transport.save = async () => {
+      throw new Error("the library is locked");
+    };
+
+    assert.equal(await store.saveScriptMetadata("hook", { description: "Second pass" }), null);
+    assert.equal(store.scriptError.value?.message, "the library is locked");
+    assert.match(notes.at(-1)?.message ?? "", /script metadata save failed: the library is locked/);
+  });
+
+  it("refuses a blank name and reports why", async () => {
+    transport.list = async () => [script("hook")];
+    await store.refreshScripts();
+
+    assert.equal(await store.saveScriptMetadata("hook", { name: "   " }), null);
+    assert.equal(transport.saves.length, 0);
+    assert.match(notes[0]?.message ?? "", /a name is required/);
+  });
+});
+
+describe("import", () => {
+  it("reads the picked file and loads it as an unsaved document", async () => {
+    const imported = await store.importLocalScript("C:/tmp/dropped.js");
+
+    assert.deepEqual(transport.imports, ["C:/tmp/dropped.js"]);
+    assert.equal(imported?.name, "dropped.js");
+    assert.equal(editor.editorSource.value, "// dropped\n");
+    assert.equal(editor.editorScriptName.value, "dropped.js");
+    assert.equal(editor.editorScriptId.value, null);
+    assert.match(notes[0]?.message ?? "", /script imported · dropped\.js \(12 B\)/);
+  });
+
+  it("reports a failed read and leaves the editor alone", async () => {
+    transport.importFile = async () => {
+      throw new Error("not utf-8");
+    };
+
+    assert.equal(await store.importLocalScript("C:/tmp/blob.js"), null);
+    assert.equal(editor.editorSource.value, "current();");
+    assert.match(notes[0]?.message ?? "", /script import failed: not utf-8/);
   });
 });
 

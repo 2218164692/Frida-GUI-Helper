@@ -83,8 +83,11 @@ _Avoid_: preset, configuration, job, saved run.
 ## Script Template
 
 A reusable Frida script that ships with the helper or is saved locally, together
-with the **Parameter Schema** it exposes and its category. A template becomes a
-**Session** only when it is run against a **Target**.
+with the **Parameter Schema** it exposes and its category. The shipped catalog is
+the **Script Hub**; the scripts saved on this machine are the **Local Library**,
+and opening a hub template creates an unsaved document whose first save becomes a
+library copy. A template becomes a **Session** only when it is run against a
+**Target**.
 
 _Avoid_: snippet, sample, plugin, payload.
 
