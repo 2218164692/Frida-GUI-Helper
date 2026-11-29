@@ -2,31 +2,21 @@
 /**
  * Scripts panel: the local library and the built-in hub, one tab each.
  *
- * The local tab is the library — open a script into the editor, star it, rename
- * it, delete it, or import a `.js` file. The hub tab is the compiled-in catalog,
- * grouped by category; opening a template loads it as an unsaved document, so
- * editing it and saving creates a local copy instead of reaching into the
- * catalog.
+ * This file is the frame around the two catalogs. It owns the tab, the one
+ * search bar both tabs share, the tag selection and the favourites flag that
+ * feed that search, the error strip, and the metadata dialog; the Local tab's
+ * toolbar, chips, and rows live in `ScriptLocalPanel`, and the hub rows are the
+ * compiled-in catalog grouped by category.
  *
  * Filtering, grouping, and tag normalisation are pure rules in
  * `domain/script-catalog.ts`; every command and every reported outcome lives in
- * `stores/scripts.ts`. This file owns only what is on screen: which tab, the
- * query, the tag chip, the favourites toggle, and the metadata dialog.
+ * `stores/scripts.ts`. The counts beside the search field read the same
+ * computed lists the two tabs render, so a number can never disagree with the
+ * rows under it.
  */
 
 import { computed, onMounted, ref, watch } from "vue";
-import {
-  FileUp,
-  Globe,
-  Loader2,
-  Pencil,
-  RefreshCw,
-  Save,
-  Search,
-  Star,
-  Trash2,
-  X
-} from "@lucide/vue";
+import { Globe, Loader2, RefreshCw, Search } from "@lucide/vue";
 import {
   filterScripts,
   filterTemplates,
@@ -37,20 +27,16 @@ import {
 import { openCodeShare } from "../../stores/codeshare";
 import { editorScriptId } from "../../stores/editor";
 import {
-  deleteScript,
-  importLocalScript,
   loadHubTemplates,
   openHubTemplate,
-  openScript,
   refreshScripts,
-  saveCurrentScript,
   scriptBusy,
   scriptError,
   scriptHubState,
-  scriptListState,
-  toggleScriptFavorite
+  scriptListState
 } from "../../stores/scripts";
 import type { LocalScript } from "../../ipc/types";
+import ScriptLocalPanel from "./ScriptLocalPanel.vue";
 import ScriptMetaDialog from "./ScriptMetaDialog.vue";
 
 type PanelTab = "local" | "hub";
@@ -62,24 +48,21 @@ const TABS: readonly { id: PanelTab; label: string }[] = [
 
 const tab = ref<PanelTab>("local");
 const query = ref("");
-const tag = ref("");
+const selectedTag = ref("");
 const favoritesOnly = ref(false);
-const importOpen = ref(false);
-const importPath = ref("");
 const metaOpen = ref(false);
 const metaTarget = ref<LocalScript | null>(null);
 
 const rows = computed(() =>
   filterScripts(scriptListState.value, {
     query: query.value,
-    tag: tag.value === "" ? null : tag.value,
+    tag: selectedTag.value === "" ? null : selectedTag.value,
     favoritesOnly: favoritesOnly.value
   })
 );
 const tags = computed(() => tagSummary(scriptListState.value));
 const templates = computed(() => filterTemplates(scriptHubState.value, query.value));
 const groups = computed(() => groupTemplatesByCategory(templates.value));
-const canImport = computed(() => importPath.value.trim() !== "" && !scriptBusy.value);
 const hubEmpty = computed(() =>
   scriptHubState.value.length > 0
     ? "No template matches this filter."
@@ -111,39 +94,16 @@ function reload(): void {
   void loadHubTemplates(true);
 }
 
-function toggleTag(next: string): void {
-  tag.value = tag.value === next ? "" : next;
-}
-
 // A chip only exists while some script carries its tag, so a delete or a re-tag
 // can retire the selected one. Dropping the selection with it is what stops the
 // list hiding every remaining row behind a filter the user cannot clear.
 watch(tags, (entries) => {
-  tag.value = reconcileTag(tag.value, entries.map((entry) => entry.tag));
+  selectedTag.value = reconcileTag(selectedTag.value, entries.map((entry) => entry.tag));
 });
-
-/** One tag chip, selected or not; the rule lives here so both chips agree. */
-function chipClass(active: boolean): string {
-  return active
-    ? "border-accent bg-accent-surface text-accent"
-    : "border-border text-text-muted hover:text-text";
-}
 
 function editMetadata(script: LocalScript): void {
   metaTarget.value = script;
   metaOpen.value = true;
-}
-
-async function submitImport(): Promise<void> {
-  if (!canImport.value) {
-    return;
-  }
-
-  const imported = await importLocalScript(importPath.value.trim());
-  if (imported !== null) {
-    importPath.value = "";
-    importOpen.value = false;
-  }
 }
 
 onMounted(() => void refreshScripts());
@@ -193,95 +153,6 @@ onMounted(() => void refreshScripts());
       </span>
     </label>
 
-    <template v-if="tab === 'local'">
-      <div class="mb-1 flex items-center gap-1">
-        <button
-          type="button"
-          class="flex min-w-0 flex-1 items-center justify-center gap-1.5 rounded border border-border px-1.5 py-1 text-[10.5px] text-text-muted transition-colors duration-150 hover:bg-surface hover:text-text disabled:text-text-disabled"
-          :disabled="scriptBusy"
-          title="Save the editor document as a local script"
-          @click="saveCurrentScript()"
-        >
-          <Loader2 v-if="scriptBusy" :size="11" :stroke-width="1.5" class="animate-spin" />
-          <Save v-else :size="11" :stroke-width="1.5" />
-          Save current
-        </button>
-        <button
-          type="button"
-          class="flex h-6 w-6 items-center justify-center rounded transition-colors duration-150 hover:bg-surface"
-          :class="favoritesOnly ? 'text-warning' : 'text-text-muted hover:text-text'"
-          :aria-pressed="favoritesOnly"
-          title="Show starred scripts only"
-          aria-label="Show starred scripts only"
-          @click="favoritesOnly = !favoritesOnly"
-        >
-          <Star :size="12" :stroke-width="1.5" :class="favoritesOnly ? 'fill-current' : ''" />
-        </button>
-        <button
-          type="button"
-          class="flex h-6 w-6 items-center justify-center rounded transition-colors duration-150 hover:bg-surface"
-          :class="importOpen ? 'bg-surface text-text' : 'text-text-muted hover:text-text'"
-          :aria-expanded="importOpen"
-          title="Import a .js file from disk"
-          aria-label="Import a script file"
-          @click="importOpen = !importOpen"
-        >
-          <FileUp :size="12" :stroke-width="1.5" />
-        </button>
-      </div>
-
-      <form v-if="importOpen" class="mb-1 flex items-center gap-1" @submit.prevent="submitImport()">
-        <input
-          v-model="importPath"
-          type="text"
-          spellcheck="false"
-          placeholder="/path/to/script.js"
-          aria-label="Script file path"
-          title="The file is read into the editor; Save current keeps it in the library."
-          class="min-w-0 flex-1 rounded border border-border bg-surface px-1.5 py-1 font-mono text-[10.5px] outline-none placeholder:text-text-muted"
-        />
-        <button
-          type="submit"
-          class="rounded border border-border px-1.5 py-1 text-[10.5px] text-text-muted transition-colors duration-150 hover:bg-surface hover:text-text disabled:text-text-disabled"
-          :disabled="!canImport"
-        >
-          Import
-        </button>
-        <button
-          type="button"
-          class="flex h-6 w-6 items-center justify-center rounded text-text-muted transition-colors duration-150 hover:bg-surface hover:text-text"
-          title="Cancel import"
-          aria-label="Cancel import"
-          @click="importOpen = false"
-        >
-          <X :size="12" :stroke-width="1.5" />
-        </button>
-      </form>
-
-      <div v-if="tags.length > 0" class="mb-1 flex max-h-[4.75rem] flex-wrap gap-1 overflow-y-auto">
-        <button
-          type="button"
-          class="rounded border px-1.5 py-0.5 text-[10px] transition-colors duration-150"
-          :class="chipClass(tag === '')"
-          @click="tag = ''"
-        >
-          All
-        </button>
-        <button
-          v-for="entry in tags"
-          :key="entry.tag"
-          type="button"
-          class="rounded border px-1.5 py-0.5 text-[10px] transition-colors duration-150"
-          :class="chipClass(tag === entry.tag)"
-          :title="`Filter by ${entry.tag}`"
-          @click="toggleTag(entry.tag)"
-        >
-          {{ entry.tag }}
-          <span class="ml-0.5 font-mono text-[9px] opacity-70">{{ entry.count }}</span>
-        </button>
-      </div>
-    </template>
-
     <p
       v-if="scriptError !== null"
       class="mb-1 rounded border border-border bg-destructive-surface px-1.5 py-1 text-[10.5px] text-destructive"
@@ -289,61 +160,17 @@ onMounted(() => void refreshScripts());
       {{ scriptError.message }}
     </p>
 
-    <template v-if="tab === 'local'">
-      <p v-if="rows.length === 0" class="px-1 py-2 text-[11.5px] text-text-muted">
-        {{ localEmpty }}
-      </p>
-
-      <ul v-else class="space-y-0.5">
-        <li
-          v-for="script in rows"
-          :key="script.id"
-          class="group flex items-center gap-1 rounded px-1 py-1 transition-colors duration-150 hover:bg-surface"
-          :class="script.id === editorScriptId ? 'bg-surface-raised' : ''"
-        >
-          <button
-            type="button"
-            class="flex h-6 w-5 shrink-0 items-center justify-center rounded transition-colors duration-150"
-            :class="script.favorite ? 'text-warning' : 'text-text-muted hover:text-text'"
-            :aria-pressed="script.favorite"
-            :title="script.favorite ? 'Remove the star' : 'Star this script'"
-            aria-label="Toggle star"
-            @click="toggleScriptFavorite(script.id)"
-          >
-            <Star :size="12" :stroke-width="1.5" :class="script.favorite ? 'fill-current' : ''" />
-          </button>
-          <button
-            type="button"
-            class="min-w-0 flex-1 text-left"
-            :title="`Open ${script.name}`"
-            @click="openScript(script.id)"
-          >
-            <span class="block truncate text-[12px]">{{ script.name }}</span>
-            <span class="block truncate font-mono text-[10px] text-text-muted">
-              {{ script.tags.length === 0 ? script.origin : script.tags.join(" · ") }}
-            </span>
-          </button>
-          <button
-            type="button"
-            class="flex h-6 w-6 shrink-0 items-center justify-center rounded text-text-muted opacity-0 transition-opacity duration-150 group-hover:opacity-100 hover:bg-surface hover:text-text focus-visible:opacity-100"
-            title="Edit name, tags, and the star"
-            aria-label="Edit script metadata"
-            @click="editMetadata(script)"
-          >
-            <Pencil :size="12" :stroke-width="1.5" />
-          </button>
-          <button
-            type="button"
-            class="flex h-6 w-6 shrink-0 items-center justify-center rounded text-text-muted opacity-0 transition-opacity duration-150 group-hover:opacity-100 hover:bg-destructive-surface hover:text-destructive focus-visible:opacity-100"
-            title="Delete this script"
-            aria-label="Delete script"
-            @click="deleteScript(script.id)"
-          >
-            <Trash2 :size="12" :stroke-width="1.5" />
-          </button>
-        </li>
-      </ul>
-    </template>
+    <ScriptLocalPanel
+      v-if="tab === 'local'"
+      v-model:selected-tag="selectedTag"
+      v-model:favorites-only="favoritesOnly"
+      :rows="rows"
+      :tags="tags"
+      :busy="scriptBusy"
+      :active-script-id="editorScriptId"
+      :empty-message="localEmpty"
+      @edit-meta="editMetadata"
+    />
 
     <template v-else>
       <p v-if="templates.length === 0" class="px-1 py-2 text-[11.5px] text-text-muted">

@@ -1039,7 +1039,7 @@ component:
 The **M3 slice** completed this set: profiles and one-click run, the script hub
 and local library, CodeShare review/trust, and toolchain/settings switching. Its
 components are `profiles/ProfileMenu`, `scripts/ScriptList`,
-`scripts/ScriptMetaDialog`, `codeshare/CodeShareDialog`,
+`scripts/ScriptLocalPanel`, `scripts/ScriptMetaDialog`, `codeshare/CodeShareDialog`,
 `codeshare/FingerprintReview`, `settings/SettingsDialog`,
 `settings/ToolchainSnapshotPanel`, and `settings/ServerFetchPanel`; their pure
 rules live in `domain/script-catalog.ts`, `domain/profile-filter.ts`,
@@ -1184,7 +1184,7 @@ opacity/transform and respects `prefers-reduced-motion`.
 
 | Region              | Components                                                                                       | Owns                                                                              | Line budget |
 | ------------------- | ------------------------------------------------------------------------------------------------ | --------------------------------------------------------------------------------- | ----------- |
-| **Sidebar**         | `layout/Sidebar`, `layout/SidebarPanel`, `device/DeviceSwitcher`, `profiles/ProfileMenu`, `targets/TargetList`, `scripts/ScriptList` | device selection, root/ABI/server capsules, context tree with profile search, toolchain status | 350 each    |
+| **Sidebar**         | `layout/Sidebar`, `layout/SidebarPanel`, `device/DeviceSwitcher`, `profiles/ProfileMenu`, `targets/TargetList`, `scripts/ScriptList`, `scripts/ScriptLocalPanel` | device selection, root/ABI/server capsules, context tree with profile search, toolchain status | 350 each    |
 | **WorkbenchHeader** | `layout/WorkbenchHeader`, `targets/TargetPicker`, `preflight/PreflightDialog`                     | target selector, mode switch, preflight badge, inject/stop/reinject/run-last, save profile | 260 each    |
 | **Editor**          | `editor/EditorSurface`, `editor/EditorToolbar`, `editor/CodeMirrorEditor`, `editor-extensions`, `params/ParameterBar`, `params/ParameterField` | CodeMirror instance, find/format/save, debounced schema refresh, parameter values | 300 each    |
 | **TerminalDrawer**  | `layout/TerminalDrawer`, `terminal/SessionTabs`, `LogStream`, `LogFilterBar`, `ErrorRecoveryBar` | per-session tabs, live logs, filtering, recovery actions, drag height             | 300 each    |
@@ -1369,6 +1369,18 @@ failed store call is reported as a failed recovery instead of "done".
 script do I open?") and a user moves between them in one click. The tab, the
 query, the tag chip, the favourites toggle, and the metadata dialog's visibility
 are component state; every command and every reported outcome is a store action.
+
+The frame and the Local surface are two files split at the region seam, not at a
+helper: `ScriptList.vue` keeps the tab switcher, the one search bar both tabs
+share together with the counts that read the lists it filters, the `reconcileTag`
+watch, the error strip, the hub groups, the CodeShare entry, and the metadata
+dialog; `ScriptLocalPanel.vue` owns the Local tab end to end — Save current, the
+starred-only toggle, the inline import form, the tag chips, and the row actions.
+The parent passes the already-filtered `rows` and the library-wide `tags` and
+takes back `update:selectedTag`, `update:favoritesOnly`, and `edit-meta`, so the
+selected tag has exactly one owner (the watcher that repairs it) and the panel
+never sees the query, which it must not, because the query is shared with the
+Hub tab.
 
 - **Pure rules in `domain/script-catalog.ts`.** `filterScripts` matches name,
 description, and tags case-insensitively and filters by one tag and the
