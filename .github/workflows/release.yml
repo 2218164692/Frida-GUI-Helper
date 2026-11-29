@@ -17,20 +17,25 @@ jobs:
     steps:
       - uses: actions/checkout@v4
 
-      - uses: actions/setup-go@v5
-        with:
-          go-version-file: go.mod
-          cache: true
-
       - uses: actions/setup-node@v4
         with:
           node-version: 22
           cache: npm
           cache-dependency-path: frontend/package-lock.json
 
+      - uses: dtolnay/rust-toolchain@stable
+        with:
+          components: clippy, rustfmt
+
+      - uses: Swatinem/rust-cache@v2
+        with:
+          workspaces: src-tauri -> target
+
       - name: Verify version metadata
         shell: pwsh
-        run: ./tools/check-version.ps1
+        run: |
+          ./tools/check-version.ps1 -SelfTest
+          ./tools/check-version.ps1
 
       - name: Verify tag matches VERSION
         if: startsWith(github.ref, 'refs/tags/')
@@ -45,43 +50,71 @@ jobs:
         working-directory: frontend
         run: npm ci
 
-      - name: Test source
-        shell: pwsh
-        run: |
-          npm --prefix frontend run build
-          go test ./...
-          go vet ./...
+      - name: Audit frontend dependencies
+        working-directory: frontend
+        run: npm audit --audit-level=moderate
 
-      - name: Install Wails and NSIS
-        shell: pwsh
-        run: |
-          go install github.com/wailsapp/wails/v2/cmd/wails@v2.12.0
-          choco install nsis -y --no-progress
+      - name: Test frontend
+        run: npm --prefix frontend test
 
-      - name: Prepare locked Frida component
-        shell: pwsh
-        run: |
-          $fridaVersion = (Get-Content FRIDA_VERSION -Raw).Trim()
-          ./tools/prepare-frida-bundle.ps1 -Version $fridaVersion
+      - name: Build frontend
+        run: npm --prefix frontend run build
 
+      # A tag publishes whatever passes these gates. They mirror ci.yml so a
+      # release can never ship code the pull request checks would reject.
+      - name: Check Rust formatting
+        run: cargo fmt --manifest-path src-tauri/Cargo.toml --all -- --check
+
+      - name: Lint Rust crates
+        run: cargo clippy --manifest-path src-tauri/Cargo.toml --all-targets -- -D warnings
+
+      - name: Test Rust crates
+        run: cargo test --manifest-path src-tauri/Cargo.toml
+
+      - name: Install Tauri CLI
+        run: cargo install tauri-cli --version "^2" --locked
+
+      # The NSIS bundle is the shipped artifact. It embeds `frontend/dist`,
+      # which the step above produced, and is signed by nothing: the release
+      # publishes a SHA-256 digest so a download can be verified.
       - name: Build installer
-        shell: pwsh
-        run: ./tools/build-installer.ps1 -Architecture amd64
+        working-directory: src-tauri
+        run: cargo tauri build --bundles nsis
 
       - name: Generate checksum
         id: artifact
         shell: pwsh
         run: |
           $version = (Get-Content VERSION -Raw).Trim()
-          $installer = "build/bin/Frida-GUI-Helper-v$version-windows-amd64-setup.exe"
-          $hash = (Get-FileHash -LiteralPath $installer -Algorithm SHA256).Hash.ToLowerInvariant()
-          New-Item -ItemType Directory -Path release -Force | Out-Null
-          "$hash *$(Split-Path -Leaf $installer)" | Set-Content -LiteralPath release/SHA256SUMS -Encoding ascii
-          $notesTemplate = ".github/release-notes/v$version.md"
-          if (-not (Test-Path -LiteralPath $notesTemplate -PathType Leaf)) {
-            throw "Missing release notes template: $notesTemplate"
+          $bundle = Get-ChildItem -Path "src-tauri/target/release/bundle/nsis" -Filter "*-setup.exe" |
+            Select-Object -First 1
+          if ($null -eq $bundle) {
+            throw "The NSIS bundle was not produced"
           }
-          $notes = (Get-Content -LiteralPath $notesTemplate -Raw).Replace("{{SHA256}}", $hash)
+
+          $installer = "release/Frida-GUI-Helper-v$version-windows-x64-setup.exe"
+          New-Item -ItemType Directory -Path release -Force | Out-Null
+          Copy-Item -LiteralPath $bundle.FullName -Destination $installer
+
+          $hash = (Get-FileHash -LiteralPath $installer -Algorithm SHA256).Hash.ToLowerInvariant()
+          "$hash *$(Split-Path -Leaf $installer)" |
+            Set-Content -LiteralPath release/SHA256SUMS -Encoding ascii
+
+          # The notes template is optional until the release milestone adds one;
+          # a tag must never fail because prose is missing.
+          $notesTemplate = ".github/release-notes/v$version.md"
+          if (Test-Path -LiteralPath $notesTemplate -PathType Leaf) {
+            $notes = (Get-Content -LiteralPath $notesTemplate -Raw).Replace("{{SHA256}}", $hash)
+          }
+          else {
+            $notes = @(
+              "Frida GUI Helper $version for Windows (x64)."
+              ""
+              "SHA-256: $hash"
+              ""
+              "See README.md for installation, requirements, and verification steps."
+            ) -join "`n"
+          }
           $notes | Set-Content -LiteralPath release/RELEASE_NOTES.md -Encoding utf8
           "installer=$installer" >> $env:GITHUB_OUTPUT
 

@@ -16,11 +16,6 @@ jobs:
     steps:
       - uses: actions/checkout@v4
 
-      - uses: actions/setup-go@v5
-        with:
-          go-version-file: go.mod
-          cache: true
-
       - uses: actions/setup-node@v4
         with:
           node-version: 22
@@ -55,14 +50,15 @@ jobs:
         working-directory: frontend
         run: npm audit --audit-level=moderate
 
+      # The frontend and Rust steps are independent gates: the unit tests run
+      # before the bundle exists, so a store or domain regression fails fast.
+      - name: Test frontend
+        run: npm --prefix frontend test
+
       # `tauri::generate_context!()` embeds ../frontend/dist at compile time, so
       # the frontend bundle must exist before any Rust step runs.
       - name: Build frontend
-        working-directory: frontend
-        run: npm run build
-
-      - name: Test Rust crates
-        run: cargo test --manifest-path src-tauri/Cargo.toml
+        run: npm --prefix frontend run build
 
       - name: Check Rust formatting
         run: cargo fmt --manifest-path src-tauri/Cargo.toml --all -- --check
@@ -70,8 +66,5 @@ jobs:
       - name: Lint Rust crates
         run: cargo clippy --manifest-path src-tauri/Cargo.toml --all-targets -- -D warnings
 
-      - name: Test Go packages
-        run: go test ./...
-
-      - name: Vet Go packages
-        run: go vet ./...
+      - name: Test Rust crates
+        run: cargo test --manifest-path src-tauri/Cargo.toml

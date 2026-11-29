@@ -1,7 +1,8 @@
 # Frida GUI Helper 2.0 — Architecture
 
 Target release: **2.0.0**. Supersedes the v1.0.9 Wails + Go + Vue architecture.
-Status: accepted for M0. Vocabulary is defined in [GLOSSARY.md](GLOSSARY.md);
+Status: accepted; M0–M3 are complete, M4 (release and polish) is pending.
+Vocabulary is defined in [GLOSSARY.md](GLOSSARY.md);
 entry wording rules in [GLOSSARY-FORMAT.md](GLOSSARY-FORMAT.md).
 
 This document is the contract for the Rust core, the IPC boundary, and the
@@ -65,11 +66,11 @@ never talks to a process or a file directly.
 
 ---
 
-## 3. Target layout
+## 3. Current layout
 
-Only the paths under "Today" exist in the repository at M0 start. The `src-tauri/`
-tree is introduced by M0 and filled by M1–M3; treat it as the agreed target, not
-as a description of current files.
+This is the tree after M3, not a target sketch. The `src-tauri/` modules and the
+`frontend/` regions below are present in the repository; the Go/Wails tree is
+not.
 
 ```
 src-tauri/
@@ -126,37 +127,41 @@ frontend/
       command-palette/  preflight/  profiles/  scripts/  codeshare/  settings/  ui/
 ```
 
-**Today** (v1.0.9, frozen until M3): [`app.go`](../app.go),
-[`app_preflight.go`](../app_preflight.go), [`internal/`](../internal),
-[`frontend/src/`](../frontend/src), [`wails.json`](../wails.json),
-[`go.mod`](../go.mod), [`build/windows/installer/`](../build/windows/installer).
-Product metadata: [`VERSION`](../VERSION), [`FRIDA_VERSION`](../FRIDA_VERSION).
-Gates and tooling: [`tools/check-version.ps1`](../tools/check-version.ps1),
-[`tools/prepare-frida-bundle.ps1`](../tools/prepare-frida-bundle.ps1),
+**Current tree (M3 complete).** `src-tauri/` holds the Rust core and the 41
+command adapters; `frontend/` holds the Vue workbench; `docs/` holds the
+contract. Product metadata: [`VERSION`](../VERSION) and
+[`FRIDA_VERSION`](../FRIDA_VERSION). Gates and tooling:
+[`tools/check-version.ps1`](../tools/check-version.ps1) and
 [`.github/workflows/ci.yml`](../.github/workflows/ci.yml).
+
+The v1.0.9 Go/Wails tree (`app.go`, `app_*.go`, `internal/`, `cmd/`, `build/`,
+`main.go`, `go.mod`, `go.sum`, `wails.json`) was deleted in M3 after the parity
+sign-off. It is unreachable from `main`; the `v1.0.9` tag remains the historical
+record.
 
 ### Legacy → 2.0 map
 
 The 2.0 modules are ports, not rewrites from memory. Every v1.0.9 behaviour has a
-named source.
+named source. The left-hand paths are **historical**: read them at tag `v1.0.9`,
+not in the working tree.
 
-| v1.0.9 source                                                                                                                                                                                     | 2.0 owner                        | Change                                                     |
-| ------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------- | -------------------------------- | ---------------------------------------------------------- |
-| [`internal/toolchain/toolchain.go`](../internal/toolchain/toolchain.go)                                                                                                                           | `platform` + `core/toolchain`    | App-dir-first becomes system-first; managed dir is opt-in. |
-| [`internal/runtime/manager.go`](../internal/runtime/manager.go)                                                                                                                                   | `core/toolchain` server cache    | Four ABI servers become one on-demand ABI.                 |
-| [`internal/adb/adb.go`](../internal/adb/adb.go)                                                                                                                                                   | `core/adb.rs`                    | Same operations, structured errors, no UI strings.         |
-| [`internal/frida/frida.go`](../internal/frida/frida.go)                                                                                                                                           | `core/frida.rs`                  | Keep bounded readers; sessions gain typed state.           |
-| [`app_preflight.go`](../app_preflight.go)                                                                                                                                                         | `core/preflight.rs`              | Seven checks extracted out of `App`.                       |
-| [`internal/scriptparams/scriptparams.go`](../internal/scriptparams/scriptparams.go)                                                                                                               | `core/script_params.rs`          | Unchanged `@frida-gui` contract, no `eval`.                |
-| [`internal/diagnostics/classifier.go`](../internal/diagnostics/classifier.go), [`redact.go`](../internal/diagnostics/redact.go)                                                                   | `core/diagnostics.rs`            | Same rules, added bundle and log ring.                     |
-| [`internal/logstream/logstream.go`](../internal/logstream/logstream.go)                                                                                                                           | `core/diagnostics` ring          | Becomes the `app:log` producer.                            |
-| [`internal/profiles/store.go`](../internal/profiles/store.go), [`internal/settings/store.go`](../internal/settings/store.go), [`internal/scriptstore/store.go`](../internal/scriptstore/store.go) | `core/storage.rs`                | One atomic-write primitive for all stores.                 |
-| [`internal/codeshare/client.go`](../internal/codeshare/client.go)                                                                                                                                 | `core/codeshare.rs`              | Review-before-run and fingerprint trust preserved.         |
-| [`internal/scripts/scripts.go`](../internal/scripts/scripts.go)                                                                                                                                   | `core/script_hub.rs`             | Catalog becomes data, aligned to Frida 16/17.              |
-| [`internal/processutil/process_windows.go`](../internal/processutil/process_windows.go)                                                                                                           | `platform/windows.rs`            | Trait-isolated; Unix adapter added.                        |
-| [`app.go`](../app.go)                                                                                                                                                                             | `commands/*`                     | Split per domain; zero business logic.                     |
-| [`internal/operations/operations.go`](../internal/operations/operations.go)                                                                                                                       | `commands` + palette catalog     | Same 18 actions, now discoverable via `Ctrl+K`.            |
-| [`internal/updater/checker.go`](../internal/updater/checker.go)                                                                                                                                   | `core/toolchain` + Tauri updater | Version checks split by owned component.                   |
+| v1.0.9 source (tag `v1.0.9`)                                                                                                            | 2.0 owner                        | Change                                                     |
+| --------------------------------------------------------------------------------------------------------------------------------------- | -------------------------------- | ---------------------------------------------------------- |
+| `internal/toolchain/toolchain.go`                                                                                                       | `platform` + `core/toolchain`    | App-dir-first becomes system-first; managed dir is opt-in. |
+| `internal/runtime/manager.go`                                                                                                           | `core/toolchain` server cache    | Four ABI servers become one on-demand ABI.                 |
+| `internal/adb/adb.go`                                                                                                                   | `core/adb.rs`                    | Same operations, structured errors, no UI strings.         |
+| `internal/frida/frida.go`                                                                                                               | `core/frida.rs`                  | Keep bounded readers; sessions gain typed state.           |
+| `app_preflight.go`                                                                                                                      | `core/preflight.rs`              | Seven checks extracted out of `App`.                       |
+| `internal/scriptparams/scriptparams.go`                                                                                                 | `core/script_params.rs`          | Unchanged `@frida-gui` contract, no `eval`.                |
+| `internal/diagnostics/classifier.go`, `redact.go`                                                                                       | `core/diagnostics.rs`            | Same rules, added bundle and log ring.                     |
+| `internal/logstream/logstream.go`                                                                                                       | `core/diagnostics` ring          | Becomes the `app:log` producer.                            |
+| `internal/profiles/store.go`, `internal/settings/store.go`, `internal/scriptstore/store.go`                                             | `core/storage.rs`                | One atomic-write primitive for all stores.                 |
+| `internal/codeshare/client.go`                                                                                                          | `core/codeshare.rs`              | Review-before-run and fingerprint trust preserved.         |
+| `internal/scripts/scripts.go`                                                                                                           | `core/script_hub.rs`             | Catalog becomes data, aligned to Frida 16/17.              |
+| `internal/processutil/process_windows.go`                                                                                               | `platform/windows.rs`            | Trait-isolated; Unix adapter added.                        |
+| `app.go`                                                                                                                                | `commands/*`                     | Split per domain; zero business logic.                     |
+| `internal/operations/operations.go`                                                                                                     | `commands` + palette catalog     | Same 18 actions, now discoverable via `Ctrl+K`.            |
+| `internal/updater/checker.go`                                                                                                           | `core/toolchain` + Tauri updater | Version checks split by owned component.                   |
 
 ---
 
@@ -770,6 +775,13 @@ fetches the matching artifact on demand.
 
 ### 6.2 Commands
 
+The handler registers **41 commands**: 40 domain commands plus the M0 shell
+tracer bullet `get_app_info`. The M3 additions are `script_hub_list` (the embedded
+Frida 16/17 catalog), the local-script and profile groups, CodeShare review and
+trust, and the settings/toolchain switching commands. The table below is the
+complete contract; `commands::ipc_tests` holds it to that count and to the
+single-`request`-argument rule.
+
 | Group       | Command                                                                                                     | Request → Response                                                          | Module        |
 | ----------- | ----------------------------------------------------------------------------------------------------------- | --------------------------------------------------------------------------- | ------------- |
 | Shell       | `get_app_info`                                                                                              | `()` → `AppInfo`                                                            | health        |
@@ -970,9 +982,11 @@ through the shared `LogBuffer` first: one redaction, one classification, one
 sequence number per line, and `log_list` returns exactly what the terminal was
 shown. On window close, `RunEvent::ExitRequested` and
 `WindowEvent::CloseRequested` both run `bridge::ShutdownHook`, which stops all
-sessions with a five-second deadline, removes temp scripts, and is idempotent. Tauri capabilities allow `core:default`, dialog open/save,
-and opener for documentation links only — no shell plugin, no arbitrary FS
-scope. CSP: local scripts and styles only; inline styles are permitted because
+sessions with a five-second deadline, removes temp scripts, and is idempotent.
+The Tauri capability set is `core:default` only: no shell plugin, no dialog or
+opener plugin, and no filesystem scope. The frontend picks a script path in a
+plain text field and the backend validates it, so no extra capability is needed.
+CSP: local scripts and styles only; inline styles are permitted because
 CodeMirror injects them; no remote script or font origin.
 
 ---
@@ -1021,6 +1035,16 @@ component:
 | `stores/codeshare.ts`   | the browse page and its provenance, the reviewed project with its fingerprint and trust state, and the trust-then-adopt commands |
 | `stores/toolchain.ts`   | the last `adb`/`frida`/`frida-ps` binding snapshot the sidebar strip renders, the two explicit install actions (`toolchain_prepare`, `server_ensure`), the last verified `ServerArtifact`, and the `runtime:progress` job book the Settings panels render |
 | `stores/diagnostics.ts` | the redacted support bundle: the destination the user chose, the write in flight, and the outcome with its redaction count |
+
+The **M3 slice** completed this set: profiles and one-click run, the script hub
+and local library, CodeShare review/trust, and toolchain/settings switching. Its
+components are `profiles/ProfileMenu`, `scripts/ScriptList`,
+`scripts/ScriptMetaDialog`, `codeshare/CodeShareDialog`,
+`codeshare/FingerprintReview`, `settings/SettingsDialog`,
+`settings/ToolchainSnapshotPanel`, and `settings/ServerFetchPanel`; their pure
+rules live in `domain/script-catalog.ts`, `domain/profile-filter.ts`,
+`domain/runtime-progress.ts`, `domain/codeshare.ts`, and
+`domain/settings-tabs.ts`.
 
 Exactly one subscription exists per event per window, opened by
 `workbench.startEventBridge()` through `ipc/client.ts#subscribeAppEvents`; session
@@ -1576,9 +1600,9 @@ highlighting, search, or extension seam).
 
 ## 9. Migration roadmap
 
-Legacy Go/Wails code stays in the tree and remains buildable through M2 so
-v1.0.9 can still be released from a tag. It is frozen: bug fixes only, no new
-features.
+M0–M3 are complete. The legacy Go/Wails code stayed in the tree and remained
+buildable through M2 so v1.0.9 could still be released from a tag; that tree is
+now deleted, and M4 is the remaining release milestone.
 
 | Milestone | Scope                                                                                                                                                                                  | Exit criteria                                                                                                                               |
 | --------- | -------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------- | ------------------------------------------------------------------------------------------------------------------------------------------- |
@@ -1588,25 +1612,26 @@ features.
 | **M3**    | Script Hub aligned to Frida 16/17; Profiles one-click run; local scripts and CodeShare review/trust; settings and toolchain switching; **retire Go/Wails**.                            | Parity checklist signed against v1.0.9; full Rust + frontend suite green; legacy files deleted only after parity.                           |
 | **M4**    | CI/release on Tauri (clippy, test, frontend build, Windows NSIS + portable, SHA256SUMS); bilingual README; `v2.0.0` release notes; polish.                                             | Tagged release installs on clean Windows 10/11; installer < 15 MB; CI green on `main`; no binary or secret in Git history for the tag.      |
 
-### Legacy retirement (M3, gated on parity)
+### Legacy retirement (M3, complete)
 
-Delete in one atomic commit after the parity checklist passes:
-[`main.go`](../main.go), [`app.go`](../app.go),
-[`app_preflight.go`](../app_preflight.go),
-[`app_preflight_test.go`](../app_preflight_test.go),
-[`app_profiles.go`](../app_profiles.go),
-[`app_diagnostics.go`](../app_diagnostics.go), [`internal/`](../internal),
-[`wails.json`](../wails.json), [`go.mod`](../go.mod), [`go.sum`](../go.sum),
-[`frontend/wailsjs/`](../frontend/wailsjs), and the Wails installer payload under
-[`build/windows/installer/`](../build/windows/installer). Keep the v1.0.9 tag and
-its release notes as the historical record.
+The Go/Wails tree was deleted in one atomic commit after the parity checklist
+passed: `main.go`, `app.go`, `app_preflight.go`, `app_preflight_test.go`,
+`app_profiles.go`, `app_diagnostics.go`, `go.mod`, `go.sum`, `wails.json`,
+`internal/`, `cmd/`, `build/`, and the Wails/Python-bundle helpers
+(`tools/build-installer.ps1`, `tools/prepare-frida-bundle.ps1`,
+`tools/runtime/launcher.py`, `tools/README.txt`, `tools/frida-server/`,
+`tools/frida/`, `tools/platform-tools/`). `tools/check-version.ps1` is the only
+surviving `tools/` entry. No `.go` file, Go module, Wails manifest, tracked
+`frontend/dist/`, or tracked `frontend/wailsjs/` remains in `git ls-files`.
 
 Parity means every v1.0.9 capability listed in the project north star is
 reachable in 2.0 with equal or better behaviour: device discovery, app/process
 lists, server push/start/stop, seven preflight checks with repair, concurrent
 sessions with bounded output and reinjection, `@frida-gui` forms, profiles,
 error classification and redacted bundles, CodeShare review/trust, and the script
-hub.
+hub. The sign-off ran the v1.0.9 Go suite green before deletion, then the full
+2.0 gates below; the `v1.0.9` tag and its release notes stay as the historical
+record.
 
 ### Success measures
 
@@ -1624,25 +1649,23 @@ hub.
 
 ## 10. Quality gates
 
-Run from the repository root. Gates marked "now" work at M0 start; gates marked
-"2.0" apply as soon as `src-tauri/` lands.
+Run from the repository root. Every gate below is current; the Go baseline was
+removed with the legacy tree in M3.
 
 ```powershell
 # Version SSOT across VERSION, frontend/package.json, tauri.conf.json, Cargo.toml
-# (-SelfTest exercises the gate itself; wails.json is checked while it exists)
+# (-SelfTest exercises the gate itself; the retired wails.json is skipped)
+pwsh tools/check-version.ps1 -SelfTest
 pwsh tools/check-version.ps1
 
-# Frontend type-check + production build
+# Frontend unit tests, type-check, and production build
+npm --prefix frontend test
 npm --prefix frontend run build
 
-# Rust format, lint, tests (2.0)
+# Rust format, lint, tests
 cargo fmt --manifest-path src-tauri/Cargo.toml --all -- --check
 cargo clippy --manifest-path src-tauri/Cargo.toml --all-targets -- -D warnings
 cargo test --manifest-path src-tauri/Cargo.toml
-
-# Legacy baseline, until M3 retires it (now)
-go test ./...
-go vet ./...
 ```
 
 Test strategy follows the interfaces: `toolchain` runs against a fake `Platform`
@@ -1669,6 +1692,7 @@ core assertions.
   versioned data and must declare the API generation it targets.
 - **CodeShare availability and terms.** Fetches are cached, size-capped, and
   review-first; an outage degrades to cached content and local scripts.
-- **Legacy freeze discipline.** Until M3, a v1.0.9 fix must be applied to Go and,
-  when the equivalent exists, to the Rust port. Duplicate work is accepted for
-  one milestone to keep releases possible.
+- **No dual maintenance after M3.** A v1.0.9 regression can no longer be fixed
+  in Go; the fix lands in the Rust port or in the `v1.0.9` maintenance tag. A
+  bug report that names a deleted Go file is traced through the
+  Legacy → 2.0 map above.

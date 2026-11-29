@@ -6,7 +6,8 @@
 #
 # Version history: v1.0.9 committed its Vite bundle (frontend/dist/) as a
 # Wails embed input. 2.0 builds the frontend per target, so the bundle is a
-# build artifact and is ignored below.
+# build artifact and is ignored below. The Go/Wails tree and its installer
+# payload are retired; only the local tool caches below can still appear.
 
 # Frontend build outputs — Vite bundle and its SSR/worker companions
 frontend/dist/
@@ -45,36 +46,23 @@ target/
 *.7z
 *.zip
 *.blockmap
-release/
+/release/
 
-# Go
+# Legacy Go caches. The Go tree is gone, but a developer who built v1.0.9
+# still has these directories on disk; keep them out of `git status`.
 .gocache/
 .gomodcache/
 .gopath/
-bin/
-build/bin/
+/bin/
 
-# Generated NSIS build payload and helper files
-build/windows/installer/payload/
-build/windows/installer/tmp/
-build/windows/installer/wails_tools.nsh
+# Legacy local build output from v1.0.9. The scripts that produced it are
+# retired, so this only hides stale artifacts in existing checkouts.
+/build/
+/tools/frida-server/
 
-# Bundled third-party binaries are release assets, not source files
-frida/*
-!frida/.gitkeep
-tools/platform-tools/*
-!tools/platform-tools/.gitkeep
-tools/frida/*
-!tools/frida/.gitkeep
-tools/frida-server/android-arm64/*
-!tools/frida-server/android-arm64/.gitkeep
-tools/frida-server/android-arm/*
-!tools/frida-server/android-arm/.gitkeep
-tools/frida-server/android-x86/*
-!tools/frida-server/android-x86/.gitkeep
-tools/frida-server/android-x86_64/*
-!tools/frida-server/android-x86_64/.gitkeep
-tools/frida-server/frida-server-*
+# Legacy local Frida bundle from v1.0.9. A 2.0 install resolves the host
+# toolchain or caches one verified ABI under AppCache, never in the repo.
+/frida/
 
 # Local runtime data
 *.log

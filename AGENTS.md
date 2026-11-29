@@ -8,8 +8,9 @@ Module boundaries and IPC contract: [docs/ARCHITECTURE.md](docs/ARCHITECTURE.md)
 
 Frida GUI Helper is a Windows-first desktop workbench for Frida on rooted Android
 devices. Version 2.0 is a Tauri 2 + Rust core with a Vue 3 + TypeScript +
-Tailwind v4 + CodeMirror 6 frontend. The v1.0.9 Go + Wails + Vue code is still in
-the tree and **frozen**: fix bugs there, add no features, until M3 retires it.
+Tailwind v4 + CodeMirror 6 frontend, exposing a 41-command IPC contract. The
+v1.0.9 Go + Wails code was retired in M3 after the parity sign-off; do not
+reintroduce a Go module, a Wails manifest, or a bundled Python runtime.
 
 ## 2. Three principles, with numbers
 
@@ -34,12 +35,11 @@ it moves no complexity, it was a pass-through.
 
 | Path                                                              | Role                                                              |
 | ----------------------------------------------------------------- | ----------------------------------------------------------------- |
-| `src-tauri/`                                                      | 2.0 Rust core, Tauri config, IPC commands (created in M0)         |
+| `src-tauri/`                                                      | 2.0 Rust core, Tauri config, and the 41 IPC command adapters      |
 | [`frontend/`](frontend)                                           | Vue 3 workbench; `dist/` is a build artifact, never committed     |
 | [`docs/ARCHITECTURE.md`](docs/ARCHITECTURE.md)                    | module map, toolchain precedence, IPC contract, ADRs, roadmap     |
 | [`docs/GLOSSARY.md`](docs/GLOSSARY.md)                            | canonical domain vocabulary                                       |
-| [`internal/`](internal), [`app.go`](app.go), [`main.go`](main.go) | legacy Go core, retired in M3                                     |
-| [`tools/check-version.ps1`](tools/check-version.ps1)              | version SSOT gate                                                 |
+| [`tools/check-version.ps1`](tools/check-version.ps1)              | version SSOT gate (the only `tools/` entry)                       |
 | [`.github/workflows/`](.github/workflows)                         | CI and release pipelines                                          |
 | [`VERSION`](VERSION)                                              | product version, the single source of truth                       |
 | [`FRIDA_VERSION`](FRIDA_VERSION)                                  | pinned Frida component version                                    |
@@ -49,12 +49,12 @@ it moves no complexity, it was a pass-through.
 ### 4.1 Git content
 
 Build outputs, dependencies, and third-party binaries stay out of Git:
-`frontend/dist/`, `frontend/node_modules/`, `src-tauri/target/`, `build/bin/`,
+`frontend/dist/`, `frontend/node_modules/`, `src-tauri/target/`, `src-tauri/gen/`,
 installer payloads, `release/`, `*.zip`, `*.exe`, `*.dll`, `*.so`, `*.pyd`,
-`frida/`, and downloaded `frida-server` files. `frontend/dist/` is currently
-tracked from v1.0.9 and is removed in M0; add nothing there. When a build
-artifact appears in `git status`, fix `.gitignore` or the build path, not the
-commit.
+`frida/`, and downloaded `frida-server` files. `frontend/dist/` is built per
+target and is ignored; the v1.0.9 bundle tracked in Git was removed in M0. When a
+build artifact appears in `git status`, fix `.gitignore` or the build path, not
+the commit.
 
 ### 4.2 VERSION is the single source of truth
 
@@ -67,9 +67,9 @@ Four files must carry the identical version, taken from [`VERSION`](VERSION):
 | `src-tauri/tauri.conf.json`   | `version`                 |
 | `src-tauri/Cargo.toml`        | `[package] version`       |
 
-The gate is [`tools/check-version.ps1`](tools/check-version.ps1). It also
-validates `wails.json` (`info.productVersion`) while that legacy manifest still
-exists, so deleting it in M3 needs no script change, and it parses
+The gate is [`tools/check-version.ps1`](tools/check-version.ps1). The Wails
+manifest is retired: the gate reports `wails.json` as skipped and never requires
+it, so the M3 deletion needed no script change. It parses
 `src-tauri/Cargo.toml` inside the `[package]` table only, so dependency
 `version = "…"` lines can never mask a mismatch. Bump `VERSION` first, sync the
 rest, then run the gate; run it with `-SelfTest` after changing the gate itself.
@@ -132,23 +132,19 @@ Run from the repository root. Report actual output; never claim a gate you did
 not run.
 
 ```powershell
-# Version SSOT (four files after the M0 upgrade)
+# Version SSOT across VERSION, frontend/package.json, tauri.conf.json, Cargo.toml
+# (wails.json is retired and reported as skipped)
+pwsh tools/check-version.ps1 -SelfTest
 pwsh tools/check-version.ps1
 
-# Frontend type-check + build
+# Frontend unit tests, type-check, and production build
+npm --prefix frontend test
 npm --prefix frontend run build
 
-# Frontend unit tests (Node 22 type stripping, no bundler)
-npm --prefix frontend test
-
-# Rust format, lint, tests (once src-tauri/ exists)
+# Rust format, lint, tests
 cargo fmt --manifest-path src-tauri/Cargo.toml --all -- --check
 cargo clippy --manifest-path src-tauri/Cargo.toml --all-targets -- -D warnings
 cargo test --manifest-path src-tauri/Cargo.toml
-
-# Legacy Go baseline until M3
-go test ./...
-go vet ./...
 ```
 
 Definition of done for a code change: the relevant commands above pass, new
@@ -165,9 +161,10 @@ it from another core module's internals.
 
 **Add an IPC command.** Add the command to the matching file in `commands/`,
 add request/response DTOs to `commands/dto.rs`, mirror them in
-`frontend/src/lib/types.ts`, add the row to the command table in
-`docs/ARCHITECTURE.md`, and add an integration test for the group. The command
-body stays under ~20 lines; anything longer belongs in `core/`.
+`frontend/src/ipc/types.ts`, add the row to the command table in
+`docs/ARCHITECTURE.md`, and add an integration test for the group. Keep the
+registered command count at 41 unless the contract table grows with it. The
+command body stays under ~20 lines; anything longer belongs in `core/`.
 
 **Add a UI component.** Place it in the owning region under
 `frontend/src/components/`, consume tokens only, keep state in a store, and keep
@@ -183,7 +180,7 @@ workflow.
 Read the relevant module and this document before writing. Prefer a test-first
 red/green cycle for behaviour, especially session lifecycle, bounded reads,
 storage atomicity, and parameter rendering. Do not leave `TODO` placeholders or
-stub returns in delivered code. Do not reformat unrelated files. Do not delete
-legacy code, weaken a test, or change a public DTO to make a gate pass. When a
-requirement conflicts with a redline, stop and report the conflict with the file
-and line that caused it.
+stub returns in delivered code. Do not reformat unrelated files. Do not weaken a
+test or change a public DTO or the 41-command IPC contract to make a gate pass.
+When a requirement conflicts with a redline, stop and report the conflict with
+the file and line that caused it.

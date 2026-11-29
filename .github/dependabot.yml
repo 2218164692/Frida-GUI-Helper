@@ -1,11 +1,11 @@
 version: 2
 updates:
-  - package-ecosystem: gomod
-    directory: /
+  - package-ecosystem: cargo
+    directory: /src-tauri
     schedule:
       interval: weekly
     groups:
-      go-dependencies:
+      rust-dependencies:
         patterns: ["*"]
 
   - package-ecosystem: npm

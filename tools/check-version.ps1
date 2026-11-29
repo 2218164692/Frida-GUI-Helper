@@ -11,8 +11,9 @@
         src-tauri/Cargo.toml         -> [package].version
         wails.json                   -> info.productVersion   (legacy, optional)
 
-    wails.json is validated only while it exists, so retiring the Wails build in
-    M3 cannot leave a dangling requirement behind.
+    wails.json is a retired legacy manifest: it is validated only while the file
+    still exists, and reported as skipped once the Wails build is gone. The M3
+    retirement therefore needs no change to this gate.
 
     The Cargo.toml lookup is section aware: only the [package] table can supply
     the crate version, so a `version = "..."` line in [dependencies],
@@ -461,7 +462,7 @@ function Write-VersionReport {
         $line = "    $label  $($record.File.PadRight($fileWidth))  $actual"
 
         if ($record.State -eq 'absent') {
-            $line += '  (not present; Wails manifest already retired)'
+            $line += '  (not present; retired Wails manifest, skipped)'
         }
         elseif ($record.Field.Length -gt 0) {
             $suffix = if ($record.Legacy) { "$($record.Field), legacy" } else { $record.Field }
@@ -479,7 +480,7 @@ function Write-VersionReport {
     if ($Result.Failures.Count -eq 0) {
         $summary = "    All $($checked.Count) manifests agree on $expectedText"
         if ($absent -gt 0) {
-            $summary += " ($absent optional manifest(s) not present)"
+            $summary += " ($absent retired manifest(s) skipped)"
         }
         Write-Host $summary -ForegroundColor Green
         return

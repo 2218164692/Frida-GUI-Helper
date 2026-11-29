@@ -87,6 +87,11 @@ const hubEmpty = computed(() =>
       ? "Loading the hub catalog…"
       : "The hub catalog could not be read — reload it."
 );
+const localEmpty = computed(() =>
+  scriptListState.value.length === 0
+    ? "No local scripts yet. Save the editor document to keep it here."
+    : "No script matches this filter."
+);
 
 function selectTab(next: PanelTab): void {
   tab.value = next;
@@ -114,10 +119,7 @@ function toggleTag(next: string): void {
 // can retire the selected one. Dropping the selection with it is what stops the
 // list hiding every remaining row behind a filter the user cannot clear.
 watch(tags, (entries) => {
-  tag.value = reconcileTag(
-    tag.value,
-    entries.map((entry) => entry.tag)
-  );
+  tag.value = reconcileTag(tag.value, entries.map((entry) => entry.tag));
 });
 
 /** One tag chip, selected or not; the rule lives here so both chips agree. */
@@ -144,9 +146,7 @@ async function submitImport(): Promise<void> {
   }
 }
 
-onMounted(() => {
-  void refreshScripts();
-});
+onMounted(() => void refreshScripts());
 </script>
 
 <template>
@@ -159,9 +159,7 @@ onMounted(() => {
           type="button"
           role="tab"
           class="flex-1 rounded px-1.5 py-0.5 text-[10.5px] transition-colors duration-150"
-          :class="
-            tab === entry.id ? 'bg-surface-raised text-text' : 'text-text-muted hover:text-text'
-          "
+          :class="tab === entry.id ? 'bg-surface-raised text-text' : 'text-text-muted hover:text-text'"
           :aria-selected="tab === entry.id"
           @click="selectTab(entry.id)"
         >
@@ -293,11 +291,7 @@ onMounted(() => {
 
     <template v-if="tab === 'local'">
       <p v-if="rows.length === 0" class="px-1 py-2 text-[11.5px] text-text-muted">
-        {{
-          scriptListState.length === 0
-            ? "No local scripts yet. Save the editor document to keep it here."
-            : "No script matches this filter."
-        }}
+        {{ localEmpty }}
       </p>
 
       <ul v-else class="space-y-0.5">

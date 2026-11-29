@@ -1,51 +1,84 @@
 # Frida GUI Helper
+
 English | [中文](README-CN.md)
 
-A Windows desktop helper for using Frida with Android devices. It wraps common ADB and Frida workflows in a Wails + Vue interface, so users can scan devices, manage `frida-server`, browse processes, inject scripts, import custom scripts, and inspect logs without memorizing long command lines.
+A Windows-first desktop workbench for Frida on rooted Android devices. Version
+2.0 is built on Tauri 2 with a Rust core and a Vue 3 + TypeScript + Tailwind v4 +
+CodeMirror 6 frontend, so device discovery, `frida-server` management, process
+selection, script injection, and live logs all live in one screen instead of a
+row of tabs.
 
-> Use this tool only on devices and applications you own or are explicitly authorized to test.
+> Use this tool only on devices and applications you own or are explicitly
+> authorized to test.
 
 ## Features
 
-- Android USB device discovery through ADB.
-- App and process list with Attach and Spawn actions.
-- `frida-server` push/start/stop helpers for rooted Android devices.
-- Isolated Frida toolchain: the desktop CLI, portable Python, and Android `frida-server` are loaded only from the installed `frida/` directory, never from a system Frida installation.
-- Built-in Frida Script Hub with beginner and advanced templates.
-- Import local `.js`, `.mjs`, or `.ts` Frida scripts and run them from the editor.
-- Native templates wait for target modules, including Spawn and delayed `.so` loading.
-- CodeShare scripts are loaded for review first and trusted by fingerprint only when run.
-- Run Profiles save the device, target, Attach/Spawn mode, script snapshot, parameters, and server path, with one-click execution of the last successful configuration.
-- Pre-injection checks validate ADB authorization, Root, ABI, the managed CLI, server state/version, and target availability. Checks are manual by default, with an optional persisted switch to run them before every injection; the matching server can be pushed and restarted in one click.
-- Each session retains its own stdout/stderr, exit reason, and duration, with reinjection and error-copy actions.
-- Scripts can declare typed `@frida-gui` metadata so the UI generates parameter forms and safely renders JavaScript literals.
-- The installer ships the latest official Frida available at build time plus Android servers for arm64, arm, x86_64, and x86. The Devices page validates and pushes the matching same-version server by ABI.
-- A Settings page checks application and official Frida updates and controls startup checks, Frida component auto-update, update notifications, and automatic injection preflight.
-- Real-time stdout/stderr log console with filtering, clearing, and export.
-- Diagnostics for ADB, Frida CLI, device ABI, Root, server version, server process, and official `frida-ps -U` smoke test.
+- Android device discovery over USB or Wi-Fi, with Root, ABI, SELinux, and
+  `frida-server` status.
+- App and process lists with Attach and Spawn actions.
+- One-click `frida-server` push, start, restart, and stop, with an exact
+  desktop/device version comparison.
+- **System-first toolchain.** `adb` and `frida` resolve from `PATH`, an active
+  venv, conda, pipx, or a custom override. A prepared host downloads nothing.
+- Optional managed mode for offline or version-locked setups: one verified
+  single-ABI `frida-server` artifact per connected device, SHA-256 checked, with
+  a custom mirror or proxy. No bundled Python and no four-ABI payload.
+- Seven pre-injection checks with one-click repair. They run when you ask by
+  default, with an optional persisted switch to run before every injection.
+- Concurrent, isolated sessions: bounded stdout/stderr buffers, exit code, exit
+  reason, and duration per session, plus reinjection and process-tree
+  termination.
+- `@frida-gui` metadata declares typed parameters; the UI generates a form and
+  renders values as safe JavaScript literals, never `eval`.
+- Run Profiles persist the device, target, Attach/Spawn mode, script snapshot,
+  parameters, and server path, with one-click run-last.
+- Error classifier covering the common Frida failures with actionable recovery
+  entries, and a redacted diagnostics bundle for support.
+- CodeShare scripts are reviewed in the editor first and trusted by SHA-256
+  source fingerprint only when you run them.
+- Built-in Script Hub aligned to the modern Frida 16/17 API, including
+  `hookNowOrOnLoad`, DEX dump, SSL pinning, and native trace/patch templates.
+- `Ctrl+K` command palette for the eighteen diagnostics and maintenance actions,
+  a resizable terminal drawer with per-session tabs and filters, and Dark
+  (default) / Light / System themes.
 
-## Built-In Script Templates
+## Built-in Script Templates
 
-Basic templates:
+Diagnostics and info:
 
 - Connection probe
 - Java runtime probe
-- SSL Pinning basic bypass
-- Intent monitor
 - Loaded class enumeration
+- Intent monitor
 
-Advanced templates:
+Java:
 
+- Java method hook
+- Runtime Java class creation with `Java.registerClass`
+
+Native:
+
+- Deferred native hook with `hookNowOrOnLoad`
 - Memory scanning and patching with `Memory.scan`
 - DEX memory scan and dump
-- Native execution tracing with `Stalker`
-- Runtime Java class creation with `Java.registerClass`
 - Native calls and RPC with `NativeFunction` and `rpc.exports`
+
+Trace and patch:
+
+- Native execution tracing with `Stalker`
 - Native replacement with `Interceptor.replace` and `Arm64Writer`
 
-All templates are editable before injection. Common advanced-template values are exposed as generated forms; values such as raw patch bytes can still be edited directly.
+Security:
 
-Custom scripts can define the same form metadata. Placeholders must not be wrapped in extra quotes because values are rendered as safe JavaScript literals:
+- Crypto monitor for JCA `Cipher` and `MessageDigest`
+- SSL pinning bypass covering Conscrypt, OkHttp, and `SSLContext.init`
+
+That is the full catalog of fourteen curated templates. Every template is
+editable before injection. Common advanced-template values are exposed as
+generated form fields; raw patch bytes and similar values stay in the editor.
+
+Custom scripts can declare the same form metadata. Do not add extra quotes
+around a placeholder: values are rendered as safe JavaScript literals.
 
 ```javascript
 /*
@@ -57,114 +90,113 @@ const moduleName = {{moduleName}};
 
 ## Requirements
 
-- Windows amd64
-- Android device connected over USB
-- USB debugging enabled
-- Rooted Android device for `frida-server` workflows
-- Matching Frida versions on desktop and Android device
-
-The desktop Frida CLI version and the Android `frida-server` version must match exactly.
+- Windows 10 or 11 x64 with WebView2 (present on current builds; the installer
+  bootstraps it when missing)
+- Node.js 22.12+ and Rust 1.77+ only when building from source
+- An Android device connected over USB with USB debugging enabled
+- A rooted device for `frida-server` workflows
+- Matching desktop Frida CLI and Android `frida-server` versions
 
 ## Quick Start
 
-1. Download `Frida-GUI-Helper-v*-windows-amd64-setup.exe` from Releases.
-2. Run the installer and choose an installation directory.
-3. Start Frida GUI Helper from the Start menu or desktop shortcut.
-4. Select an Android device on the Devices page.
-5. Run `工具链诊断` and `Frida 官方 smoke test`.
-6. Start or push `frida-server` from the UI.
-7. Open the Processes page and choose an App or process.
-8. Open the Scripts page, select a template or import your own script, then run Attach or Spawn.
+1. Download `Frida-GUI-Helper-v*-windows-x64-setup.exe` from Releases and verify
+   it against `SHA256SUMS`.
+2. Start Frida GUI Helper and select the device in the sidebar.
+3. Open the toolchain status strip. If `adb` or `frida` is missing, set an
+   override in Settings, or fetch the single ABI artifact for this device.
+4. Run Pre-flight and repair anything it reports.
+5. Push and start `frida-server`.
+6. Pick a process or app, choose Attach or Spawn, then inject.
+7. Save the setup as a Profile to rerun it in one click.
 
-The installer contains one locked Frida component set. Its desktop CLI and all four Android servers come from the same official Frida release; GitHub's SHA-256 asset digest is verified when the bundle is built and recorded in the component manifest. The Devices page no longer downloads Frida on first use and never chooses a version from the user's machine, so a matching server can be pushed while offline. ADB may still come from bundled Platform-tools or `PATH`. USB debugging, ADB authorization, and root access are still required on the device.
+## Toolchain Resolution
 
-## Installed Component Layout
+`adb` and `frida` are resolved in this order:
 
-Frida resolution is restricted to the managed installation directory:
+1. A custom override saved in settings. An invalid override fails hard; it never
+   falls through.
+2. The system `PATH`.
+3. The active Python virtual environment (`VIRTUAL_ENV`).
+4. The active conda environment (`CONDA_PREFIX`).
+5. The pipx binary directories (`PIPX_HOME`, `PIPX_BIN_DIR`, then the per-user
+   pipx directory).
+6. The optional managed directory, only when that mode is opted in or a managed
+   directory is configured.
+7. Nothing found: a typed `toolchain_missing` error names the tool, the probes
+   attempted, and a recovery action.
 
-Recommended layout:
-
-```text
-Frida GUI Helper/
-  Frida-GUI-Helper.exe
-  uninstall.exe
-  frida/
-    manifest.json
-    launcher.py
-    frida.exe
-    frida-ps.exe
-    frida-ls-devices.exe
-    python/
-    server/
-      android-arm64/frida-server
-      android-arm/frida-server
-      android-x86/frida-server
-      android-x86_64/frida-server
-```
-
-`manifest.json` is the version source of truth for both desktop and device-side components. A Frida update replaces the CLI and every ABI server as one same-version set.
+Managed mode is opt-in. It keeps its own directory, verifies every artifact
+against a SHA-256 digest, and fails closed when no digest is supplied. A
+`frida-server` artifact is cached per ABI under the application cache directory,
+never inside the repository.
 
 ## Development
 
-Install frontend dependencies:
+Prerequisites: Node.js 22.12+, Rust 1.77+ with `clippy` and `rustfmt`, the
+[Tauri 2 prerequisites](https://v2.tauri.app/start/prerequisites/) for Windows,
+and NSIS for the installer bundle.
 
 ```powershell
-cd frontend
-npm install --cache .npm-cache
-cd ..
+# Frontend dependencies
+npm --prefix frontend ci
+
+# Frontend unit tests, type-check, production build
+npm --prefix frontend test
+npm --prefix frontend run build
+
+# Rust format, lint, tests
+cargo fmt --manifest-path src-tauri/Cargo.toml --all -- --check
+cargo clippy --manifest-path src-tauri/Cargo.toml --all-targets -- -D warnings
+cargo test --manifest-path src-tauri/Cargo.toml
+
+# Version SSOT: VERSION, package.json, tauri.conf.json, Cargo.toml
+pwsh tools/check-version.ps1 -SelfTest
+pwsh tools/check-version.ps1
 ```
 
-Run checks:
+Run the workbench in development mode:
 
 ```powershell
-$env:GOCACHE="$PWD\.gocache"
-$env:GOMODCACHE="$PWD\.gomodcache"
-$env:GOPATH="$PWD\.gopath"
-go test ./...
-
-.\tools\check-version.ps1
-
-cd frontend
-npm ci
-npm run build
-cd ..
+cargo install tauri-cli --version "^2" --locked
+cd src-tauri
+cargo tauri dev
 ```
 
-The repository includes a Windows GitHub Actions workflow for version consistency, frontend builds, Go tests, and `go vet`. The root `VERSION` file is the release source of truth; keep `frontend/package.json` and `wails.json` synchronized when bumping it. CI rejects inconsistent version metadata.
-
-Run Wails development mode:
+Build the Windows installer:
 
 ```powershell
-wails dev
+cd src-tauri
+cargo tauri build --bundles nsis
 ```
 
-Prepare the latest Frida payload and build the Windows installer:
-
-```powershell
-$env:GOFLAGS="-buildvcs=false"
-.\tools\prepare-frida-bundle.ps1 -Version latest
-.\tools\build-installer.ps1 -Architecture amd64
-```
-
-The build host also needs Wails v2.12 and NSIS. The release artifact is generated as `build/bin/Frida-GUI-Helper-v1.0.9-windows-amd64-setup.exe`.
+The artifact is written to
+`src-tauri/target/release/bundle/nsis/Frida GUI Helper_<version>_x64-setup.exe`.
+CI and the release workflow run the same frontend, Rust, and version gates; the
+release publishes a SHA-256 checksum next to the installer.
 
 ## Troubleshooting
 
-If Spawn or Attach fails, first verify the Frida base chain:
+If Spawn or Attach fails, verify the Frida base chain first:
 
-1. `工具链诊断`: confirm whether tools are loaded from `bundled` or `PATH`.
-2. `检查 frida-server`: confirm PID exists.
-3. `检查 server 身份`: confirm `frida-server` runs as `root`.
-4. `检查 server 版本`: confirm it matches the desktop Frida CLI version.
-5. `Frida 官方 smoke test`: confirm `frida-ps -U` works.
+1. Toolchain status: confirm whether `adb` and `frida` come from an override, a
+   Python environment, or `PATH`.
+2. Server check: confirm the `frida-server` process exists.
+3. Server identity: confirm it runs as `root`.
+4. Server version: confirm it matches the desktop Frida CLI exactly.
+5. Official smoke test: confirm `frida-ps -U` works.
 
-If `frida-ps -U` fails, script injection will also fail. Upgrade the desktop Frida CLI and Android `frida-server` to the same official release, then retry.
+If `frida-ps -U` fails, script injection will also fail. Install the same Frida
+release on the desktop and the device, then retry.
 
 ## Security Notes
 
-- Do not commit private keys, `.env` files, certificates, Android signing keys, or local tool caches.
+- Do not commit private keys, `.env` files, certificates, Android signing keys,
+  or local tool caches.
 - Do not commit personal machine paths or user-specific logs.
-- Large third-party binaries such as platform-tools and Frida releases should be distributed through release assets if needed.
+- Third-party binaries such as platform-tools and Frida releases belong in
+  release assets, never in the source repository.
+- Diagnostics bundles are redacted before export: serials, usernames, home
+  paths, and tokens are removed.
 
 ## References
 
@@ -172,8 +204,9 @@ If `frida-ps -U` fails, script injection will also fail. Upgrade the desktop Fri
 - Android setup: https://frida.re/docs/android/
 - JavaScript API: https://frida.re/docs/javascript-api/
 - Frida releases: https://github.com/frida/frida/releases
-- LinuxDo：https://linux.do
-- 52pj：https://www.52pojie.cn/
+- Tauri 2: https://v2.tauri.app/
+- LinuxDo: https://linux.do
+- 52pj: https://www.52pojie.cn
 
 ## License
 
