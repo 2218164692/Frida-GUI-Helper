@@ -17,6 +17,7 @@
 import { computed, onMounted, ref, watch } from "vue";
 import {
   FileUp,
+  Globe,
   Loader2,
   Pencil,
   RefreshCw,
@@ -33,6 +34,7 @@ import {
   reconcileTag,
   tagSummary
 } from "../../domain/script-catalog";
+import { openCodeShare } from "../../stores/codeshare";
 import { editorScriptId } from "../../stores/editor";
 import {
   deleteScript,
@@ -386,6 +388,16 @@ onMounted(() => {
         </ul>
       </section>
     </template>
+
+    <button
+      type="button"
+      class="mt-1 flex w-full items-center justify-center gap-1.5 rounded border border-border px-1.5 py-1 text-[10.5px] text-text-muted transition-colors duration-150 hover:bg-surface hover:text-text"
+      title="Browse CodeShare, read the source, then trust it by SHA-256 fingerprint"
+      @click="openCodeShare()"
+    >
+      <Globe :size="11" :stroke-width="1.5" />
+      CodeShare — browse &amp; review
+    </button>
 
     <ScriptMetaDialog :open="metaOpen" :script="metaTarget" @close="metaOpen = false" />
   </div>

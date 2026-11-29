@@ -130,7 +130,17 @@ describe("operation coverage", () => {
   it("finds a row by id and nothing for an unknown id", () => {
     assert.equal(commandById("frida-logcat")?.group, "Device");
     assert.equal(commandById("nav-cycle-theme")?.group, "Navigation");
+    assert.equal(commandById("nav-open-codeshare")?.group, "Navigation");
     assert.equal(commandById("frida-logcat-v2"), undefined);
+  });
+
+  it("carries the CodeShare browser as a device-free navigation row", () => {
+    const row = commandById("nav-open-codeshare");
+
+    assert.ok(row !== undefined);
+    assert.equal(row.requiresDevice, false);
+    assert.equal(row.enabled(NO_DEVICE), true);
+    assert.deepEqual(row.keywords.slice(0, 3), ["codeshare", "community", "third-party"]);
   });
 });
 

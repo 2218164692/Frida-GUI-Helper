@@ -1018,6 +1018,7 @@ component:
 | `stores/alert.ts`       | the newest shell-owned `AppError` the global banner shows (`boot` → `device` → `toolchain` → `settings`) and its dismissal |
 | `stores/profiles.ts`    | saved run profiles, the last-run pointer, and their storage commands               |
 | `stores/scripts.ts`     | saved local scripts, the built-in hub catalog, their ordering, and the save/star/metadata/import commands |
+| `stores/codeshare.ts`   | the browse page and its provenance, the reviewed project with its fingerprint and trust state, and the trust-then-adopt commands |
 | `stores/toolchain.ts`   | the last `adb`/`frida`/`frida-ps` binding snapshot the sidebar strip renders       |
 
 Exactly one subscription exists per event per window, opened by
@@ -1162,7 +1163,7 @@ opacity/transform and respects `prefers-reduced-motion`.
 | **WorkbenchHeader** | `layout/WorkbenchHeader`, `targets/TargetPicker`, `preflight/PreflightDialog`                     | target selector, mode switch, preflight badge, inject/stop/reinject, save profile | 260 each    |
 | **Editor**          | `editor/EditorSurface`, `editor/EditorToolbar`, `editor/CodeMirrorEditor`, `editor-extensions`, `params/ParameterBar`, `params/ParameterField` | CodeMirror instance, find/format/save, debounced schema refresh, parameter values | 300 each    |
 | **TerminalDrawer**  | `layout/TerminalDrawer`, `terminal/SessionTabs`, `LogStream`, `LogFilterBar`, `ErrorRecoveryBar` | per-session tabs, live logs, filtering, recovery actions, drag height             | 300 each    |
-| **Overlays**        | `common/ModalSurface`, `profiles/SaveProfileDialog`, `scripts/ScriptMetaDialog`, `command-palette/CommandPalette`, `settings/SettingsDialog`, `codeshare/FingerprintReview` | focus-trapped dialogs, run-profile save, script metadata, command search, settings, review-before-run | 350 each    |
+| **Overlays**        | `common/ModalSurface`, `profiles/SaveProfileDialog`, `scripts/ScriptMetaDialog`, `command-palette/CommandPalette`, `settings/SettingsDialog`, `codeshare/CodeShareDialog`, `codeshare/FingerprintReview` | focus-trapped dialogs, run-profile save, script metadata, command search, settings, CodeShare browse, review-before-run | 350 each    |
 
 Two rules make the regions agree without prop drilling. Overlay visibility —
 the pre-flight dialog, the save-profile dialog, and the parameter rail — is
@@ -1188,8 +1189,9 @@ terminal bar does, so there is one recovery path rather than a toast-specific on
 lifecycle (subscribe on mount, release on unmount — the bridge re-subscribes on
 every mount, only the handshake is once), and the global keybindings
 (`Ctrl/Cmd+K`, `Ctrl/Cmd+B`, `Ctrl/Cmd+\``, `Ctrl/Cmd+↵`). Those keys are inert
-while `PreflightDialog` or `SaveProfileDialog` owns the screen, so `Ctrl+↵`
-cannot inject behind a modal and `Ctrl+K` cannot stack an overlay on one. Hard
+while `PreflightDialog`, `SaveProfileDialog`, or `CodeShareDialog` owns the screen,
+so `Ctrl+↵` cannot inject behind a modal and `Ctrl+K` cannot stack an overlay on
+one. Hard
 ceiling for any component is 500 lines; the target is 400. A file that
 approaches the ceiling is split by region or concern, not by "helpers".
 
@@ -1261,7 +1263,8 @@ diagnostic surface does not regress:
 Each entry has `id`, `title`, `group` (Diagnostics / Server / Device / Run),
 `keywords`, `enabled(state)`, and `run(context)`. Palette navigation commands
 (toggle sidebar, toggle terminal, switch theme, clear the log, save profile, run
-pre-flight) are grouped separately and do not count toward the eighteen. The
+pre-flight, open the CodeShare browser) are grouped separately and do not count
+toward the eighteen. The
 availability predicate mirrors the backend exactly: the three device-free ids
 (`toolchain-report`, `frida-devices`, `frida-smoke-usb`) run with no device, and
 the other fifteen show their reason instead of failing as `params_invalid`.
@@ -1360,6 +1363,27 @@ one. A source that no record holds yet still saves with the empty metadata a
 create writes. A failed write keeps the dialog open and renders the store's
 message inside it (`ScriptMetaDialog`), so a refused save is never hidden behind
 the dialog's own scrim.
+- **CodeShare is review-first.** `nav-open-codeshare`, the scripts panel's
+  launcher, and a `review_script` recovery action all open the same dialog
+  (`stores/codeshare.ts`). A card or a pasted `author/project-slug` reference
+  (`domain/codeshare.ts#normalizeReference`, the same rule the backend applies)
+  fetches the source, its SHA-256 digest, and the stored trust state; only
+  `FingerprintReview`'s **Trust & Load** / **Trust & Save** call
+  `codeshare_trust` and then write the editor or `script_local_save`, and the
+  store refuses either action without a fetched project or after a failed trust
+  write. A saved record carries `origin: "codeshare:<reference>"`. `new` and
+  `changed` both require a fresh read, and `changed` renders a dedicated warning
+  callout because the earlier review no longer applies. A cached page or source
+  keeps the backend's warning and cache timestamp and is surfaced beside the
+  list and the source, never silently. Opening the dialog always lists a page, so
+  a transient outage is retried by the next open instead of being remembered, and
+  `openCodeShare` returns the outcome of *that* call — which is what keeps a
+  `review_script` recovery from re-throwing an unrelated earlier failure. Every
+  async seam (list, project fetch, trust write, save) carries a generation
+  counter, bumped whenever the screen is replaced or dismissed: a response that
+  lands after another project opened, another search started, or the dialog
+  closed is discarded whole, so a late answer can neither repopulate the list,
+  resurrect a dismissed review, clear a newer spinner, nor reach the editor.
 - **Import is a read, not a save.** `importLocalScript` calls `script_import`,
 which enforces the 2 MiB cap, the UTF-8 check, and the regular-file check before
 the text reaches the webview (§6.2). The document loads with no id, and Save

@@ -38,7 +38,8 @@ export type NavigationAction =
   | "cycle-theme"
   | "clear-terminal"
   | "save-profile"
-  | "run-preflight";
+  | "run-preflight"
+  | "open-codeshare";
 
 /**
  * What decides availability. One field, because that is exactly what the
@@ -327,6 +328,14 @@ export const NAVIGATION_COMMANDS: readonly PaletteCommand[] = [
     group: "Navigation",
     keywords: ["preflight", "checks", "diagnose", "repair", "health"],
     requiresDevice: true
+  }),
+  navigationCommand({
+    id: "nav-open-codeshare",
+    action: "open-codeshare",
+    title: "Open CodeShare browser",
+    description: "Browse community scripts, read the source, and trust it by fingerprint.",
+    group: "Navigation",
+    keywords: ["codeshare", "community", "third-party", "share", "review", "trust", "fingerprint"]
   })
 ];
 

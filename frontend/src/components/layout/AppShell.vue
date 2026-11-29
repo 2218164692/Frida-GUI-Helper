@@ -16,8 +16,9 @@
  *
  * `Ctrl+K` is checked before the palette-open guard so it can close the palette
  * it opened. A dialog that owns the screen also owns the keyboard: while
- * pre-flight or save-profile is open every shortcut is inert, so `Ctrl+Enter`
- * cannot inject behind it and `Ctrl+K` cannot stack an overlay on top of it.
+ * pre-flight, save-profile, or the CodeShare review is open every shortcut is
+ * inert, so `Ctrl+Enter` cannot inject behind it and `Ctrl+K` cannot stack an
+ * overlay on top of it.
  * Sidebar and drawer toggles are skipped while a text field has focus, because
  * those keys belong to the field there.
  */
@@ -30,7 +31,9 @@ import EditorSurface from "../editor/EditorSurface.vue";
 import PreflightDialog from "../preflight/PreflightDialog.vue";
 import SaveProfileDialog from "../profiles/SaveProfileDialog.vue";
 import CommandPalette from "../command-palette/CommandPalette.vue";
+import CodeShareDialog from "../codeshare/CodeShareDialog.vue";
 import ErrorToastBanner from "../ui/ErrorToastBanner.vue";
+import { closeCodeShare, codeshareOpen } from "../../stores/codeshare";
 import { parameterSchema } from "../../stores/params";
 import { inject } from "../../stores/run";
 import {
@@ -74,7 +77,7 @@ function onKeydown(event: KeyboardEvent): void {
     return;
   }
 
-  if (workbenchPreflightOpen.value || workbenchSaveProfileOpen.value) {
+  if (workbenchPreflightOpen.value || workbenchSaveProfileOpen.value || codeshareOpen.value) {
     return;
   }
 
@@ -148,6 +151,7 @@ onBeforeUnmount(() => {
 
     <PreflightDialog :open="workbenchPreflightOpen" @close="closePreflight()" />
     <SaveProfileDialog :open="workbenchSaveProfileOpen" @close="closeSaveProfile()" />
+    <CodeShareDialog :open="codeshareOpen" @close="closeCodeShare()" />
     <CommandPalette />
     <ErrorToastBanner />
   </div>

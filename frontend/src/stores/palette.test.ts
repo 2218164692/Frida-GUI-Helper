@@ -65,6 +65,15 @@ mock.module("./workbench.ts", {
   }
 });
 
+mock.module("./codeshare.ts", {
+  namedExports: {
+    openCodeShare: (reference: string | null = null) => {
+      events.push(`codeshare:${String(reference)}`);
+      return Promise.resolve(null);
+    }
+  }
+});
+
 mock.module("./workspace.ts", {
   namedExports: {
     cycleThemeMode: () => {
@@ -189,5 +198,12 @@ describe("navigation rows", () => {
     await store.executePaletteCommand(command("nav-run-preflight"));
 
     assert.deepEqual(events, ["save-profile", "preflight"]);
+  });
+
+  it("opens the CodeShare browser without a device", async () => {
+    await store.executePaletteCommand(command("nav-open-codeshare"));
+
+    assert.deepEqual(events, ["codeshare:null"]);
+    assert.deepEqual(operations, []);
   });
 });

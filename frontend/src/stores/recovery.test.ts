@@ -19,7 +19,8 @@ import type {
   RecoveryAction,
   RecoveryKind,
   ServerStatus,
-  SessionInfo
+  SessionInfo,
+  SharedProject
 } from "../ipc/types.ts";
 import type { RunOutcome } from "./run.ts";
 
@@ -36,6 +37,11 @@ const runSessionLive = ref(false);
 const workbenchFinding = ref<DiagnosticFinding | null>(null);
 const workbenchFindingAt = ref<string | null>(null);
 const sessionFinding = ref<{ finding: DiagnosticFinding; at: string } | null>(null);
+/** What the mocked open reports; the store's own outcome type decides. */
+type OpenOutcome =
+  | { kind: "project"; project: SharedProject }
+  | { kind: "browse"; search: null }
+  | { kind: "failed"; error: AppError };
 
 /* -------------------------------------------------------------------------- */
 /* Mutable transport: each test swaps in the behaviour it needs               */
@@ -57,7 +63,9 @@ const transport = {
   selected: [] as string[],
   overrides: [] as { tool: string; path?: string | null }[],
   notes: [] as { message: string; level: string }[],
-  preflightOpened: 0
+  preflightOpened: 0,
+  codeshareOpens: [] as (string | null)[],
+  openCodeShareOutcome: null as OpenOutcome | null
 };
 
 mock.module("./run.ts", {
@@ -121,6 +129,18 @@ mock.module("./workbench.ts", {
 
 mock.module("./sessions.ts", {
   namedExports: { sessionFinding }
+});
+
+mock.module("./codeshare.ts", {
+  namedExports: {
+    openCodeShare: async (reference: string | null = null) => {
+      // The real store opens the dialog and answers with the outcome of *this*
+      // call; the mock records the reference so the dispatch is what the test
+      // pins, and returns the outcome the test chose.
+      transport.codeshareOpens.push(reference);
+      return transport.openCodeShareOutcome;
+    }
+  }
 });
 
 mock.module("../ipc/client.ts", {
@@ -195,6 +215,32 @@ const FINDING: DiagnosticFinding = {
   recoverable: true
 };
 
+const UNREACHABLE: AppError = {
+  code: "codeshare_unreachable",
+  message: "CodeShare could not be reached and no cached copy exists",
+  detail: null,
+  recovery: null,
+  retryable: true
+};
+
+const SHARED_PROJECT: SharedProject = {
+  reference: "owner/slug",
+  id: "project-1",
+  name: "SSL pinning bypass",
+  description: "Bypasses certificate pinning",
+  owner: "owner",
+  slug: "slug",
+  fridaVersion: "17.1.0",
+  likes: 9,
+  source: "// reviewed source\n",
+  fingerprint: "ab".repeat(32),
+  trustState: "new",
+  url: "https://codeshare.frida.re/@owner/slug/",
+  origin: "online",
+  cachedAt: null,
+  warning: null
+};
+
 const OTHER_FINDING: DiagnosticFinding = {
   code: "port-busy",
   title: "Port already in use",
@@ -242,6 +288,8 @@ beforeEach(() => {
   transport.overrides = [];
   transport.notes = [];
   transport.preflightOpened = 0;
+  transport.codeshareOpens = [];
+  transport.openCodeShareOutcome = { kind: "project", project: SHARED_PROJECT };
   store.clearRecoveryOutcome();
 });
 
@@ -452,8 +500,54 @@ describe("local actions", () => {
   });
 });
 
+describe("reviewing a script", () => {
+  it("opens CodeShare on the reference the failure names", async () => {
+    const result = await store.runRecovery(action("review_script", "owner/slug"));
+
+    assert.equal(result.status, "handled");
+    assert.deepEqual(transport.codeshareOpens, ["owner/slug"]);
+  });
+
+  it("opens the browser when the failure names no reference", async () => {
+    const result = await store.runRecovery(action("review_script"));
+
+    assert.equal(result.status, "handled");
+    assert.deepEqual(transport.codeshareOpens, [null]);
+  });
+
+  it("fails when the project cannot be fetched", async () => {
+    transport.openCodeShareOutcome = { kind: "failed", error: UNREACHABLE };
+
+    const result = await store.runRecovery(action("review_script", "owner/slug"));
+
+    assert.equal(result.status, "failed");
+    assert.equal(result.status === "failed" && result.error.code, "codeshare_unreachable");
+    assert.equal(transport.notes.at(-1)?.level, "error");
+  });
+
+  it("fails when the browser cannot list anything", async () => {
+    transport.openCodeShareOutcome = { kind: "failed", error: UNREACHABLE };
+
+    const result = await store.runRecovery(action("review_script"));
+
+    assert.equal(result.status, "failed");
+    assert.equal(result.status === "failed" && result.error.code, "codeshare_unreachable");
+  });
+
+  it("reports a listing that succeeded, not an earlier failure", async () => {
+    // The outcome of this call is the only failure signal; an open that produced
+    // a page is handled even though the previous attempt never reached CodeShare.
+    transport.openCodeShareOutcome = { kind: "browse", search: null };
+
+    const result = await store.runRecovery(action("review_script"));
+
+    assert.equal(result.status, "handled");
+    assert.equal(transport.notes.at(-1)?.level, "info");
+  });
+});
+
 describe("kinds the workbench cannot honour", () => {
-  for (const kind of ["fetch_server", "open_settings", "review_script"] as const) {
+  for (const kind of ["fetch_server", "open_settings"] as const) {
     it(`reports ${kind} as unavailable rather than done`, async () => {
       const result = await store.runRecovery(action(kind));
 

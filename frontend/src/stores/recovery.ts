@@ -25,6 +25,7 @@ import {
   type RecoveryOutcome
 } from "../lib/errors";
 import type { DiagnosticFinding, RecoveryAction } from "../ipc/types";
+import { openCodeShare } from "./codeshare";
 import {
   deviceError,
   deviceSelectedSerial,
@@ -67,10 +68,10 @@ function throwOnRunFailure(result: RunOutcome): void {
  * What this workbench can do about a failure.
  *
  * Registered: retry the run, redetect the toolchain, start `frida-server`,
- * reset a tool override, fall back to attach, and open pre-flight. Not
- * registered, because the capability does not exist yet: `fetch_server`
- * (single-ABI artifact download), `open_settings` (settings dialog) and
- * `review_script` (CodeShare review). Their absence is reported, never faked.
+ * reset a tool override, fall back to attach, open pre-flight, and open the
+ * CodeShare review on the script a failure names. Not registered, because the
+ * capability does not exist yet: `fetch_server` (single-ABI artifact download)
+ * and `open_settings` (settings dialog). Their absence is reported, never faked.
  */
 const handlers: RecoveryHandlers = {
   retry: async () => {
@@ -119,6 +120,22 @@ const handlers: RecoveryHandlers = {
   runPreflight: () => {
     // The dialog runs the seven checks when it opens.
     openPreflight();
+  },
+  reviewScript: async (action) => {
+    const target = action.target;
+
+    // A failure that names the script lands the user on that project; one that
+    // does not opens the browser, because a review still has to start somewhere.
+    // Only a failure of this open is reported: the store returns the outcome of
+    // the call, so a remembered error from an earlier attempt cannot fail a
+    // review that just succeeded.
+    const outcome = await openCodeShare(
+      target === null || target.trim() === "" ? null : target
+    );
+
+    if (outcome.kind === "failed") {
+      throw outcome.error;
+    }
   },
   resetOverride: async (action) => {
     const tool = action.target ?? "frida";

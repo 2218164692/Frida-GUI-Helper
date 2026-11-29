@@ -26,6 +26,7 @@ import type {
   PaletteContext,
   PaletteState
 } from "../domain/command-catalog";
+import { openCodeShare } from "./codeshare";
 import { deviceSelectedSerial } from "./device";
 import { setActiveSession } from "./sessions";
 import {
@@ -64,6 +65,11 @@ function navigate(action: NavigationAction): void {
       return;
     case "run-preflight":
       openPreflight();
+      return;
+    case "open-codeshare":
+      // The dialog is the review surface. Opening it lists the first page; a
+      // source is only fetched, and trusted, from a card or a reference.
+      void openCodeShare();
       return;
   }
 }
