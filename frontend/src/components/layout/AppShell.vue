@@ -6,40 +6,26 @@
  * from the stores. This file composes; it does not decide.
  */
 
-import { defineAsyncComponent, watch } from "vue";
+import { watch } from "vue";
 import Sidebar from "./Sidebar.vue";
 import WorkbenchHeader from "./WorkbenchHeader.vue";
 import TerminalDrawer from "./TerminalDrawer.vue";
-import ParameterBar from "../params/ParameterBar.vue";
+import EditorSurface from "../editor/EditorSurface.vue";
 import PreflightDialog from "../preflight/PreflightDialog.vue";
 import SaveProfileDialog from "../profiles/SaveProfileDialog.vue";
-import { editorSource, setEditorSource } from "../../stores/editor";
-import { parameterSchema, scheduleSchemaRefresh } from "../../stores/params";
-import { resolvedTheme } from "../../stores/theme";
+import { parameterSchema } from "../../stores/params";
 import {
   closePreflight,
   closeSaveProfile,
   toggleTerminal,
+  toggleParameters,
   workbenchHandshake,
   workbenchLines,
-  workbenchParametersOpen,
   workbenchPreflightOpen,
-  toggleParameters,
   workbenchSaveProfileOpen,
   workbenchTerminalCollapsed
 } from "../../stores/workbench";
 import { setTerminalHeight, workspaceTerminalHeight } from "../../stores/workspace";
-
-// Lazily loaded so the first paint does not pay for CodeMirror.
-const CodeMirrorEditor = defineAsyncComponent(() => import("../editor/CodeMirrorEditor.vue"));
-
-watch(
-  editorSource,
-  (source) => {
-    scheduleSchemaRefresh(source);
-  },
-  { immediate: true }
-);
 
 // A script that declares parameters opens the rail once, so the form is not
 // something the user has to know to look for. Closing it stays closed until the
@@ -59,24 +45,7 @@ watch(parameterSchema, (next, previous) => {
       <WorkbenchHeader />
 
       <div class="relative flex min-h-0 flex-1">
-        <div class="min-h-0 min-w-0 flex-1">
-          <Suspense>
-            <CodeMirrorEditor
-              :model-value="editorSource"
-              :dark="resolvedTheme === 'dark'"
-              @update:model-value="setEditorSource"
-            />
-            <template #fallback>
-              <div
-                class="flex h-full items-center justify-center font-mono text-[11px] text-text-muted"
-              >
-                loading editor…
-              </div>
-            </template>
-          </Suspense>
-        </div>
-
-        <ParameterBar v-if="workbenchParametersOpen" />
+        <EditorSurface />
       </div>
     </div>
 

@@ -5,6 +5,13 @@
  * repaints the editor without rebuilding extensions. The `dark` flag only feeds
  * CodeMirror's own `dark` facet (cursor, native widgets), which is why it is
  * reconfigured through a compartment rather than restyled.
+ *
+ * Three pieces live here rather than in the component:
+ * - the search/replace panel (Ctrl+F, Ctrl+H) and its token styling;
+ * - the Frida completion source, which is a thin adapter over the pure catalog
+ *   in `domain/frida-completions.ts`;
+ * - the handle `CodeMirrorEditor.vue` exposes, so the toolbar can open search and
+ *   run the formatter without a second `EditorView` host.
  */
 
 import type { Extension } from "@codemirror/state";
@@ -21,15 +28,36 @@ import {
   rectangularSelection
 } from "@codemirror/view";
 import { defaultKeymap, history, historyKeymap, indentWithTab } from "@codemirror/commands";
-import { javascript } from "@codemirror/lang-javascript";
+import { javascript, javascriptLanguage } from "@codemirror/lang-javascript";
 import {
   HighlightStyle,
   bracketMatching,
   indentOnInput,
   indentUnit,
-  syntaxHighlighting
+  syntaxHighlighting,
+  syntaxTree
 } from "@codemirror/language";
+import {
+  autocompletion,
+  completionKeymap,
+  snippet,
+  type Completion,
+  type CompletionContext,
+  type CompletionResult
+} from "@codemirror/autocomplete";
+import { highlightSelectionMatches, openSearchPanel, search, searchKeymap } from "@codemirror/search";
 import { tags } from "@lezer/highlight";
+import { formatScript, offeredCompletions, type FridaCompletion } from "../../domain/frida-completions";
+
+/** What the toolbar may ask of the single editor instance. */
+export interface EditorHandle {
+  /** Opens the search panel with the word at the cursor, or the last query. */
+  openFind(): void;
+  /** Re-indents the whole document as one undoable transaction. */
+  formatDocument(): void;
+  /** Puts the caret back in the document, after a toolbar action. */
+  focus(): void;
+}
 
 const syntaxColors = HighlightStyle.define([
   { tag: tags.comment, color: "var(--text-muted)", fontStyle: "italic" },
@@ -83,18 +111,209 @@ const themeSpec = {
     backgroundColor: "var(--accent-surface)",
     color: "var(--accent)"
   },
+  ".cm-placeholder": { color: "var(--text-muted)" },
+
+  /* Search and replace panel (Ctrl+F / Ctrl+H). */
   ".cm-panels": {
     backgroundColor: "var(--surface)",
     color: "var(--text)",
     borderColor: "var(--border)"
   },
+  ".cm-panels-top": { borderBottom: "1px solid var(--border)" },
+  ".cm-panels-bottom": { borderTop: "1px solid var(--border)" },
+  ".cm-panel.cm-search": {
+    position: "relative",
+    padding: "6px 24px 6px 10px",
+    display: "flex",
+    flexWrap: "wrap",
+    alignItems: "center",
+    gap: "6px",
+    fontFamily: "var(--font-mono)",
+    fontSize: "11.5px"
+  },
+  ".cm-panel.cm-search label": {
+    display: "inline-flex",
+    alignItems: "center",
+    gap: "4px",
+    color: "var(--text-muted)",
+    fontSize: "10.5px"
+  },
+  ".cm-panel.cm-search .cm-textfield": {
+    backgroundColor: "var(--surface-raised)",
+    color: "var(--text)",
+    border: "1px solid var(--border)",
+    borderRadius: "4px",
+    padding: "2px 6px",
+    fontFamily: "var(--font-mono)",
+    fontSize: "11.5px",
+    outline: "none",
+    minWidth: "9em"
+  },
+  ".cm-panel.cm-search .cm-textfield:focus": { borderColor: "var(--accent)" },
+  ".cm-panel.cm-search .cm-button": {
+    backgroundImage: "none",
+    backgroundColor: "var(--surface-raised)",
+    color: "var(--text)",
+    border: "1px solid var(--border)",
+    borderRadius: "4px",
+    padding: "2px 8px",
+    fontFamily: "var(--font-sans)",
+    fontSize: "11px",
+    cursor: "pointer"
+  },
+  ".cm-panel.cm-search .cm-button:hover": { backgroundColor: "var(--surface-hover)" },
+  ".cm-panel.cm-search .cm-button:active": { backgroundColor: "var(--surface-active)" },
+  ".cm-panel.cm-search button[name=close]": {
+    position: "absolute",
+    top: "4px",
+    right: "6px",
+    backgroundColor: "transparent",
+    color: "var(--text-muted)",
+    border: "none",
+    cursor: "pointer",
+    fontSize: "14px",
+    lineHeight: "1",
+    padding: "2px 4px"
+  },
+  ".cm-panel.cm-search button[name=close]:hover": { color: "var(--text)" },
+  ".cm-searchMatch": {
+    backgroundColor: "var(--accent-surface)",
+    outline: "1px solid var(--border)"
+  },
+  ".cm-searchMatch.cm-searchMatch-selected": { backgroundColor: "var(--selection)" },
+  ".cm-selectionMatch": { backgroundColor: "var(--code-active-line)" },
+
+  /* Completion tooltip. */
   ".cm-tooltip": {
     backgroundColor: "var(--surface-raised)",
     border: "1px solid var(--border)",
     color: "var(--text)"
   },
-  ".cm-placeholder": { color: "var(--text-muted)" }
+  ".cm-tooltip.cm-tooltip-autocomplete": { borderRadius: "4px" },
+  ".cm-tooltip-autocomplete > ul": {
+    fontFamily: "var(--font-mono)",
+    fontSize: "11.5px",
+    maxHeight: "15em"
+  },
+  ".cm-tooltip-autocomplete > ul > li": { padding: "2px 8px", color: "var(--text)" },
+  ".cm-tooltip-autocomplete > ul > li[aria-selected]": {
+    backgroundColor: "var(--accent-surface)",
+    color: "var(--text)"
+  },
+  ".cm-completionLabel": { color: "var(--text)" },
+  ".cm-completionDetail": {
+    marginLeft: "8px",
+    color: "var(--text-muted)",
+    fontStyle: "normal",
+    fontSize: "10.5px"
+  },
+  ".cm-completionIcon": { color: "var(--text-muted)", opacity: "1" }
 };
+
+/** CodeMirror's own icon/word for a catalog entry, without inventing categories. */
+function completionType(option: FridaCompletion): string {
+  return option.kind === "snippet" ? "text" : option.kind;
+}
+
+function toCompletion(option: FridaCompletion): Completion {
+  const completion: Completion = {
+    label: option.label,
+    type: completionType(option),
+    detail: option.kind === "snippet" ? "snippet" : option.detail,
+    info: option.documentation ?? option.detail
+  };
+
+  if (option.insert !== undefined) {
+    completion.apply = snippet(option.insert);
+  }
+
+  return completion;
+}
+
+/** How much text before the cursor the catalog needs to see. */
+const COMPLETION_WINDOW = 256;
+
+/** Syntax node names that mean "the caret is in prose, not in code". */
+const PROSE_NODES = new Set([
+  "LineComment",
+  "BlockComment",
+  "Comment",
+  "String",
+  "TemplateString",
+  "RegExp"
+]);
+
+/** The slice of a Lezer node this file needs; the concrete type is a transitive dep. */
+interface SyntaxNodeLike {
+  name: string;
+  parent: SyntaxNodeLike | null;
+}
+
+/** True when `pos` sits inside a comment or a string literal. */
+function inProse(context: CompletionContext): boolean {
+  const inner: SyntaxNodeLike = syntaxTree(context.state).resolveInner(context.pos, -1);
+
+  for (let node: SyntaxNodeLike | null = inner; node !== null; node = node.parent) {
+    // `${…}` is a hole in a template string, and code again: its ancestors are
+    // the template, but completion there is a normal expression completion.
+    if (node.name === "Interpolation") {
+      return false;
+    }
+
+    if (PROSE_NODES.has(node.name)) {
+      return true;
+    }
+  }
+
+  return false;
+}
+
+/**
+ * Frida 16/17 completions, sized to the word under the cursor.
+ *
+ * The source decides *whether* to open, not only what to offer: `activateOnTyping`
+ * asks on every keystroke, so an implicit empty prefix or a caret inside a comment
+ * must answer `null` or the popup would cover the editor and swallow Enter. Only
+ * the tail of the document is read, because a completion depends on at most three
+ * owner segments plus the word being typed.
+ */
+export function fridaCompletionSource(context: CompletionContext): CompletionResult | null {
+  const start = Math.max(0, context.pos - COMPLETION_WINDOW);
+  const window = context.state.sliceDoc(start, context.pos);
+  const result = offeredCompletions(window, window.length, {
+    explicit: context.explicit,
+    inCommentOrString: inProse(context)
+  });
+
+  if (result === null) {
+    return null;
+  }
+
+  return {
+    from: start + result.from,
+    options: result.options.map(toCompletion),
+    validFor: /^[\w$]*$/
+  };
+}
+
+/**
+ * Ctrl+H: the search panel with the replace field focused.
+ *
+ * `@codemirror/search` binds only Mod-f, so the replace shortcut is ours; the
+ * panel already contains a replace input, which is why this focuses rather than
+ * builds one.
+ */
+export function openReplacePanel(view: EditorView): boolean {
+  openSearchPanel(view);
+
+  const replace = view.dom.querySelector<HTMLInputElement>('input[name="replace"]');
+  if (replace !== null) {
+    replace.focus();
+    replace.select();
+  }
+
+  return true;
+}
 
 /** Extensions that change with the resolved theme. */
 export function createThemeExtensions(dark: boolean): Extension[] {
@@ -114,12 +333,24 @@ export function createBaseExtensions(): Extension[] {
     bracketMatching(),
     rectangularSelection(),
     highlightActiveLine(),
+    highlightSelectionMatches(),
+    search({ top: true }),
+    autocompletion({ activateOnTyping: true }),
     EditorState.tabSize.of(2),
     EditorState.allowMultipleSelections.of(true),
     indentUnit.of("  "),
     EditorView.lineWrapping,
-    keymap.of([...defaultKeymap, ...historyKeymap, indentWithTab]),
+    keymap.of([
+      { key: "Mod-h", run: openReplacePanel, preventDefault: true },
+      ...defaultKeymap,
+      ...searchKeymap,
+      ...completionKeymap,
+      ...historyKeymap,
+      indentWithTab
+    ]),
     javascript(),
+    // A language-data source, so in-scope identifier completion keeps working.
+    javascriptLanguage.data.of({ autocomplete: fridaCompletionSource }),
     EditorView.contentAttributes.of({
       "aria-label": "Frida script editor",
       autocapitalize: "off",
@@ -127,4 +358,15 @@ export function createBaseExtensions(): Extension[] {
       spellcheck: "false"
     })
   ];
+}
+
+/**
+ * The document after formatting, or `null` when nothing would change.
+ *
+ * Exported so the component can skip an empty transaction — and so a future
+ * "format on save" hook reuses exactly the same rule.
+ */
+export function formattedDocument(source: string): string | null {
+  const formatted = formatScript(source);
+  return formatted === source ? null : formatted;
 }

@@ -181,3 +181,162 @@ describe("values", () => {
     });
   });
 });
+
+describe("draft edits", () => {
+  beforeEach(async () => {
+    await store.refreshSchema("source");
+  });
+
+  it("keeps a cleared optional number blank instead of restoring its default", async () => {
+    store.setParameterDraft("retries", "");
+
+    assert.equal(store.parameterValuesState.value.retries, "");
+    assert.equal("retries" in store.parameterValues.value, false);
+
+    // The 300 ms re-parse must not undo the clear while the user is typing.
+    await store.refreshSchema("source");
+
+    assert.equal(store.parameterValuesState.value.retries, "");
+  });
+
+  it("keeps a cleared optional select blank", async () => {
+    store.setParameterDraft("mode", "");
+
+    assert.equal(store.parameterValuesState.value.mode, "");
+    assert.equal("mode" in store.parameterValues.value, false);
+
+    await store.refreshSchema("source");
+
+    assert.equal(store.parameterValuesState.value.mode, "");
+  });
+
+  it("commits a blank and reports a number issue for an unrepresentable draft", () => {
+    store.setParameterDraft("retries", "1e");
+
+    assert.equal(store.parameterValuesState.value.retries, "");
+    assert.equal(store.parameterIssues.value.retries?.kind, "number");
+    assert.equal(store.parameterDrafts.value.retries, "1e");
+
+    // The inline hint and readiness are the same signal: Inject must not proceed
+    // while an optional number box says its text is not a number.
+    assert.equal(store.parametersReady.value, false);
+  });
+
+  it("commits a representable number draft and submits it", () => {
+    store.setParameterDraft("retries", "7");
+
+    assert.equal(store.parameterValuesState.value.retries, 7);
+    assert.equal(store.parameterValues.value.retries, 7);
+    assert.equal(store.parameterIssues.value.retries, undefined);
+  });
+
+  it("blocks readiness for a required number whose draft cannot be represented", async () => {
+    transport.schema = {
+      ...SCHEMA,
+      parameters: [
+        parameter({
+          name: "retries",
+          label: "Retries",
+          type: "number",
+          required: true,
+          hasDefault: true,
+          default: 8
+        })
+      ]
+    };
+    await store.refreshSchema("source");
+    assert.equal(store.parametersReady.value, true);
+
+    store.setParameterDraft("retries", "1e");
+    assert.equal(store.parametersReady.value, false);
+    assert.equal(store.parameterIssues.value.retries?.kind, "number");
+    assert.equal("retries" in store.parameterValues.value, false);
+
+    store.setParameterDraft("retries", "");
+    assert.equal(store.parametersReady.value, false);
+    assert.equal(store.parameterIssues.value.retries?.kind, "required");
+  });
+
+  it("treats a whitespace-only required string as missing", () => {
+    store.setParameterDraft("targetClass", "   ");
+
+    assert.equal(store.parametersReady.value, false);
+    assert.equal(store.parameterIssues.value.targetClass?.kind, "required");
+    assert.equal("targetClass" in store.parameterValues.value, false);
+  });
+
+  it("drops a stale number draft when the parameter becomes a string", async () => {
+    store.setParameterDraft("retries", "1e");
+    assert.equal(store.parameterDrafts.value.retries, "1e");
+
+    transport.schema = {
+      ...SCHEMA,
+      parameters: SCHEMA.parameters.map((entry) =>
+        entry.name === "retries"
+          ? { ...entry, type: "string" as const, hasDefault: false, default: undefined }
+          : entry
+      )
+    };
+    await store.refreshSchema("source");
+
+    assert.equal("retries" in store.parameterDrafts.value, false);
+    assert.equal(store.parameterIssues.value.retries, undefined);
+    assert.equal(store.parameterValuesState.value.retries, "");
+
+    // The control is live again: a string edit is accepted and displayed.
+    store.setParameterDraft("retries", "abc");
+    assert.equal(store.parameterValuesState.value.retries, "abc");
+    assert.equal("retries" in store.parameterDrafts.value, false);
+    assert.equal(store.parameterIssues.value.retries, undefined);
+  });
+
+  it("drops a stale number draft when the parameter becomes a select", async () => {
+    store.setParameterDraft("retries", "1e");
+
+    transport.schema = {
+      ...SCHEMA,
+      parameters: SCHEMA.parameters.map((entry) =>
+        entry.name === "retries"
+          ? {
+              ...entry,
+              type: "select" as const,
+              hasDefault: true,
+              default: "fast",
+              options: ["fast", "safe"]
+            }
+          : entry
+      )
+    };
+    await store.refreshSchema("source");
+
+    assert.equal("retries" in store.parameterDrafts.value, false);
+    assert.equal(store.parameterValuesState.value.retries, "fast");
+
+    store.setParameterDraft("retries", "safe");
+    assert.equal(store.parameterValuesState.value.retries, "safe");
+  });
+
+  it("restores every declared default on reset and forgets the drafts", () => {
+    store.setParameterDraft("retries", "");
+    store.setParameterDraft("mode", "");
+
+    store.resetParameterValues();
+
+    assert.equal(store.parameterValuesState.value.retries, 2);
+    assert.equal(store.parameterValuesState.value.mode, "safe");
+    assert.deepEqual(store.parameterDrafts.value, {});
+  });
+
+  it("drops a draft whose parameter the schema no longer declares", async () => {
+    store.setParameterDraft("retries", "1e");
+
+    transport.schema = {
+      ...SCHEMA,
+      parameters: SCHEMA.parameters.filter((entry) => entry.name !== "retries")
+    };
+    await store.refreshSchema("source");
+
+    assert.deepEqual(store.parameterDrafts.value, {});
+    assert.equal(store.parameterIssues.value.retries, undefined);
+  });
+});

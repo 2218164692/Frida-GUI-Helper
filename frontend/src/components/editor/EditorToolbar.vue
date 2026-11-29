@@ -1,0 +1,143 @@
+<script setup lang="ts">
+/**
+ * Editor toolbar: the document's name, Find, Format, Save, and the `@frida-gui`
+ * status badge.
+ *
+ * The badge is the only place the schema state is summarised outside the
+ * parameter panel: it says whether the script declares parameters, how many, and
+ * whether the last parse failed, and clicking it shows or hides the panel. Find
+ * and Format are intents, because this component must not hold an `EditorView`.
+ */
+
+import { computed } from "vue";
+import { CircleAlert, FileCode2, Loader2, Save, Search, SlidersHorizontal, Wand2 } from "@lucide/vue";
+import { editorScriptName, setEditorName } from "../../stores/editor";
+import {
+  parameterError,
+  parameterSchema,
+  parametersParsing
+} from "../../stores/params";
+import { scriptBusy, saveCurrentScript } from "../../stores/scripts";
+import { toggleParameters, workbenchParametersOpen } from "../../stores/workbench";
+
+const emit = defineEmits<{ find: []; format: [] }>();
+
+const schema = computed(() => parameterSchema.value);
+const parsing = computed(() => parametersParsing.value);
+const error = computed(() => parameterError.value);
+const parametersOpen = computed(() => workbenchParametersOpen.value);
+const parameterCount = computed(() => schema.value?.parameters.length ?? 0);
+
+const badgeTone = computed<"error" | "ready" | "muted">(() => {
+  if (error.value !== null) {
+    return "error";
+  }
+
+  return parameterCount.value > 0 ? "ready" : "muted";
+});
+
+const badgeLabel = computed(() => {
+  if (error.value !== null) {
+    return "@frida-gui error";
+  }
+
+  if (schema.value === null) {
+    return "no @frida-gui";
+  }
+
+  return `${parameterCount.value} @frida-gui`;
+});
+
+const badgeTitle = computed(() => {
+  if (error.value !== null) {
+    return error.value.message;
+  }
+
+  if (schema.value === null) {
+    return "This script declares no parameters";
+  }
+
+  const name = schema.value.name.trim();
+  return `${name === "" ? "@frida-gui parameters" : name} — click to toggle the panel`;
+});
+
+function rename(event: Event): void {
+  setEditorName((event.target as HTMLInputElement).value);
+}
+
+async function save(): Promise<void> {
+  await saveCurrentScript();
+}
+</script>
+
+<template>
+  <div class="flex h-9 shrink-0 items-center gap-1.5 border-b border-border bg-chrome px-2.5">
+    <FileCode2 :size="13" :stroke-width="1.5" class="shrink-0 text-text-muted" />
+
+    <input
+      :value="editorScriptName"
+      aria-label="Script name"
+      spellcheck="false"
+      class="min-w-0 max-w-[16rem] flex-1 rounded bg-transparent px-1 py-0.5 font-mono text-[11.5px] text-text outline-none hover:bg-surface focus:bg-surface"
+      @change="rename"
+    />
+
+    <button
+      type="button"
+      class="flex h-6 shrink-0 items-center gap-1 rounded border px-1.5 text-[10.5px] transition-colors duration-150"
+      :class="{
+        'border-border text-text-muted hover:bg-surface hover:text-text': badgeTone === 'muted',
+        'border-border text-success hover:bg-surface': badgeTone === 'ready',
+        'border-border text-destructive hover:bg-surface': badgeTone === 'error'
+      }"
+      :title="badgeTitle"
+      :aria-pressed="parametersOpen"
+      aria-label="Toggle parameter panel"
+      @click="toggleParameters()"
+    >
+      <Loader2 v-if="parsing" :size="11" :stroke-width="1.5" class="animate-spin" />
+      <CircleAlert v-else-if="badgeTone === 'error'" :size="11" :stroke-width="1.5" />
+      <SlidersHorizontal v-else :size="11" :stroke-width="1.5" />
+      <span class="font-mono">{{ badgeLabel }}</span>
+    </button>
+
+    <span class="flex-1" />
+
+    <button
+      type="button"
+      class="flex h-6 items-center gap-1 rounded px-1.5 text-[11px] text-text-muted transition-colors duration-150 hover:bg-surface hover:text-text"
+      title="Find and replace (Ctrl+F, Ctrl+H)"
+      aria-label="Find and replace"
+      @click="emit('find')"
+    >
+      <Search :size="12" :stroke-width="1.5" />
+      <span>Find</span>
+    </button>
+
+    <button
+      type="button"
+      class="flex h-6 items-center gap-1 rounded px-1.5 text-[11px] text-text-muted transition-colors duration-150 hover:bg-surface hover:text-text"
+      title="Re-indent the document"
+      aria-label="Format document"
+      @click="emit('format')"
+    >
+      <Wand2 :size="12" :stroke-width="1.5" />
+      <span>Format</span>
+    </button>
+
+    <span class="h-4 w-px bg-border" />
+
+    <button
+      type="button"
+      class="flex h-6 items-center gap-1 rounded px-1.5 text-[11px] text-text-muted transition-colors duration-150 hover:bg-surface hover:text-text disabled:text-text-disabled"
+      :disabled="scriptBusy"
+      title="Save this document to the local script library"
+      aria-label="Save local script"
+      @click="save()"
+    >
+      <Loader2 v-if="scriptBusy" :size="12" :stroke-width="1.5" class="animate-spin" />
+      <Save v-else :size="12" :stroke-width="1.5" />
+      <span>Save</span>
+    </button>
+  </div>
+</template>

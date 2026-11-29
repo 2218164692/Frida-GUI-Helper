@@ -4,6 +4,11 @@
  * Loading a script writes the editor document, so the editor, the header, and
  * the parameter rail all see the same source. Saving the current document keeps
  * its id, which makes the next save an upsert rather than a duplicate.
+ *
+ * Every command reports its outcome here, once, into the application log. The
+ * toolbar and the sidebar are two clicks into the same commands, and neither can
+ * be trusted to be on screen when a save fails: reporting in the store is what
+ * keeps a failure from being swallowed by whichever button started it.
  */
 
 import { computed, ref } from "vue";
@@ -23,10 +28,23 @@ import {
   editorSource,
   loadEditorDocument
 } from "./editor";
+import { recordNote } from "./workbench";
 
 const scripts = ref<LocalScript[]>([]);
 const pending = ref(0);
 const lastError = ref<AppError | null>(null);
+
+/** Log source every script command reports under. */
+const LOG_SOURCE = "script";
+
+function report(message: string, level: "info" | "error" = "info"): void {
+  recordNote(message, level, LOG_SOURCE);
+}
+
+/** One failed command, in the words the terminal shows. */
+function reportFailure(action: string): void {
+  report(`script ${action} failed: ${lastError.value?.message ?? "unknown error"}`, "error");
+}
 
 function time(value: string): number {
   const parsed = Date.parse(value);
@@ -82,10 +100,12 @@ function upsert(script: LocalScript): void {
 /** Reloads every saved script. */
 export async function refreshScripts(): Promise<LocalScript[]> {
   const list = await track(scriptLocalList);
-  if (list !== null) {
-    scripts.value = list;
+  if (list === null) {
+    reportFailure("refresh");
+    return scripts.value;
   }
 
+  scripts.value = list;
   return scripts.value;
 }
 
@@ -101,6 +121,7 @@ export function openScript(id: string): LocalScript | null {
     name: script.name,
     id: script.id
   });
+  report(`script loaded · ${script.name}`);
 
   return script;
 }
@@ -119,19 +140,24 @@ export async function saveCurrentScript(): Promise<LocalScript | null> {
 
   const saved = await track(() => scriptLocalSave(request));
   if (saved === null) {
+    reportFailure("save");
     return null;
   }
 
   upsert(saved);
   loadEditorDocument({ source: saved.source, name: saved.name, id: saved.id });
+  report(`script saved · ${saved.name}`);
 
   return saved;
 }
 
 /** Removes one saved script; the editor keeps whatever it already holds. */
 export async function deleteScript(id: string): Promise<boolean> {
+  const name = scripts.value.find((entry) => entry.id === id)?.name ?? id;
+
   await track(() => scriptLocalDelete({ id }));
   if (lastError.value !== null) {
+    reportFailure("delete");
     return false;
   }
 
@@ -143,12 +169,17 @@ export async function deleteScript(id: string): Promise<boolean> {
     detachEditorScript();
   }
 
+  report(`script deleted · ${name}`);
+
   return true;
 }
 
 /** Bumps a script's last-used time after an injection. */
 export async function recordScriptRun(id: string): Promise<void> {
   await track(() => scriptLocalRecordRun({ id }));
+  if (lastError.value !== null) {
+    reportFailure("run marker");
+  }
 }
 
 /** Drops the local list, for a teardown or a transport reset. */

@@ -1095,7 +1095,7 @@ opacity/transform and respects `prefers-reduced-motion`.
 | ------------------- | ------------------------------------------------------------------------------------------------ | --------------------------------------------------------------------------------- | ----------- |
 | **Sidebar**         | `layout/Sidebar`, `layout/SidebarPanel`, `device/DeviceSwitcher`, `profiles/ProfileMenu`, `targets/TargetList`, `scripts/ScriptList` | device selection, root/ABI/server capsules, context tree, toolchain status | 350 each    |
 | **WorkbenchHeader** | `layout/WorkbenchHeader`, `targets/TargetPicker`, `preflight/PreflightDialog`                     | target selector, mode switch, preflight badge, inject/stop/reinject, save profile | 260 each    |
-| **Editor**          | `editor/CodeMirrorEditor`, `editor-extensions`, `params/ParameterBar`                            | CodeMirror instance, find/format, schema refresh, parameter values                | 300 each    |
+| **Editor**          | `editor/EditorSurface`, `editor/EditorToolbar`, `editor/CodeMirrorEditor`, `editor-extensions`, `params/ParameterBar`, `params/ParameterField` | CodeMirror instance, find/format/save, debounced schema refresh, parameter values | 300 each    |
 | **TerminalDrawer**  | `layout/TerminalDrawer`, `terminal/SessionTabs`, `LogStream`, `LogFilterBar`, `ErrorRecoveryBar` | per-session tabs, live logs, filtering, recovery actions, drag height             | 300 each    |
 | **Overlays**        | `common/ModalSurface`, `profiles/SaveProfileDialog`, `command-palette/CommandPalette`, `settings/SettingsDialog`, `codeshare/FingerprintReview` | focus-trapped dialogs, run-profile save, command search, settings, review-before-run | 350 each    |
 
@@ -1120,15 +1120,50 @@ its height in settings and clamps between 160px and 50% of the viewport.
 
 `CodeMirrorEditor.vue` is the only component that constructs an `EditorView`.
 Extensions are assembled in `editor/editor-extensions.ts`: JavaScript language,
-history/keymap, search panel, lint gutter, Frida completion source, and a theme
-built from the semantic tokens (colours as `var(--token)`, theme changes through
-a `Compartment` so CodeMirror's own `dark` facet follows the shell). The editor
-talks to the rest of the app through two props/emits only: `modelValue` in,
-`update:modelValue` out. A `parse-parameters` intent joins them when the
-parameter form lands.
+history/keymap, the search and replace panel (`@codemirror/search`), Frida
+completion (`@codemirror/autocomplete` over the pure catalog in
+`domain/frida-completions.ts`), and a theme built from the semantic tokens
+(colours as `var(--token)`, theme changes through a `Compartment` so
+CodeMirror's own `dark` facet follows the shell). The editor talks to the rest of
+the app through two props/emits — `modelValue` in, `update:modelValue` out — plus
+the `EditorHandle` it `defineExpose`s (`openFind`, `formatDocument`, `focus`) so
+`editor/EditorToolbar` can reach the one instance without hosting a second view.
+`EditorSurface.vue` is the region that composes toolbar, canvas, and parameter
+panel, so `AppShell` stays a shell.
+
+Two editor behaviours are contracts, not taste:
+
+- **Find owns focus.** `openFind` calls `openSearchPanel` and nothing else; the
+  panel focuses and selects its own query field, and pulling focus back into the
+  document would leave the user typing into the code instead of the query.
+- **Completion opens on purpose.** `domain/frida-completions.ts` exposes both
+  `completionsFor` (what fits) and `offeredCompletions` (whether to open). An
+  implicit keystroke only opens for a qualified word or a typed prefix, never
+  inside a comment or string literal, and never with an empty prefix at top
+  level; `Ctrl+Space` (`context.explicit`) still opens everything.
+
 Schema parsing is debounced (300 ms) and performed by `script_parse`, keeping the
-pragma implementation entirely out of the frontend. The editor chunk is lazy
-loaded (`defineAsyncComponent`) so first paint does not pay for it.
+pragma implementation entirely out of the frontend. `params/ParameterBar` owns
+that debounce — it stays mounted while hidden, so an edit refreshes the schema even
+when the form is closed — and renders `string`, `number`, `boolean`, and `select`
+controls from `ParameterSchema`. `domain/param-form.ts` owns the rules: `hasDefault`
+is what separates a declared `false`/`0`/`""` from an omitted default, a
+whitespace-only string is blank exactly as `script_params` treats it, and
+submission carries types rather than strings. The raw text of a number box lives in
+`stores/params.ts` beside the committed value, so a half-typed number cannot make
+`parametersReady` disagree with the inline hint: an unrepresentable number commits a
+blank, which keeps the previous number out of a submission, and readiness counts
+every issue rather than only the missing required ones, so a red optional field
+blocks Inject and the header names that field's reason. A cleared optional field
+stays blank across the 300 ms re-parse instead of snapping back to its default; a
+boolean never keeps a blank (it resolves to its declared default, keeping the switch
+and the renderer in agreement); a parameter whose declared type changes starts again
+from its declared default, value and draft included; Reset restores every declared
+default. The panel is a right rail at ≥1280px and a collapsible top panel below it.
+`domain/frida-completions.ts` also carries the `@frida-gui` pragma snippet and the
+whitespace-only formatter the toolbar's Format action applies as one undoable
+transaction. The editor chunk is lazy loaded (`defineAsyncComponent`) so first paint
+does not pay for it.
 
 ### 7.5 Command palette (Ctrl+K)
 

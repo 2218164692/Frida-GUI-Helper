@@ -28,21 +28,33 @@ function script(id: string, overrides: Partial<LocalScript> = {}): LocalScript {
 const transport = {
   list: async (): Promise<LocalScript[]> => [],
   saves: [] as ScriptSaveRequest[],
+  save: async (request: ScriptSaveRequest): Promise<LocalScript> => {
+    transport.saves.push(request);
+    return script(request.id ?? "created", {
+      name: request.name ?? "",
+      source: request.source ?? "",
+      origin: request.origin ?? "local"
+    });
+  },
   remove: async (_request: { id: string }): Promise<null> => null,
   runs: [] as string[]
 };
 
+/** Application-log lines the store reported, in order. */
+const notes: { message: string; level: string; source: string }[] = [];
+
+mock.module("./workbench.ts", {
+  namedExports: {
+    recordNote: (message: string, level = "info", source = "workbench") => {
+      notes.push({ message, level, source });
+    }
+  }
+});
+
 mock.module("../ipc/client.ts", {
   namedExports: {
     scriptLocalList: () => transport.list(),
-    scriptLocalSave: async (request: ScriptSaveRequest) => {
-      transport.saves.push(request);
-      return script(request.id ?? "created", {
-        name: request.name ?? "",
-        source: request.source ?? "",
-        origin: request.origin ?? "local"
-      });
-    },
+    scriptLocalSave: (request: ScriptSaveRequest) => transport.save(request),
     scriptLocalDelete: (request: { id: string }) => transport.remove(request),
     scriptLocalRecordRun: async (request: { id: string }) => {
       transport.runs.push(request.id);
@@ -57,8 +69,17 @@ const store = await import("./scripts.ts");
 beforeEach(() => {
   transport.list = async () => [];
   transport.saves = [];
+  transport.save = async (request: ScriptSaveRequest) => {
+    transport.saves.push(request);
+    return script(request.id ?? "created", {
+      name: request.name ?? "",
+      source: request.source ?? "",
+      origin: request.origin ?? "local"
+    });
+  };
   transport.remove = async () => null;
   transport.runs = [];
+  notes.length = 0;
   store.clearScripts();
   editor.loadEditorDocument({ source: "current();", name: "current.js", id: null });
 });
@@ -151,5 +172,46 @@ describe("delete and record", () => {
   it("records a run", async () => {
     await store.recordScriptRun("hook");
     assert.deepEqual(transport.runs, ["hook"]);
+  });
+});
+
+describe("outcome reporting", () => {
+  it("reports a successful save once, under the script source", () => {
+    return store.saveCurrentScript().then(() => {
+      assert.deepEqual(notes, [
+        { message: "script saved · current.js", level: "info", source: "script" }
+      ]);
+    });
+  });
+
+  it("reports a failed save at error level instead of swallowing it", async () => {
+    transport.save = async () => {
+      throw new Error("disk is read-only");
+    };
+
+    const saved = await store.saveCurrentScript();
+
+    assert.equal(saved, null);
+    assert.equal(notes.length, 1);
+    assert.equal(notes[0]?.level, "error");
+    assert.match(notes[0]?.message ?? "", /script save failed: disk is read-only/);
+    assert.equal(store.scriptError.value?.message, "disk is read-only");
+  });
+
+  it("reports a delete outcome and a failed refresh", async () => {
+    transport.list = async () => [script("gone", { name: "Gone" })];
+    await store.refreshScripts();
+    await store.deleteScript("gone");
+
+    assert.deepEqual(notes, [{ message: "script deleted · Gone", level: "info", source: "script" }]);
+
+    notes.length = 0;
+    transport.list = async () => {
+      throw new Error("library unreadable");
+    };
+    await store.refreshScripts();
+
+    assert.equal(notes[0]?.level, "error");
+    assert.match(notes[0]?.message ?? "", /script refresh failed/);
   });
 });

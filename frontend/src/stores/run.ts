@@ -18,6 +18,7 @@
 import { computed, ref } from "vue";
 
 import { DEFAULT_SCRIPT } from "../domain/default-script";
+import { parameterProblemMessage } from "../domain/param-form";
 import { normalizeError } from "../lib/errors";
 import type {
   AppError,
@@ -38,6 +39,7 @@ import {
   loadEditorDocument
 } from "./editor";
 import {
+  parameterIssues,
   parameterMissingRequired,
   parameterValues,
   parameterValuesForProfile,
@@ -314,10 +316,12 @@ export async function inject(): Promise<RunOutcome> {
   await refreshSchema(editorSource.value);
 
   if (!parametersReady.value) {
-    const names = parameterMissingRequired.value.map((parameter) => parameter.label);
     return announce({
       status: "unavailable",
-      reason: `Fill in the required parameters: ${names.join(", ")}.`
+      reason: parameterProblemMessage(
+        Object.values(parameterIssues.value),
+        parameterMissingRequired.value
+      )
     });
   }
 

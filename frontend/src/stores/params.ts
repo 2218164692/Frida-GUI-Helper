@@ -1,108 +1,80 @@
 /**
- * Parameter store: the `@frida-gui` schema of the current script and the values
- * the form holds for it.
+ * Parameter store: the `@frida-gui` schema of the current script, the values the
+ * form holds for it, and the raw text a number box is still typing.
  *
  * Parsing belongs to the Rust side (`script_parse`), so this store only debounces
- * the call (docs/ARCHITECTURE.md §7.4), keeps one value per declared parameter,
- * and coerces form input into the type the schema declared. A value that no
- * longer exists in the schema is dropped, never sent: `session_start` validates
- * against the schema, and a stale key would fail the whole run.
+ * the call (docs/ARCHITECTURE.md §7.4) and keeps the answers reactive. The rules
+ * — defaults, reconciliation, coercion, validation, payload typing — live in
+ * `domain/param-form.ts`, which is pure and unit-tested on its own; this file is
+ * the stateful, debounced wrapper around them.
+ *
+ * The raw draft of a number field lives here too, not in the component: it is the
+ * one piece of form state that can disagree with the committed value, and two
+ * copies would let `parametersReady` say "go" while the box shows an error. A
+ * draft that cannot be represented commits a blank, so no stale number can reach
+ * `session_start`.
  */
 
 import { computed, ref } from "vue";
 
 import { scriptParse } from "../ipc/client";
 import { normalizeError } from "../lib/errors";
-import type {
-  AppError,
-  ParameterSchema,
-  ScriptParameter,
-  ScriptParseRequest
-} from "../ipc/types";
+import type { AppError, ParameterSchema, ScriptParseRequest } from "../ipc/types";
+import {
+  applyStoredParameterValues,
+  coerceParameterValue,
+  defaultParameterValues,
+  initialParameterValue,
+  missingRequiredParameters,
+  profileParameterValues,
+  reconcileParameterValues,
+  resolveParameterIssue,
+  retypedParameters,
+  submittedParameterValues,
+  valueFromDraft,
+  type ParameterIssue,
+  type ParameterValues
+} from "../domain/param-form";
 
 /** The schema re-parse waits for the user to stop typing. */
 export const PARAMETER_PARSE_DELAY_MS = 300;
 
 const schema = ref<ParameterSchema | null>(null);
-const values = ref<Record<string, unknown>>({});
+const values = ref<ParameterValues>({});
+/** Raw text of the number box being edited, keyed by parameter name. */
+const drafts = ref<Record<string, string>>({});
 const parsing = ref(false);
 const lastError = ref<AppError | null>(null);
 
 let timer: ReturnType<typeof setTimeout> | null = null;
 let ticket = 0;
 
-/** A finite number, so `NaN` and `Infinity` never reach the renderer. */
-function finiteNumber(value: unknown): number | undefined {
-  if (typeof value === "number") {
-    return Number.isFinite(value) ? value : undefined;
-  }
-
-  if (typeof value === "string" && value.trim() !== "") {
-    const parsed = Number(value);
-    return Number.isFinite(parsed) ? parsed : undefined;
-  }
-
-  return undefined;
-}
-
 /**
- * Coerces one value into the declared type.
+ * Drops drafts the schema no longer justifies.
  *
- * Returns `undefined` when the value cannot be represented, which the caller
- * turns into the parameter's default — never into a silently mangled string.
+ * A draft only exists for a number box, and it is only valid while the parameter
+ * is still a number: when a live `@frida-gui` edit turns `maxHits` into a string
+ * or a select, the stale text would otherwise be shown for a control that no
+ * longer accepts it, and the field would look frozen.
  */
-function coerce(parameter: ScriptParameter, value: unknown): unknown {
-  switch (parameter.type) {
-    case "number":
-      return finiteNumber(value);
-    case "boolean":
-      if (typeof value === "boolean") {
-        return value;
-      }
-      if (value === "true") {
-        return true;
-      }
-      if (value === "false") {
-        return false;
-      }
-      return undefined;
-    case "select": {
-      if (typeof value !== "string") {
-        return undefined;
-      }
-      return (parameter.options ?? []).includes(value) ? value : undefined;
-    }
-    default:
-      if (value === undefined || value === null) {
-        return undefined;
-      }
-      return typeof value === "string" ? value : String(value);
-  }
-}
-
-/** The value a parameter starts at when nothing better is known. */
-function initialValue(parameter: ScriptParameter): unknown {
-  if (parameter.hasDefault) {
-    const declared = coerce(parameter, parameter.default);
-    if (declared !== undefined) {
-      return declared;
-    }
-  }
-
-  return parameter.type === "boolean" ? false : "";
-}
-
-/** Rebuilds the value map for a schema, keeping values whose names survived. */
-function merge(next: ParameterSchema | null, previous: Record<string, unknown>): Record<string, unknown> {
-  const merged: Record<string, unknown> = {};
+function pruneDrafts(
+  next: ParameterSchema | null,
+  previous: Record<string, string>
+): Record<string, string> {
+  const pruned: Record<string, string> = {};
 
   for (const parameter of next?.parameters ?? []) {
-    const coerced = coerce(parameter, previous[parameter.name]);
-    merged[parameter.name] =
-      coerced === undefined ? initialValue(parameter) : coerced;
+    if (parameter.type !== "number") {
+      continue;
+    }
+
+    const draft = previous[parameter.name];
+    if (draft !== undefined) {
+      pruned[parameter.name] = draft;
+    }
   }
 
-  return merged;
+  return pruned;
 }
 
 /** Parses the script and stores the schema plus its initial values. */
@@ -123,8 +95,16 @@ export async function refreshSchema(source: string): Promise<ParameterSchema | n
       return schema.value;
     }
 
+    // A parameter whose type changed keeps neither its old value nor its old
+    // draft: both were meaningful for the previous declaration only.
+    const retained = { ...values.value };
+    for (const name of retypedParameters(schema.value, next)) {
+      delete retained[name];
+    }
+
     schema.value = next;
-    values.value = merge(next, values.value);
+    values.value = reconcileParameterValues(next, retained);
+    drafts.value = pruneDrafts(next, drafts.value);
     lastError.value = null;
 
     return next;
@@ -159,18 +139,61 @@ export function scheduleSchemaRefresh(
   }, delayMs);
 }
 
-/** Records one form edit; an unrepresentable value falls back to the default. */
+/**
+ * Records one raw edit from a text, number, or select control.
+ *
+ * The committed value is always recomputed, so a cleared or unrepresentable box
+ * commits a blank instead of leaving the previous value behind — that is what
+ * keeps `parametersReady` honest while the user edits.
+ */
+export function setParameterDraft(name: string, text: string): void {
+  const parameter = schema.value?.parameters.find((entry) => entry.name === name);
+  if (parameter === undefined) {
+    return;
+  }
+
+  values.value = { ...values.value, [name]: valueFromDraft(parameter, text) };
+
+  // Only a number box can hold text its declaration cannot represent; a string or
+  // select commits exactly what it shows, so it needs no second copy. A draft left
+  // over from an earlier number declaration is dropped here too, so the control
+  // shows what it now holds instead of the text the type no longer accepts.
+  if (parameter.type === "number") {
+    drafts.value = { ...drafts.value, [name]: text };
+    return;
+  }
+
+  if (drafts.value[name] !== undefined) {
+    const next = { ...drafts.value };
+    delete next[name];
+    drafts.value = next;
+  }
+}
+
+/** Records one typed edit, for a toggle or a value from outside the form. */
 export function setParameterValue(name: string, value: unknown): void {
   const parameter = schema.value?.parameters.find((entry) => entry.name === name);
   if (parameter === undefined) {
     return;
   }
 
-  const coerced = coerce(parameter, value);
+  const coerced = coerceParameterValue(parameter, value);
   values.value = {
     ...values.value,
-    [name]: coerced === undefined ? initialValue(parameter) : coerced
+    [name]: coerced === undefined ? initialParameterValue(parameter) : coerced
   };
+
+  if (drafts.value[name] !== undefined) {
+    const next = { ...drafts.value };
+    delete next[name];
+    drafts.value = next;
+  }
+}
+
+/** Restores every declared default, which is the form's "reset" action. */
+export function resetParameterValues(): void {
+  drafts.value = {};
+  values.value = defaultParameterValues(schema.value);
 }
 
 /**
@@ -178,18 +201,11 @@ export function setParameterValue(name: string, value: unknown): void {
  *
  * A profile keeps strings because `profiles.json` does; the schema is what turns
  * them back into numbers and booleans. Before the first parse the raw strings
- * are held as-is, and `merge` coerces them once the schema arrives.
+ * are held as-is, and reconciliation coerces them once the schema arrives.
  */
 export function applyStoredValues(stored: Record<string, string>): void {
-  const next = { ...values.value };
-
-  for (const [name, value] of Object.entries(stored)) {
-    const parameter = schema.value?.parameters.find((entry) => entry.name === name);
-    const coerced = parameter === undefined ? value : coerce(parameter, value);
-    next[name] = coerced === undefined ? value : coerced;
-  }
-
-  values.value = next;
+  drafts.value = {};
+  values.value = applyStoredParameterValues(schema.value, values.value, stored);
 }
 
 /** Forgets the schema and every value, for a new document. */
@@ -202,53 +218,60 @@ export function resetParameters(): void {
   ticket += 1;
   schema.value = null;
   values.value = {};
+  drafts.value = {};
   parsing.value = false;
   lastError.value = null;
 }
 
 /** Required parameters that still have no usable value. */
-const missingRequired = computed<ScriptParameter[]>(() =>
-  (schema.value?.parameters ?? []).filter((parameter) => {
-    if (!parameter.required) {
-      return false;
-    }
-
-    const value = values.value[parameter.name];
-    return value === undefined || value === "" || (typeof value === "number" && Number.isNaN(value));
-  })
+const missingRequired = computed(() =>
+  missingRequiredParameters(schema.value, values.value)
 );
 
-/** What `session_start` receives: only declared parameters with a value. */
-const submittedValues = computed<Record<string, unknown>>(() => {
-  const submitted: Record<string, unknown> = {};
+/** One issue per unhappy control, keyed by parameter name. */
+const issues = computed<Record<string, ParameterIssue>>(() => {
+  const found: Record<string, ParameterIssue> = {};
 
   for (const parameter of schema.value?.parameters ?? []) {
-    const value = values.value[parameter.name];
-    if (value === undefined || value === "") {
-      continue;
+    const issue = resolveParameterIssue(
+      parameter,
+      values.value[parameter.name],
+      drafts.value[parameter.name]
+    );
+
+    if (issue !== null) {
+      found[parameter.name] = issue;
     }
-    submitted[parameter.name] = value;
   }
 
-  return submitted;
+  return found;
 });
+
+/**
+ * Readiness for `Inject`: no missing required value and no invalid value.
+ *
+ * Every issue counts, not only the required ones. An optional number whose box
+ * holds `1e` shows a red inline hint; letting the run proceed would drop the value
+ * silently and let the script fall back to its own default, which is the opposite
+ * of what the form is telling the user.
+ */
+const ready = computed(() => Object.keys(issues.value).length === 0);
+
+/** What `session_start` receives: only declared parameters with a value. */
+const submitted = computed(() =>
+  submittedParameterValues(schema.value, values.value)
+);
 
 /** What a profile stores: the same values, as the strings the file keeps. */
-const profileValues = computed<Record<string, string>>(() => {
-  const stored: Record<string, string> = {};
-
-  for (const [name, value] of Object.entries(submittedValues.value)) {
-    stored[name] = String(value);
-  }
-
-  return stored;
-});
+const profileValues = computed(() => profileParameterValues(submitted.value));
 
 export const parameterSchema = computed(() => schema.value);
 export const parameterValuesState = computed(() => values.value);
+export const parameterDrafts = computed(() => drafts.value);
 export const parameterMissingRequired = missingRequired;
-export const parameterValues = submittedValues;
+export const parameterIssues = issues;
+export const parameterValues = submitted;
 export const parameterValuesForProfile = profileValues;
-export const parametersReady = computed(() => missingRequired.value.length === 0);
+export const parametersReady = ready;
 export const parametersParsing = computed(() => parsing.value);
 export const parameterError = computed(() => lastError.value);

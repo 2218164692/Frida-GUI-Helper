@@ -1,47 +1,86 @@
 <script setup lang="ts">
 /**
- * Parameter rail: a form generated from the script's `@frida-gui` schema.
+ * `@frida-gui` parameter panel: the form the script's schema declares.
  *
- * The schema is parsed by the backend and debounced by the parameter store; this
- * component renders one control per declared parameter and writes every edit
- * back to that store. Values are typed there, so a number field submits a number,
- * not a string the renderer would refuse.
+ * The panel is always mounted (only its visibility follows `open`) because it owns
+ * the debounced `script_parse` refresh: an edit in the editor schedules a parse
+ * 300 ms after the last keystroke whether or not the form is on screen, so the
+ * toolbar badge and the next injection see the same schema.
+ *
+ * Every piece of form state — the committed value and the raw text a number box is
+ * typing — lives in `stores/params.ts`, so the panel cannot disagree with
+ * `parametersReady`. Placement is CSS-only: a right rail at ≥1280px, a
+ * collapsible top panel below that (docs/ARCHITECTURE.md §7.3).
  */
 
-import { computed } from "vue";
-import { Loader2, RefreshCw, SlidersHorizontal } from "@lucide/vue";
+import { computed, watch } from "vue";
+import { Loader2, RefreshCw, RotateCcw, SlidersHorizontal, X } from "@lucide/vue";
+import ParameterField from "./ParameterField.vue";
 import type { ScriptParameter } from "../../ipc/types";
 import { editorSource } from "../../stores/editor";
 import {
+  parameterDrafts,
   parameterError,
-  parameterMissingRequired,
+  parameterIssues,
   parameterSchema,
   parameterValuesState,
   parametersParsing,
   refreshSchema,
+  resetParameterValues,
+  scheduleSchemaRefresh,
+  setParameterDraft,
   setParameterValue
 } from "../../stores/params";
+import { toggleParameters } from "../../stores/workbench";
+
+const props = defineProps<{ open: boolean }>();
 
 const schema = computed(() => parameterSchema.value);
 const parsing = computed(() => parametersParsing.value);
-const missing = computed(() => parameterMissingRequired.value);
+const issues = computed(() => parameterIssues.value);
 const error = computed(() => parameterError.value);
 
-function valueOf(parameter: ScriptParameter): unknown {
-  return parameterValuesState.value[parameter.name];
+/** The schema refresh is debounced here, so the panel is the only owner. */
+watch(
+  editorSource,
+  (source) => {
+    scheduleSchemaRefresh(source);
+  },
+  { immediate: true }
+);
+
+const missing = computed(() =>
+  Object.values(issues.value).filter((issue) => issue.kind === "required")
+);
+
+/**
+ * The hint a control shows.
+ *
+ * A required parameter is already named by the "Fill in" summary, so it does not
+ * repeat under the field; a bad number or an undeclared option points at its own
+ * control, which the summary cannot.
+ */
+function fieldIssue(parameter: ScriptParameter) {
+  const issue = issues.value[parameter.name];
+  return issue !== undefined && issue.kind !== "required" ? issue : null;
 }
 
-function textValue(parameter: ScriptParameter): string {
-  const value = valueOf(parameter);
+function textOf(parameter: ScriptParameter): string {
+  const draft = parameterDrafts.value[parameter.name];
+  if (draft !== undefined) {
+    return draft;
+  }
+
+  const value = parameterValuesState.value[parameter.name];
   return typeof value === "string" || typeof value === "number" ? String(value) : "";
 }
 
 function isOn(parameter: ScriptParameter): boolean {
-  return valueOf(parameter) === true;
+  return parameterValuesState.value[parameter.name] === true;
 }
 
-function onText(parameter: ScriptParameter, event: Event): void {
-  setParameterValue(parameter.name, (event.target as HTMLInputElement).value);
+function onText(parameter: ScriptParameter, text: string): void {
+  setParameterDraft(parameter.name, text);
 }
 
 function onToggle(parameter: ScriptParameter): void {
@@ -54,19 +93,30 @@ function refresh(): void {
 </script>
 
 <template>
-  <aside
-    class="flex h-full w-[300px] shrink-0 flex-col border-l border-border bg-chrome max-lg:absolute max-lg:inset-y-0 max-lg:right-0 max-lg:z-20 max-lg:w-[280px]"
-    aria-label="Script parameters"
-  >
-    <div class="flex h-9 shrink-0 items-center gap-1.5 border-b border-border px-2.5">
+  <aside v-show="props.open" class="param-panel" aria-label="Script parameters">
+    <div class="panel-header">
       <SlidersHorizontal :size="13" :stroke-width="1.5" class="shrink-0 text-text-muted" />
-      <p class="min-w-0 flex-1 truncate text-[11.5px] font-medium">Parameters</p>
+      <p class="min-w-0 flex-1 truncate text-[11.5px] font-medium">
+        {{ schema === null ? "Parameters" : schema.name.trim() || "Parameters" }}
+      </p>
       <span v-if="schema !== null" class="shrink-0 font-mono text-[10px] text-text-muted">
         {{ schema.parameters.length }}
       </span>
+
       <button
         type="button"
-        class="flex h-6 w-6 items-center justify-center rounded text-text-muted transition-colors duration-150 hover:bg-surface hover:text-text disabled:text-text-disabled"
+        class="panel-icon"
+        :disabled="schema === null || parsing"
+        title="Reset every field to its declared default"
+        aria-label="Reset parameters to defaults"
+        @click="resetParameterValues()"
+      >
+        <RotateCcw :size="12" :stroke-width="1.5" />
+      </button>
+
+      <button
+        type="button"
+        class="panel-icon"
         :disabled="parsing"
         title="Re-parse @frida-gui metadata"
         aria-label="Re-parse parameters"
@@ -74,6 +124,16 @@ function refresh(): void {
       >
         <Loader2 v-if="parsing" :size="12" :stroke-width="1.5" class="animate-spin" />
         <RefreshCw v-else :size="12" :stroke-width="1.5" />
+      </button>
+
+      <button
+        type="button"
+        class="panel-icon"
+        title="Hide parameters"
+        aria-label="Hide parameters"
+        @click="toggleParameters(false)"
+      >
+        <X :size="12" :stroke-width="1.5" />
       </button>
     </div>
 
@@ -83,89 +143,20 @@ function refresh(): void {
       </p>
 
       <div v-else-if="schema !== null" class="space-y-2.5">
-        <div v-if="schema.name !== '' || schema.description !== ''">
-          <p class="truncate text-[11.5px] font-medium">{{ schema.name || "Script parameters" }}</p>
-          <p v-if="schema.description !== ''" class="text-[10.5px] text-text-muted">
-            {{ schema.description }}
-          </p>
-        </div>
+        <p v-if="schema.description !== ''" class="text-[10.5px] leading-snug text-text-muted">
+          {{ schema.description }}
+        </p>
 
-        <label
+        <ParameterField
           v-for="parameter in schema.parameters"
           :key="parameter.name"
-          class="block"
-        >
-          <span class="flex items-baseline gap-1">
-            <span class="min-w-0 flex-1 truncate text-[11px]">{{ parameter.label }}</span>
-            <span v-if="parameter.required" class="shrink-0 font-mono text-[9.5px] text-warning">
-              required
-            </span>
-          </span>
-          <span
-            v-if="parameter.description !== undefined && parameter.description !== ''"
-            class="mb-1 block text-[10px] leading-snug text-text-muted"
-          >
-            {{ parameter.description }}
-          </span>
-
-          <input
-            v-if="parameter.type === 'string'"
-            type="text"
-            :value="textValue(parameter)"
-            :placeholder="parameter.placeholder ?? ''"
-            :aria-label="parameter.label"
-            class="w-full rounded border border-border bg-surface px-1.5 py-1 font-mono text-[11px] outline-none placeholder:text-text-muted"
-            @input="onText(parameter, $event)"
-          />
-
-          <input
-            v-else-if="parameter.type === 'number'"
-            type="number"
-            :value="textValue(parameter)"
-            :placeholder="parameter.placeholder ?? ''"
-            :aria-label="parameter.label"
-            class="w-full rounded border border-border bg-surface px-1.5 py-1 font-mono text-[11px] outline-none placeholder:text-text-muted"
-            @input="onText(parameter, $event)"
-          />
-
-          <select
-            v-else-if="parameter.type === 'select'"
-            :value="textValue(parameter)"
-            :aria-label="parameter.label"
-            class="w-full rounded border border-border bg-surface px-1.5 py-1 font-mono text-[11px] outline-none"
-            @change="onText(parameter, $event)"
-          >
-            <option v-if="!parameter.required" value="">—</option>
-            <option
-              v-for="option in parameter.options ?? []"
-              :key="option"
-              :value="option"
-            >
-              {{ option }}
-            </option>
-          </select>
-
-          <button
-            v-else
-            type="button"
-            role="switch"
-            :aria-checked="isOn(parameter)"
-            :aria-label="parameter.label"
-            class="flex w-full items-center justify-between rounded border border-border px-1.5 py-1 text-[11px] transition-colors duration-150 hover:bg-surface"
-            @click="onToggle(parameter)"
-          >
-            <span class="font-mono text-text-muted">{{ isOn(parameter) ? "true" : "false" }}</span>
-            <span
-              class="flex h-3.5 w-6 items-center rounded-full border border-border px-0.5"
-              :class="isOn(parameter) ? 'justify-end bg-accent' : 'justify-start bg-surface'"
-            >
-              <span
-                class="h-2.5 w-2.5 rounded-full"
-                :class="isOn(parameter) ? 'bg-accent-foreground' : 'bg-text-muted'"
-              />
-            </span>
-          </button>
-        </label>
+          :parameter="parameter"
+          :text="textOf(parameter)"
+          :on="isOn(parameter)"
+          :issue="fieldIssue(parameter)"
+          @text="onText(parameter, $event)"
+          @toggle="onToggle(parameter)"
+        />
       </div>
 
       <p v-if="parsing" class="mt-2 flex items-center gap-1.5 text-[10.5px] text-text-muted">
@@ -177,7 +168,7 @@ function refresh(): void {
         v-if="missing.length > 0"
         class="mt-2 rounded border border-border bg-warning-surface px-1.5 py-1 text-[10.5px] text-warning"
       >
-        Fill in: {{ missing.map((parameter) => parameter.label).join(", ") }}
+        Fill in: {{ missing.map((issue) => issue.message.replace(" is required", "")).join(", ") }}
       </p>
 
       <p
@@ -189,3 +180,66 @@ function refresh(): void {
     </div>
   </aside>
 </template>
+
+<style scoped>
+/*
+ * Placement lives here so the editor container only has to lay out two boxes:
+ * a top panel below 1280px, a right rail above it. Colours stay in tokens.
+ */
+.param-panel {
+  display: flex;
+  flex-direction: column;
+  flex: 0 0 auto;
+  min-height: 0;
+  max-height: 40vh;
+  border-bottom: 1px solid var(--border);
+  background: var(--chrome);
+}
+
+@media (min-width: 1280px) {
+  .param-panel {
+    width: 300px;
+    max-height: none;
+    height: 100%;
+    border-bottom: none;
+    border-left: 1px solid var(--border);
+  }
+}
+
+@media (max-width: 1279.98px) {
+  /* Below the rail breakpoint the panel is the collapsible top panel. */
+  .param-panel {
+    order: -1;
+  }
+}
+
+.panel-header {
+  display: flex;
+  flex-shrink: 0;
+  align-items: center;
+  gap: 0.375rem;
+  height: 2.25rem;
+  padding: 0 0.375rem 0 0.625rem;
+  border-bottom: 1px solid var(--border);
+}
+
+.panel-icon {
+  display: flex;
+  align-items: center;
+  justify-content: center;
+  width: 1.5rem;
+  height: 1.5rem;
+  border-radius: 0.25rem;
+  color: var(--text-muted);
+  transition: color 150ms ease, background-color 150ms ease;
+}
+
+.panel-icon:hover:not(:disabled) {
+  background: var(--surface);
+  color: var(--text);
+}
+
+.panel-icon:disabled {
+  color: var(--text-disabled);
+}
+</style>

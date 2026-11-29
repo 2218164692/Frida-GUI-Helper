@@ -4,7 +4,9 @@
  * document, or delete one.
  *
  * The list is the library; the editor document is the single copy of the source,
- * so opening a script and then saving it updates the same record.
+ * so opening a script and then saving it updates the same record. Every command
+ * reports its own outcome into the application log (`stores/scripts.ts`), so this
+ * component and the editor toolbar cannot disagree about feedback.
  */
 
 import { onMounted } from "vue";
@@ -19,29 +21,18 @@ import {
   scriptError,
   scriptListState
 } from "../../stores/scripts";
-import { recordNote } from "../../stores/workbench";
 import type { LocalScript } from "../../ipc/types";
 
 function open(script: LocalScript): void {
-  if (openScript(script.id) !== null) {
-    recordNote(`script loaded · ${script.name}`, "info", "script");
-  }
+  openScript(script.id);
 }
 
 async function save(): Promise<void> {
-  const saved = await saveCurrentScript();
-  if (saved !== null) {
-    recordNote(`script saved · ${saved.name}`, "info", "script");
-  }
+  await saveCurrentScript();
 }
 
 async function remove(script: LocalScript): Promise<void> {
-  const removed = await deleteScript(script.id);
-  recordNote(
-    removed ? `script deleted · ${script.name}` : "the script could not be deleted",
-    removed ? "info" : "error",
-    "script"
-  );
+  await deleteScript(script.id);
 }
 
 onMounted(() => {

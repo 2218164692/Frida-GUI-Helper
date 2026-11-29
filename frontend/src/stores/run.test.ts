@@ -350,6 +350,59 @@ describe("inject", () => {
     assert.equal(transport.starts.length, 0);
   });
 
+  it("refuses while an optional number draft is not a number, naming the reason", async () => {
+    transport.schema = {
+      name: "Demo",
+      description: "",
+      parameters: [
+        {
+          name: "maxHits",
+          label: "Max hits",
+          description: "",
+          placeholder: "",
+          type: "number",
+          required: false,
+          hasDefault: true,
+          default: 16
+        }
+      ]
+    };
+    await params.refreshSchema("source");
+    params.setParameterDraft("maxHits", "1e");
+
+    const outcome = await run.inject();
+
+    assert.equal(outcome.status, "unavailable");
+    assert.equal(transport.starts.length, 0);
+    assert.match(workbench.workbenchLines.value.at(-1)?.message ?? "", /Max hits must be a number/);
+  });
+
+  it("starts after the user clears an optional number, submitting no value for it", async () => {
+    transport.schema = {
+      name: "Demo",
+      description: "",
+      parameters: [
+        {
+          name: "maxHits",
+          label: "Max hits",
+          description: "",
+          placeholder: "",
+          type: "number",
+          required: false,
+          hasDefault: true,
+          default: 16
+        }
+      ]
+    };
+    await params.refreshSchema("source");
+    params.setParameterDraft("maxHits", "");
+
+    const outcome = await run.inject();
+
+    assert.equal(outcome.status, "started");
+    assert.equal("maxHits" in (transport.starts[0]?.values ?? {}), false);
+  });
+
   it("reports a failed start without claiming a session", async () => {
     transport.startFails = true;
 
