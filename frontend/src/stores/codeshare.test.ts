@@ -454,6 +454,30 @@ describe("inspecting a project", () => {
     assert.equal(store.codeshareProjectError.value, null);
     assert.equal(store.codeshareProject.value?.reference, "new/row");
   });
+
+  it("clears the spinner when an invalid reference aborts a fetch in flight", async () => {
+    const slow = deferred<SharedProject>();
+    transport.project = () => slow.promise;
+
+    const pending = store.inspectProject("owner/slug");
+    // The spinner only exists because the fetch above is still unanswered.
+    assert.equal(store.codeshareBusy.value, true);
+
+    // A refused reference bumps the generation, so the pending fetch's `finally`
+    // can no longer own the spinner: this early return has to clear it itself.
+    assert.equal(await store.inspectProject("not-a-reference"), null);
+    assert.equal(store.codeshareProjectError.value?.code, "params_invalid");
+    assert.equal(store.codeshareLoadingProject.value, false);
+    assert.equal(store.codeshareBusy.value, false);
+
+    slow.resolve(shared({ reference: "owner/slug" }));
+
+    // The aborted fetch answers into a review the user already left.
+    assert.equal(await pending, null);
+    assert.equal(store.codeshareProject.value, null);
+    assert.equal(store.codeshareLoadingProject.value, false);
+    assert.equal(store.codeshareBusy.value, false);
+  });
 });
 
 /* -------------------------------------------------------------------------- */

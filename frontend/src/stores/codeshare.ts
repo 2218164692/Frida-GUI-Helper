@@ -235,13 +235,19 @@ type ProjectAttempt =
  *
  * Nothing is loaded into the editor here: a fetch is a read, and the review panel
  * is what the fetched source renders in until the user trusts it. The reference
- * is normalised before it is sent, so a pasted URL costs no round trip.
+ * is normalised before it is sent, so a pasted URL costs no round trip. A refused
+ * reference still clears the spinner, because its generation bump disowns the
+ * fetch in flight and that fetch's `finally` may no longer clear it.
  */
 async function runInspect(reference: string): Promise<ProjectAttempt> {
   const generation = (projectGeneration += 1);
   const normalized = normalizeReference(reference);
 
   if (normalized === null) {
+    // The bump above disowns any fetch still in flight, and its `finally` will
+    // no longer clear the spinner on its way out — this early return owns it now.
+    loadingProject.value = false;
+
     const failure = invalidReference(reference);
     projectError.value = failure;
     report(`project not fetched — ${describe(failure)}`, "error");

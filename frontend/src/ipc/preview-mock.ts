@@ -480,7 +480,8 @@ const RESPONDERS: Record<CommandName, Responder> = {
       ? PARAMETER_SCHEMA
       : null,
   script_hub_list: () => SCRIPT_TEMPLATES,
-  script_local_list: () => [LOCAL_SCRIPT],  script_local_save: (request) => savedScript(request as ScriptSaveRequest),
+  script_local_list: () => [LOCAL_SCRIPT],
+  script_local_save: (request) => savedScript(request as ScriptSaveRequest),
   script_local_delete: () => null,
   script_local_record_run: () => null,
   script_import: (request): ImportedScript => ({

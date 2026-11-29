@@ -27,6 +27,7 @@ import {
   codeshareProject,
   codeshareProjectError,
   codeshareProjectNotice,
+  codeshareQuery,
   codeshareResults,
   codeshareSearchError,
   codeshareSearching,
@@ -124,18 +125,28 @@ async function adopt(mode: "load" | "save"): Promise<void> {
   }
 }
 
+// The store owns the query the list was fetched with; the field is only a draft
+// over it. Mirroring it back keeps the box honest whenever the query changes
+// without the field: `backToResults()` resets it, the backend truncates a long
+// term, and a reopened dialog reuses the page it last listed.
+watch(codeshareQuery, (query) => {
+  draft.value = query;
+});
+
 // A fresh open starts from the directory, never from a source reviewed last
 // time; the store drops the project on close, so this only resets the fields.
 watch(
   () => props.open,
   (open) => {
     if (open) {
+      draft.value = codeshareQuery.value;
+
       return;
     }
 
     reference.value = "";
-    draft.value = "";
-  }
+  },
+  { immediate: true }
 );
 </script>
 
