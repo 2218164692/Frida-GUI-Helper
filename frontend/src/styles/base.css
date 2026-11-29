@@ -15,12 +15,17 @@
   --color-chrome: var(--chrome);
   --color-surface: var(--surface);
   --color-surface-raised: var(--surface-raised);
+  --color-surface-hover: var(--surface-hover);
+  --color-surface-active: var(--surface-active);
+  --color-overlay-scrim: var(--overlay-scrim);
   --color-border: var(--border);
   --color-text: var(--text);
   --color-text-muted: var(--text-muted);
+  --color-text-disabled: var(--text-disabled);
   --color-accent: var(--accent);
   --color-accent-foreground: var(--accent-foreground);
   --color-accent-surface: var(--accent-surface);
+  --color-focus-ring: var(--focus-ring);
   --color-destructive: var(--destructive);
   --color-destructive-surface: var(--destructive-surface);
   --color-warning: var(--warning);
@@ -28,6 +33,8 @@
   --color-success: var(--success);
   --color-success-surface: var(--success-surface);
   --color-code-background: var(--code-background);
+  --color-code-gutter: var(--code-gutter);
+  --color-code-active-line: var(--code-active-line);
   --color-terminal-background: var(--terminal-background);
 
   /*
@@ -87,7 +94,7 @@
   }
 
   :focus-visible {
-    outline: 2px solid var(--accent);
+    outline: 2px solid var(--focus-ring);
     outline-offset: 1px;
   }
 

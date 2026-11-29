@@ -7,7 +7,7 @@
 
 import { computed, ref } from "vue";
 import { ChevronDown, Command, PanelBottom, Play, ShieldCheck, Target } from "@lucide/vue";
-import { sectionLabel, type SectionId } from "./sections";
+import { sectionLabel, type SectionId } from "../../domain/sections";
 
 const props = defineProps<{
   section: SectionId;

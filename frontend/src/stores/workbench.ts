@@ -1,0 +1,275 @@
+/**
+ * Workbench store: the shell's identity, its layout state, and the one event
+ * subscription the window opens.
+ *
+ * This is where the transport becomes visible to the UI. `initWorkbench()` reads
+ * `get_app_info`, subscribes to the four events once (docs/ARCHITECTURE.md §6.4),
+ * and fans them out: application lines stay here for the terminal, session
+ * events go to the session store. Components never subscribe and never invoke.
+ *
+ * Layout state lives here too — the selected section, both collapse flags, and
+ * the command palette — because it is window state, not component state, and
+ * losing it on a remount would be a visible regression.
+ */
+
+import { computed, ref } from "vue";
+
+import { getAppInfo, isPreviewMode, subscribeAppEvents } from "../ipc/client";
+import type { Unsubscribe } from "../lib/tauri-api";
+import { normalizeError } from "../lib/errors";
+import type {
+  AppError,
+  AppInfoHandshake,
+  AppLogEvent,
+  DiagnosticFinding,
+  LogLevel,
+  RuntimeProgressEvent
+} from "../ipc/types";
+import { SIDEBAR_SECTIONS, sectionLabel, type SectionId } from "../domain/sections";
+import { appendSessionLog, applySessionUpdated } from "./sessions";
+
+/** Terminal retention in the UI; the backend keeps more. */
+export const MAX_WORKBENCH_LINES = 500;
+
+/** One application, ADB, or CLI line as the terminal renders it. */
+export interface WorkbenchLine {
+  id: string;
+  at: string;
+  level: LogLevel;
+  source: string;
+  message: string;
+  finding?: DiagnosticFinding;
+}
+
+const handshake = ref<AppInfoHandshake | null>(null);
+const bootError = ref<AppError | null>(null);
+const activeSection = ref<SectionId>(SIDEBAR_SECTIONS[1]?.id ?? "targets");
+const sidebarCollapsed = ref(false);
+const terminalCollapsed = ref(false);
+const paletteOpen = ref(false);
+const lines = ref<WorkbenchLine[]>([]);
+const lastFinding = ref<DiagnosticFinding | null>(null);
+
+let lineSequence = 0;
+let unsubscribe: Unsubscribe | null = null;
+let subscribing: Promise<void> | null = null;
+let stopRequested = false;
+let booted = false;
+
+const transport = computed<"tauri" | "preview" | "pending">(() =>
+  handshake.value === null ? "pending" : handshake.value.origin
+);
+
+const section = computed(() => sectionLabel(activeSection.value));
+
+/** Preview mode is decided by the transport, not by a failed call. */
+const preview = computed(() => isPreviewMode());
+
+function nowIso(): string {
+  return new Date().toISOString();
+}
+
+/** Appends one line, keeping the buffer bounded. */
+function recordLine(
+  level: LogLevel,
+  source: string,
+  message: string,
+  at = nowIso(),
+  finding?: DiagnosticFinding
+): void {
+  lineSequence += 1;
+  const line: WorkbenchLine = {
+    id: `line-${lineSequence}`,
+    at,
+    level,
+    source,
+    message,
+    ...(finding === undefined ? {} : { finding })
+  };
+
+  const next = [...lines.value, line];
+  lines.value =
+    next.length > MAX_WORKBENCH_LINES ? next.slice(next.length - MAX_WORKBENCH_LINES) : next;
+
+  if (finding !== undefined) {
+    lastFinding.value = finding;
+  }
+}
+
+/** Records one line from outside the store — a store action or a test. */
+export function recordNote(message: string, level: LogLevel = "info", source = "workbench"): void {
+  recordLine(level, source, message);
+}
+
+function progressMessage(event: RuntimeProgressEvent): string {
+  const target = event.asset ?? event.abi ?? "";
+  const version = event.version === undefined ? "" : ` ${event.version}`;
+  const percent = event.percent === undefined ? "" : ` ${Math.round(event.percent)}%`;
+  const detail = event.message === undefined ? "" : ` — ${event.message}`;
+
+  return `${event.phase} ${event.stage}${version}${target === "" ? "" : ` ${target}`}${percent}${detail}`;
+}
+
+function elapsedMs(startedAt: number): number {
+  return Math.round((performance.now() - startedAt) * 10) / 10;
+}
+
+/**
+ * Reads the shell identity and records how long it took.
+ *
+ * A failing `get_app_info` is a real bug, not a reason to show mock data: the
+ * error is kept and surfaced in the terminal, and the sidebar keeps its
+ * unresolved placeholders.
+ */
+export async function refreshAppInfo(): Promise<AppInfoHandshake | null> {
+  const startedAt = performance.now();
+
+  try {
+    const info = await getAppInfo();
+    const payload: AppInfoHandshake = {
+      info,
+      origin: isPreviewMode() ? "preview" : "tauri",
+      latencyMs: elapsedMs(startedAt)
+    };
+
+    handshake.value = payload;
+    bootError.value = null;
+    recordLine(
+      "info",
+      "ipc",
+      `get_app_info → ${payload.origin} (${payload.latencyMs.toFixed(1)} ms) · ${info.name} ${info.version}`
+    );
+
+    return payload;
+  } catch (error) {
+    const failure = normalizeError(error);
+    bootError.value = failure;
+    recordLine("error", "ipc", `get_app_info failed: ${failure.message}`);
+    if (failure.detail !== null) {
+      recordLine("debug", "ipc", failure.detail);
+    }
+    return null;
+  }
+}
+
+/**
+ * Opens the single event subscription, once per window.
+ *
+ * A concurrent caller — a remount racing boot — awaits the subscription already
+ * being opened instead of registering a second listener for the same four event
+ * names. Resolves when the subscription is live (or has been torn down because
+ * `stopEventBridge()` arrived while it was still in flight).
+ */
+export function startEventBridge(): Promise<void> {
+  if (subscribing !== null) {
+    return subscribing;
+  }
+
+  if (unsubscribe !== null) {
+    return Promise.resolve();
+  }
+
+  stopRequested = false;
+  subscribing = (async () => {
+    try {
+      const teardown = await subscribeAppEvents({
+        onLog: (event: AppLogEvent) => {
+          recordLine(event.level, event.source, event.message, event.at, event.finding);
+        },
+        onSessionUpdated: applySessionUpdated,
+        onSessionLog: appendSessionLog,
+        onProgress: (event) => {
+          recordLine("debug", "runtime", progressMessage(event), event.at);
+        },
+        onHandlerError: (error, event) => {
+          recordLine("error", "events", `${event}: ${normalizeError(error).message}`);
+        }
+      });
+
+      if (stopRequested) {
+        // The window closed while the listeners were being attached; release
+        // them now rather than leaking a subscription nobody will stop.
+        teardown();
+      } else {
+        unsubscribe = teardown;
+      }
+    } catch (error) {
+      recordLine("error", "events", `subscribe failed: ${normalizeError(error).message}`);
+    } finally {
+      subscribing = null;
+      stopRequested = false;
+    }
+  })();
+
+  return subscribing;
+}
+
+/**
+ * Tears the subscription down; safe to call when nothing is subscribed, and when
+ * the subscription is still being opened.
+ */
+export function stopEventBridge(): void {
+  if (subscribing !== null) {
+    stopRequested = true;
+    return;
+  }
+
+  if (unsubscribe !== null) {
+    unsubscribe();
+    unsubscribe = null;
+  }
+}
+
+/**
+ * Boots the shell: subscribe first, then read the identity, so a line emitted
+ * during start-up is not lost between the two.
+ */
+export async function initWorkbench(): Promise<void> {
+  if (booted) {
+    return;
+  }
+
+  booted = true;
+  await startEventBridge();
+  await refreshAppInfo();
+}
+
+/** Selected sidebar section. */
+export function selectSection(next: SectionId): void {
+  activeSection.value = next;
+  sidebarCollapsed.value = false;
+}
+
+export function toggleSidebar(force?: boolean): void {
+  sidebarCollapsed.value = force ?? !sidebarCollapsed.value;
+}
+
+export function toggleTerminal(force?: boolean): void {
+  terminalCollapsed.value = force ?? !terminalCollapsed.value;
+}
+
+/** Opens the Ctrl+K palette; the catalog itself lands with the palette task. */
+export function openPalette(): void {
+  paletteOpen.value = true;
+  recordLine(
+    "info",
+    "palette",
+    "Ctrl+K palette: the 18 diagnostic commands land with the command catalog (M2)."
+  );
+}
+
+export function closePalette(): void {
+  paletteOpen.value = false;
+}
+
+export const workbenchHandshake = computed(() => handshake.value);
+export const workbenchBootError = computed(() => bootError.value);
+export const workbenchTransport = transport;
+export const workbenchPreview = preview;
+export const workbenchSection = computed(() => activeSection.value);
+export const workbenchSectionLabel = section;
+export const workbenchSidebarCollapsed = computed(() => sidebarCollapsed.value);
+export const workbenchTerminalCollapsed = computed(() => terminalCollapsed.value);
+export const workbenchPaletteOpen = computed(() => paletteOpen.value);
+export const workbenchLines = computed(() => lines.value);
+export const workbenchFinding = computed(() => lastFinding.value);

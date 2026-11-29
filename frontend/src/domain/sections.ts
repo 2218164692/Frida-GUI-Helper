@@ -1,6 +1,9 @@
 /**
- * Sidebar navigation catalog. One list drives the sidebar rows and the
- * workbench header's context label, so a new section is data, not plumbing.
+ * Sidebar navigation catalog. One list drives the sidebar rows and the workbench
+ * header's context label, so a new section is data, not plumbing.
+ *
+ * Pure data in `domain/`: the workbench store owns the selected section, so the
+ * store cannot import from `components/` (docs/ARCHITECTURE.md §7.1).
  */
 
 export type SectionId = "profiles" | "targets" | "scripts";

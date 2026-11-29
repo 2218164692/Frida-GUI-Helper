@@ -138,6 +138,9 @@ pwsh tools/check-version.ps1
 # Frontend type-check + build
 npm --prefix frontend run build
 
+# Frontend unit tests (Node 22 type stripping, no bundler)
+npm --prefix frontend test
+
 # Rust format, lint, tests (once src-tauri/ exists)
 cargo fmt --manifest-path src-tauri/Cargo.toml --all -- --check
 cargo clippy --manifest-path src-tauri/Cargo.toml --all-targets -- -D warnings

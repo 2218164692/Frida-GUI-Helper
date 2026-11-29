@@ -1,0 +1,501 @@
+/**
+ * Preview fixtures: what the workbench answers when there is no Tauri host.
+ *
+ * `npm run dev` in a plain browser tab is how the UI gets reviewed, so every one
+ * of the 39 commands needs an answer that renders — but a preview must never
+ * pass for a live host. Three rules keep that honest:
+ *
+ * - every payload is obviously synthetic (serial `PREVIEW0001`, packages under
+ *   `com.example.*`, pids in the 4200s);
+ * - anything user-visible carries the `[preview]` marker or the word "preview",
+ *   so a screenshot cannot be mistaken for a device session;
+ * - values are fixed and deterministic. No clock, no randomness, so a preview
+ *   line does not drift between renders.
+ *
+ * Only `ipc/client.ts` calls in here; nothing else may read a fixture.
+ */
+
+import type {
+  AppEntry,
+  AppInfo,
+  AppLogEvent,
+  BundleOutcome,
+  CodeshareSearchRequest,
+  CommandName,
+  CommandRequest,
+  CommandResponse,
+  Device,
+  DiagnosticFinding,
+  ImportedScript,
+  LocalScript,
+  LogEntry,
+  ParameterSchema,
+  PreflightCheck,
+  PreflightReport,
+  ProcessInfo,
+  Profile,
+  ProfileSaveRequest,
+  ScriptSaveRequest,
+  SearchResult,
+  ServerArtifact,
+  ServerStatus,
+  SessionInfo,
+  Settings,
+  SharedProject,
+  ToolState,
+  ToolchainSnapshot,
+  TrustState
+} from "./types";
+
+/** Prefix every preview-generated line carries. */
+export const PREVIEW_PREFIX = "[preview]";
+
+/** One line explaining where an answer came from; the terminal shows it on boot. */
+export const PREVIEW_NOTICE = `${PREVIEW_PREFIX} no Tauri host — commands resolve to ipc/preview-mock.ts, events are synthetic`;
+
+const AT = "2025-01-01T00:00:00.000Z";
+const SERIAL = "PREVIEW0001";
+
+/**
+ * The one event a preview emits: the subscription is real, the stream is not.
+ *
+ * Sending it through the normal `app:log` path means the terminal proves the
+ * fan-out works in a browser tab without inventing device output.
+ */
+export function previewBootEvent(): AppLogEvent {
+  return {
+    seq: 0,
+    at: AT,
+    level: "info",
+    source: "preview",
+    message: PREVIEW_NOTICE
+  };
+}
+
+const APP_INFO: AppInfo = {
+  name: "Frida GUI Helper",
+  version: __APP_VERSION__,
+  platform: "browser",
+  arch: "browser",
+  fridaTargetVersion: __FRIDA_VERSION__,
+  toolchainMode: "preview"
+};
+
+function binding(tool: ToolState["tool"], path: string, version: string): ToolState {
+  return {
+    tool,
+    binding: { tool, path, version, source: "path" },
+    error: null,
+    attempts: []
+  };
+}
+
+const TOOLCHAIN: ToolchainSnapshot = {
+  tools: [
+    binding("adb", "/usr/local/bin/adb", "1.0.41"),
+    binding("frida", "/usr/local/bin/frida", __FRIDA_VERSION__),
+    binding("frida_ps", "/usr/local/bin/frida-ps", __FRIDA_VERSION__)
+  ],
+  managedEnabled: false,
+  managedDir: null,
+  capturedAt: AT
+};
+
+const DEVICES: Device[] = [
+  {
+    serial: SERIAL,
+    state: "device",
+    model: "Preview Device",
+    product: "preview",
+    transportId: "1",
+    isAuthorized: true
+  }
+];
+
+const APPS: AppEntry[] = [
+  {
+    package: "com.example.target",
+    path: "/data/app/com.example.target/base.apk",
+    name: "Example Target",
+    system: false
+  },
+  {
+    package: "com.example.demo",
+    path: "/data/app/com.example.demo/base.apk",
+    name: "Example Demo",
+    system: false
+  }
+];
+
+const PROCESSES: ProcessInfo[] = [
+  { pid: 4242, user: "u0_a100", name: "com.example.target", package: "com.example.target" },
+  { pid: 4243, user: "u0_a101", name: "com.example.demo", package: "com.example.demo" }
+];
+
+const SERVER_STATUS: ServerStatus = {
+  state: "running",
+  pid: "4244",
+  path: "/data/local/tmp/frida-server",
+  serverVersion: __FRIDA_VERSION__,
+  cliVersion: __FRIDA_VERSION__,
+  versionMatch: true,
+  error: null
+};
+
+const SERVER_ARTIFACT: ServerArtifact = {
+  path: "<AppCache>/preview/frida-server-android-arm64",
+  version: __FRIDA_VERSION__,
+  abi: "arm64-v8a",
+  sha256: "0".repeat(64),
+  size: 0,
+  source: "preview",
+  fromCache: true
+};
+
+const SESSION: SessionInfo = {
+  sessionId: "preview-session-1",
+  serial: SERIAL,
+  mode: "attach",
+  targetKind: "package",
+  target: "com.example.target",
+  scriptName: "preview.js",
+  state: "running",
+  startedAt: AT,
+  durationMs: 0,
+  logCount: 0
+};
+
+function check(
+  id: PreflightCheck["id"],
+  label: string,
+  status: PreflightCheck["status"],
+  message: string,
+  action: string | null
+): PreflightCheck {
+  return { id, label, status, message, action };
+}
+
+const PREFLIGHT: PreflightReport = {
+  ready: false,
+  deviceSerial: SERIAL,
+  abi: "arm64-v8a",
+  cliVersion: __FRIDA_VERSION__,
+  serverVersion: null,
+  serverPath: null,
+  targetAvailable: true,
+  checkedAt: AT,
+  checks: [
+    check("device", "Device and ADB authorization", "pass", "PREVIEW0001 is online", null),
+    check("root", "Root access", "pass", "uid=0 (root)", null),
+    check("abi", "Device ABI", "pass", "arm64-v8a", null),
+    check("cli", "Frida CLI", "pass", `${__FRIDA_VERSION__} on PATH`, null),
+    check("server-binary", "Server for this ABI", "pass", "cached artifact verified", null),
+    check(
+      "server",
+      "frida-server state and version",
+      "fail",
+      "preview: not started",
+      "Start or restart frida-server with the matching binary"
+    ),
+    check("target", "Target app or process", "pass", "com.example.target (4242)", null)
+  ]
+};
+
+const REPAIRED_PREFLIGHT: PreflightReport = {
+  ...PREFLIGHT,
+  ready: true,
+  serverVersion: __FRIDA_VERSION__,
+  serverPath: "/data/local/tmp/frida-server",
+  checks: PREFLIGHT.checks.map((entry) =>
+    entry.id === "server"
+      ? { ...entry, status: "pass", message: `${__FRIDA_VERSION__} running (4244)`, action: null }
+      : entry
+  )
+};
+
+const PARAMETER_SCHEMA: ParameterSchema = {
+  name: "Preview script",
+  description: `${PREVIEW_PREFIX} schema returned without parsing the source`,
+  parameters: [
+    {
+      name: "targetClass",
+      label: "Target class",
+      description: "Fully qualified Java class to hook",
+      placeholder: "com.example.target.MainActivity",
+      type: "string",
+      required: true,
+      hasDefault: false
+    },
+    {
+      name: "verbose",
+      label: "Verbose output",
+      type: "boolean",
+      required: false,
+      default: false,
+      hasDefault: true
+    }
+  ]
+};
+
+const LOCAL_SCRIPT: LocalScript = {
+  id: "preview-script-1",
+  name: "Preview hook",
+  description: `${PREVIEW_PREFIX} saved locally`,
+  tags: ["preview"],
+  favorite: false,
+  source: "Java.perform(() => {});\n",
+  origin: "preview",
+  createdAt: AT,
+  updatedAt: AT,
+  lastUsedAt: AT
+};
+
+const PROFILE: Profile = {
+  id: "preview-profile-1",
+  name: "Preview profile",
+  deviceSerial: SERIAL,
+  packageName: "com.example.target",
+  target: "com.example.target",
+  mode: "attach",
+  targetKind: "package",
+  scriptName: "preview.js",
+  scriptSource: "Java.perform(() => {});\n",
+  scriptID: "preview-script-1",
+  variables: {},
+  serverPath: "/data/local/tmp/frida-server",
+  createdAt: AT,
+  updatedAt: AT,
+  lastRunAt: AT
+};
+
+const SETTINGS: Settings = {
+  toolchain: {},
+  managedDir: "",
+  mirrorBaseUrl: "https://github.com/frida/frida/releases",
+  proxyUrl: "",
+  theme: "dark",
+  terminalHeight: 216,
+  autoPreflightBeforeInject: false
+};
+
+const SEARCH_RESULT: SearchResult = {
+  items: [
+    {
+      reference: "preview/ssl-pinning",
+      name: "SSL pinning bypass",
+      description: `${PREVIEW_PREFIX} no project was fetched`,
+      owner: "preview",
+      slug: "ssl-pinning",
+      likes: 0,
+      views: "0",
+      url: "https://codeshare.frida.re/@preview/ssl-pinning/"
+    },
+    {
+      reference: "preview/dex-dump",
+      name: "DEX dump",
+      description: `${PREVIEW_PREFIX} no project was fetched`,
+      owner: "preview",
+      slug: "dex-dump",
+      likes: 0,
+      views: "0",
+      url: "https://codeshare.frida.re/@preview/dex-dump/"
+    }
+  ],
+  query: "",
+  page: 1,
+  totalPages: 1,
+  source: "online",
+  cachedAt: null,
+  warning: PREVIEW_NOTICE
+};
+
+const SHARED_PROJECT: SharedProject = {
+  reference: "preview/ssl-pinning",
+  id: "preview-project-1",
+  name: "SSL pinning bypass",
+  description: `${PREVIEW_PREFIX} no project was fetched`,
+  owner: "preview",
+  slug: "ssl-pinning",
+  fridaVersion: __FRIDA_VERSION__,
+  likes: 0,
+  source: "// preview source\n",
+  fingerprint: "0".repeat(64),
+  trustState: "new",
+  url: "https://codeshare.frida.re/@preview/ssl-pinning/",
+  origin: "online",
+  cachedAt: null,
+  warning: PREVIEW_NOTICE
+};
+
+const LOG_LINES: LogEntry[] = [
+  {
+    seq: 1,
+    timestamp: AT,
+    level: "info",
+    source: "preview",
+    message: PREVIEW_NOTICE
+  }
+];
+
+/** One finding per failure the classifier knows, keyed by a phrase in the message. */
+const FINDINGS: readonly { match: string; finding: DiagnosticFinding }[] = [
+  {
+    match: "timeout",
+    finding: {
+      code: "spawn-timeout",
+      title: "Spawn timed out",
+      reason: `${PREVIEW_PREFIX} the app did not reach a paused state`,
+      action: "Increase the spawn timeout, or attach instead of spawning",
+      recovery: { kind: "attach_instead", label: "Attach instead", target: SERIAL },
+      recoverable: true
+    }
+  },
+  {
+    match: "gadget",
+    finding: {
+      code: "gadget-required",
+      title: "Gadget required",
+      reason: `${PREVIEW_PREFIX} the app cannot be spawned by frida-server`,
+      action: "Repackage the app with Frida Gadget",
+      recovery: { kind: "open_settings", label: "Open settings", target: null },
+      recoverable: false
+    }
+  },
+  {
+    match: "permission",
+    finding: {
+      code: "permission-denied",
+      title: "Permission denied",
+      reason: `${PREVIEW_PREFIX} the device refused the write`,
+      action: "Check root access and the remote server path",
+      recovery: { kind: "run_preflight", label: "Run pre-flight", target: "root" },
+      recoverable: true
+    }
+  }
+];
+
+function classify(message: string): DiagnosticFinding | null {
+  const needle = message.toLowerCase();
+  return FINDINGS.find((entry) => needle.includes(entry.match))?.finding ?? null;
+}
+
+/**
+ * Echoes a save request back as a record, the way `storage` fills the fields a
+ * partial request left out.
+ */
+function savedScript(request: ScriptSaveRequest): LocalScript {
+  return {
+    ...LOCAL_SCRIPT,
+    id: request.id ?? LOCAL_SCRIPT.id,
+    name: request.name ?? LOCAL_SCRIPT.name,
+    description: request.description ?? LOCAL_SCRIPT.description,
+    tags: request.tags ?? LOCAL_SCRIPT.tags,
+    favorite: request.favorite ?? LOCAL_SCRIPT.favorite,
+    source: request.source ?? LOCAL_SCRIPT.source,
+    origin: request.origin ?? LOCAL_SCRIPT.origin
+  };
+}
+
+function savedProfile(request: ProfileSaveRequest): Profile {
+  return {
+    ...PROFILE,
+    id: request.id ?? PROFILE.id,
+    name: request.name ?? PROFILE.name,
+    deviceSerial: request.deviceSerial ?? PROFILE.deviceSerial,
+    packageName: request.packageName ?? PROFILE.packageName,
+    target: request.target ?? PROFILE.target,
+    mode: request.mode ?? PROFILE.mode,
+    targetKind: request.targetKind ?? PROFILE.targetKind,
+    scriptName: request.scriptName ?? PROFILE.scriptName,
+    scriptSource: request.scriptSource ?? PROFILE.scriptSource,
+    scriptID: request.scriptID ?? PROFILE.scriptID,
+    variables: request.variables ?? PROFILE.variables,
+    serverPath: request.serverPath ?? PROFILE.serverPath
+  };
+}
+
+type Responder = (request: never) => unknown;
+
+const RESPONDERS: Record<CommandName, Responder> = {
+  get_app_info: () => APP_INFO,
+
+  toolchain_snapshot: () => TOOLCHAIN,
+  toolchain_set_override: () => TOOLCHAIN,
+  toolchain_prepare: () => TOOLCHAIN,
+  server_ensure: () => SERVER_ARTIFACT,
+
+  device_list: () => DEVICES,
+  device_apps: () => APPS,
+  device_processes: () => PROCESSES,
+  server_status: () => SERVER_STATUS,
+  server_start: () => SERVER_STATUS,
+  server_stop: () => ({ wasRunning: false, detail: `${PREVIEW_PREFIX} nothing to stop` }),
+
+  session_start: () => SESSION,
+  session_stop: () => ({ ...SESSION, state: "exited", exitReason: "stopped", durationMs: 1 }),
+  session_restart: () => SESSION,
+  session_list: () => [],
+  session_logs: () => [],
+
+  preflight_run: () => PREFLIGHT,
+  preflight_repair: () => REPAIRED_PREFLIGHT,
+
+  script_parse: () => PARAMETER_SCHEMA,
+  script_local_list: () => [LOCAL_SCRIPT],
+  script_local_save: (request) => savedScript(request as ScriptSaveRequest),
+  script_local_delete: () => null,
+  script_local_record_run: () => null,
+  script_import: (request): ImportedScript => ({
+    name: "preview-import.js",
+    source: "// preview import\n",
+    sizeBytes: 20,
+    origin: String((request as { path?: string }).path ?? "preview.js")
+  }),
+
+  profile_list: () => [PROFILE],
+  profile_get: () => PROFILE,
+  profile_save: (request) => savedProfile(request as ProfileSaveRequest),
+  profile_delete: () => null,
+  profile_last: () => PROFILE,
+  profile_mark_run: () => PROFILE,
+
+  settings_get: () => SETTINGS,
+  settings_save: (request) => request as Settings,
+
+  codeshare_search: (request) => ({
+    ...SEARCH_RESULT,
+    query: String((request as CodeshareSearchRequest).query ?? ""),
+    page: Number((request as CodeshareSearchRequest).page ?? 1)
+  }),
+  codeshare_project: () => SHARED_PROJECT,
+  codeshare_trust: (): TrustState => "trusted",
+
+  diagnostics_classify: (request) =>
+    classify(String((request as { message?: string }).message ?? "")),
+  diagnostics_bundle: (request): BundleOutcome => ({
+    path: `${String((request as { destination?: string }).destination ?? ".").replace(/\/+$/, "")}/${PREVIEW_PREFIX}diagnostics.zip`,
+    sizeBytes: 0,
+    redactions: 0
+  }),
+  log_list: () => LOG_LINES,
+  log_clear: () => null
+};
+
+/**
+ * Resolves one command to its fixture.
+ *
+ * The single cast is the price of answering 39 differently-typed commands from
+ * one table: `RESPONDERS` is a total map over `CommandName`, so the value a key
+ * returns is the one `Commands[K]["response"]` declares.
+ */
+export function previewResponse<K extends CommandName>(
+  name: K,
+  request: CommandRequest<K>
+): CommandResponse<K> {
+  return RESPONDERS[name](request as never) as CommandResponse<K>;
+}
+
+/** True when `name` is a command this module can answer. */
+export function isPreviewCommand(name: string): name is CommandName {
+  return Object.prototype.hasOwnProperty.call(RESPONDERS, name);
+}

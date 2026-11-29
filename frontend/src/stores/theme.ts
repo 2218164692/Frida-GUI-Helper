@@ -41,6 +41,12 @@ const resolved = computed<ResolvedTheme>(() =>
 let listening = false;
 
 function apply(): void {
+  if (typeof document === "undefined") {
+    // No document (a headless test, a non-DOM runner): the preference still
+    // resolves, so a store test can assert on `themeMode` without a browser.
+    return;
+  }
+
   const root = document.documentElement;
   root.dataset.theme = resolved.value;
   root.style.colorScheme = resolved.value;

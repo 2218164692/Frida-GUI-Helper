@@ -938,6 +938,46 @@ A component may read a store, call an action, and render. It may not call
 not contain JSX or Tailwind classes. `domain/` has no Vue import, which makes it
 testable with plain unit tests.
 
+The stores are module-scoped singletons, one per concern, never duplicated per
+component:
+
+| Store                   | Owns                                                                              |
+| ----------------------- | --------------------------------------------------------------------------------- |
+| `stores/workbench.ts`   | app identity, transport origin, selected section, collapse state, the event fan-out, and the bounded application log |
+| `stores/device.ts`      | device list and selection, apps, processes, and the selected device's `frida-server` state |
+| `stores/sessions.ts`    | one tab per session with a 1,000-line bounded log buffer, merged by `sequence`     |
+| `stores/preflight.ts`   | the last seven-check report, the repair in flight, and the pre-inject gate        |
+| `stores/workspace.ts`   | the `Settings` document, hydrated into theme, terminal height, and the pre-inject gate |
+
+Exactly one subscription exists per event per window, opened by
+`workbench.startEventBridge()` through `ipc/client.ts#subscribeAppEvents`; session
+events are delegated to the session store. A concurrent or repeated start joins
+the subscription already in flight, and a stop that lands mid-subscribe tears the
+listeners down as soon as they attach. Failures cross every store in one shape,
+because `ipc/client.ts` normalises a rejection with `lib/errors.ts` before it
+returns. `dispatchRecoveryAction` in the same module is the only place a recovery
+button becomes an action, and it reports an unhandled kind rather than faking a
+no-op; `RecoveryHandlers` names exactly the nine handler slots, so a misspelled
+key fails the build instead of becoming an `unhandled` click.
+
+Two store rules protect data the UI cannot reconstruct. A device action captures
+its serial before awaiting and discards any answer that arrives after the
+selection moved, so a slow `adb` read cannot repopulate the previous device's
+apps, processes, or server state. The workspace store writes `settings.json` only
+after a successful read — an edit made before hydration is staged in memory and
+applied on top of the document that arrives — and every write carries the
+generation of the edit it snapshotted, so a slow `settings_save` never adopts an
+answer older than the newest local edit.
+
+With no Tauri host, `ipc/preview-mock.ts` answers every command with a fixed,
+obviously synthetic payload that carries a `[preview]` marker, so `npm run dev`
+in a browser renders the whole workbench and a screenshot cannot be mistaken for
+a live device. Store behaviour is tested at the store seam with Node's built-in
+runner (`npm --prefix frontend test`), which type-strips the sources, resolves the
+extensionless imports a bundler would, and mocks `ipc/client.ts` — no bundler, no
+jsdom, and no browser to keep alive. `lib/errors.ts` has its own compile-time and
+runtime suite in the same run.
+
 No router. The workbench is one screen; Settings, Script Library, CodeShare, and
 Preflight are overlays or sidebar panels. Deep links are not a product
 requirement and a router would add a second navigation model beside the sidebar.
@@ -955,14 +995,21 @@ or named colour in a `.vue` file is a review failure (except inside
 | `--chrome`              | sidebar and header chrome                        |
 | `--surface`             | panels, editor gutter background                 |
 | `--surface-raised`      | dialogs, popovers, active rows                   |
+| `--surface-hover`       | row and button hover                             |
+| `--surface-active`      | pressed or pressed-and-held state                |
+| `--overlay-scrim`       | backdrop behind dialogs and the command palette  |
 | `--border`              | 1px separators; hierarchy comes from borders     |
 | `--text`                | primary text                                     |
 | `--text-muted`          | secondary labels, metadata, placeholders         |
+| `--text-disabled`       | disabled labels and icons                        |
 | `--accent`              | primary action, focus ring, selected state       |
+| `--focus-ring`          | focus outline colour (`var(--accent)` by default)|
 | `--destructive`         | stop, delete, failed state                       |
 | `--warning`             | degraded state, version mismatch                 |
 | `--success`             | connected, verified, running                     |
 | `--code-background`     | CodeMirror canvas                                |
+| `--code-gutter`         | CodeMirror line-number column                    |
+| `--code-active-line`    | CodeMirror active line and its gutter element    |
 | `--terminal-background` | terminal drawer canvas                           |
 
 Tailwind v4 wiring (single entry, values swapped by theme):
@@ -977,15 +1024,22 @@ Tailwind v4 wiring (single entry, values swapped by theme):
   --color-chrome: var(--chrome);
   --color-surface: var(--surface);
   --color-surface-raised: var(--surface-raised);
+  --color-surface-hover: var(--surface-hover);
+  --color-surface-active: var(--surface-active);
+  --color-overlay-scrim: var(--overlay-scrim);
   --color-border: var(--border);
   --color-text: var(--text);
   --color-text-muted: var(--text-muted);
+  --color-text-disabled: var(--text-disabled);
   --color-accent: var(--accent);
   --color-accent-foreground: var(--accent-foreground);
+  --color-focus-ring: var(--focus-ring);
   --color-destructive: var(--destructive);
   --color-warning: var(--warning);
   --color-success: var(--success);
   --color-code-background: var(--code-background);
+  --color-code-gutter: var(--code-gutter);
+  --color-code-active-line: var(--code-active-line);
   --color-terminal-background: var(--terminal-background);
   --font-sans: var(--font-ui);
   --font-mono: var(--font-code);

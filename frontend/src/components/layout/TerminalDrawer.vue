@@ -1,22 +1,25 @@
 <script setup lang="ts">
 /**
  * Bottom terminal drawer: Session and System tabs over the same filter, plus the
- * live `get_app_info` handshake trace that proves the IPC seam for M0.
+ * live `get_app_info` handshake trace and the application log stream.
  *
- * Height is owned by AppShell; this component only reports drag intent, so the
+ * The lines are the workbench store's bounded buffer, already redacted by the
+ * Rust side; this component decides presentation only. Height is owned by the
+ * workspace store and written through AppShell, so a drag reports intent and the
  * layout stays in one place.
  */
 
 import { computed, onBeforeUnmount, ref } from "vue";
 import { ChevronDown, ChevronUp, Search } from "@lucide/vue";
-import type { AppInfoHandshake } from "../../ipc/types";
+import type { AppInfoHandshake, LogLevel } from "../../ipc/types";
+import type { WorkbenchLine } from "../../stores/workbench";
 
-type LogLevel = "info" | "warn" | "error";
 type TabId = "session" | "system";
 
 interface LogLine {
   id: string;
   level: LogLevel;
+  source: string;
   text: string;
 }
 
@@ -24,7 +27,7 @@ const props = defineProps<{
   collapsed: boolean;
   height: number;
   handshake: AppInfoHandshake | null;
-  notes: readonly string[];
+  lines: readonly WorkbenchLine[];
 }>();
 
 const emit = defineEmits<{ toggle: []; resize: [height: number] }>();
@@ -35,12 +38,14 @@ const TABS: readonly { id: TabId; label: string }[] = [
 ];
 
 const LEVEL_DOT: Record<LogLevel, string> = {
+  debug: "bg-border",
   info: "bg-text-muted",
   warn: "bg-warning",
   error: "bg-destructive"
 };
 
 const LEVEL_TEXT: Record<LogLevel, string> = {
+  debug: "text-text-muted",
   info: "text-text",
   warn: "text-warning",
   error: "text-destructive"
@@ -51,34 +56,41 @@ const SESSION_LINES: readonly LogLine[] = [];
 const activeTab = ref<TabId>("system");
 const filter = ref("");
 
+/** The handshake trace, then every line the store retained, in arrival order. */
 const systemLines = computed<LogLine[]>(() => {
   const lines: LogLine[] = [];
-  const add = (level: LogLevel, text: string): void => {
-    lines.push({ id: `s${lines.length}`, level, text });
+  const add = (level: LogLevel, source: string, text: string): void => {
+    lines.push({ id: `s${lines.length}`, level, source, text });
   };
 
-  add("info", "workbench shell ready — M0 tracer bullet");
+  add("info", "workbench", "workbench shell ready");
 
   const payload = props.handshake;
   if (payload === null) {
-    add("info", "get_app_info → awaiting host…");
+    add("info", "ipc", "get_app_info → awaiting host…");
   } else {
-    add("info", `get_app_info → ${payload.origin} (${payload.latencyMs.toFixed(1)} ms)`);
     add(
       "info",
+      "ipc",
+      `get_app_info → ${payload.origin} (${payload.latencyMs.toFixed(1)} ms)`
+    );
+    add(
+      "info",
+      "ipc",
       `app ${payload.info.name} ${payload.info.version} · ${payload.info.platform}/${payload.info.arch}`
     );
     add(
       "info",
+      "ipc",
       `toolchain ${payload.info.toolchainMode} · frida ${payload.info.fridaTargetVersion}`
     );
     if (payload.fallbackReason !== undefined) {
-      add("error", `ipc fallback: ${payload.fallbackReason}`);
+      add("error", "ipc", `fallback: ${payload.fallbackReason}`);
     }
   }
 
-  for (const note of props.notes) {
-    add("warn", note);
+  for (const line of props.lines) {
+    add(line.level, line.source, line.message);
   }
 
   return lines;
@@ -98,7 +110,7 @@ const visibleLines = computed<readonly LogLine[]>(() => {
 
 const emptyMessage = computed(() => {
   if (activeTab.value === "session") {
-    return "No active session — the session engine lands with M1.";
+    return "No active session — inject a script to open one.";
   }
   return filter.value.trim() === "" ? "No system output yet." : "No line matches this filter.";
 });
@@ -107,14 +119,13 @@ const panelStyle = computed(() => (props.collapsed ? {} : { height: `${props.hei
 
 let dragOrigin: { y: number; height: number } | null = null;
 
-function clampHeight(value: number): number {
-  const max = Math.max(Math.round(window.innerHeight / 2), 120);
-  return Math.min(Math.max(value, 120), max);
-}
-
+/**
+ * Reports the height the pointer asks for; clamping belongs to
+ * `workspace.setTerminalHeight`, the one owner of the persisted value.
+ */
 function onPointerMove(event: PointerEvent): void {
   if (dragOrigin !== null) {
-    emit("resize", clampHeight(dragOrigin.height + (dragOrigin.y - event.clientY)));
+    emit("resize", Math.round(dragOrigin.height + (dragOrigin.y - event.clientY)));
   }
 }
 
@@ -219,6 +230,7 @@ onBeforeUnmount(onPointerUp);
             class="mt-1.5 h-1.5 w-1.5 shrink-0 rounded-full"
             :class="LEVEL_DOT[line.level]"
           />
+          <span class="w-14 shrink-0 truncate text-[10.5px] text-text-muted">{{ line.source }}</span>
           <span class="min-w-0 break-all whitespace-pre-wrap" :class="LEVEL_TEXT[line.level]">
             {{ line.text }}
           </span>

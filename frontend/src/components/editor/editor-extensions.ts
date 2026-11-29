@@ -67,14 +67,14 @@ const themeSpec = {
   ".cm-content": { caretColor: "var(--accent)", padding: "12px 0 48px" },
   ".cm-line": { padding: "0 18px 0 8px" },
   ".cm-gutters": {
-    backgroundColor: "var(--code-background)",
+    backgroundColor: "var(--code-gutter)",
     color: "var(--text-muted)",
     border: "none",
     borderRight: "1px solid var(--border)"
   },
   ".cm-lineNumbers .cm-gutterElement": { minWidth: "34px", padding: "0 8px 0 10px" },
-  ".cm-activeLineGutter": { backgroundColor: "var(--surface)", color: "var(--text)" },
-  ".cm-activeLine": { backgroundColor: "var(--surface)" },
+  ".cm-activeLineGutter": { backgroundColor: "var(--code-active-line)", color: "var(--text)" },
+  ".cm-activeLine": { backgroundColor: "var(--code-active-line)" },
   ".cm-cursor, .cm-dropCursor": { borderLeftColor: "var(--accent)" },
   "&.cm-focused .cm-selectionBackground, .cm-selectionBackground, .cm-content ::selection": {
     backgroundColor: "var(--selection)"

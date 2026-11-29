@@ -1,7 +1,8 @@
 <script setup lang="ts">
 /**
- * Three-region composition root: collapsible sidebar, workbench column, and a
- * resizable terminal drawer. Layout geometry lives here; nothing else does.
+ * Shell only: the workbench is three regions in one grid, so this file holds the
+ * composition and nothing else. Region state, the IPC handshake, and the
+ * settings it renders come from the stores.
  */
 
 import { defineAsyncComponent, ref } from "vue";
@@ -9,61 +10,43 @@ import Sidebar from "./Sidebar.vue";
 import WorkbenchHeader from "./WorkbenchHeader.vue";
 import TerminalDrawer from "./TerminalDrawer.vue";
 import { DEFAULT_SCRIPT } from "../editor/default-script";
-import type { SectionId } from "./sections";
 import { resolvedTheme } from "../../stores/theme";
-import type { AppInfoHandshake } from "../../ipc/types";
-
-defineProps<{ handshake: AppInfoHandshake | null }>();
+import {
+  openPalette,
+  selectSection,
+  toggleSidebar,
+  toggleTerminal,
+  workbenchHandshake,
+  workbenchLines,
+  workbenchSection,
+  workbenchSidebarCollapsed,
+  workbenchTerminalCollapsed
+} from "../../stores/workbench";
+import { setTerminalHeight, workspaceTerminalHeight } from "../../stores/workspace";
 
 // Lazily loaded so the first paint does not pay for CodeMirror.
 const CodeMirrorEditor = defineAsyncComponent(() => import("../editor/CodeMirrorEditor.vue"));
 
 const source = ref(DEFAULT_SCRIPT);
-const section = ref<SectionId>("targets");
-const sidebarCollapsed = ref(false);
-const terminalCollapsed = ref(false);
-const terminalHeight = ref(216);
-const notes = ref<readonly string[]>([]);
-
-function toggleSidebar(): void {
-  sidebarCollapsed.value = !sidebarCollapsed.value;
-}
-
-function toggleTerminal(): void {
-  terminalCollapsed.value = !terminalCollapsed.value;
-}
-
-function selectSection(next: SectionId): void {
-  section.value = next;
-  sidebarCollapsed.value = false;
-}
-
-function announcePalette(): void {
-  notes.value = [
-    ...notes.value,
-    "Ctrl+K palette: the 18 diagnostic commands land with the command catalog (M1)."
-  ];
-  terminalCollapsed.value = false;
-}
 </script>
 
 <template>
   <div class="shell">
     <Sidebar
       class="shell-sidebar"
-      :collapsed="sidebarCollapsed"
-      :active-section="section"
-      :app-info="handshake?.info ?? null"
-      @toggle-collapse="toggleSidebar"
+      :collapsed="workbenchSidebarCollapsed"
+      :active-section="workbenchSection"
+      :app-info="workbenchHandshake?.info ?? null"
+      @toggle-collapse="toggleSidebar()"
       @select-section="selectSection"
     />
 
     <div class="shell-main">
       <WorkbenchHeader
-        :section="section"
-        :terminal-collapsed="terminalCollapsed"
-        @toggle-terminal="toggleTerminal"
-        @command-palette="announcePalette"
+        :section="workbenchSection"
+        :terminal-collapsed="workbenchTerminalCollapsed"
+        @toggle-terminal="toggleTerminal()"
+        @command-palette="openPalette()"
       />
       <div class="min-h-0 flex-1 overflow-hidden">
         <Suspense>
@@ -81,12 +64,12 @@ function announcePalette(): void {
 
     <TerminalDrawer
       class="shell-terminal"
-      :collapsed="terminalCollapsed"
-      :height="terminalHeight"
-      :handshake="handshake"
-      :notes="notes"
-      @toggle="toggleTerminal"
-      @resize="terminalHeight = $event"
+      :collapsed="workbenchTerminalCollapsed"
+      :height="workspaceTerminalHeight"
+      :handshake="workbenchHandshake"
+      :lines="workbenchLines"
+      @toggle="toggleTerminal()"
+      @resize="setTerminalHeight($event)"
     />
   </div>
 </template>

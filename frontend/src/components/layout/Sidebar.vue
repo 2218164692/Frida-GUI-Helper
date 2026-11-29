@@ -18,8 +18,9 @@ import {
   Target,
   Zap
 } from "@lucide/vue";
-import { SIDEBAR_SECTIONS, type SectionId } from "./sections";
-import { cycleTheme, themeMode } from "../../stores/theme";
+import { SIDEBAR_SECTIONS, type SectionId } from "../../domain/sections";
+import { themeMode } from "../../stores/theme";
+import { cycleThemeMode } from "../../stores/workspace";
 import type { AppInfo } from "../../ipc/types";
 
 const props = defineProps<{
@@ -151,7 +152,7 @@ const toolchain = computed(() => props.appInfo?.toolchainMode ?? "unresolved");
         :class="collapsed ? 'justify-center' : ''"
         :title="`Theme: ${themeMode} — click to switch`"
         aria-label="Cycle theme preference"
-        @click="cycleTheme()"
+        @click="cycleThemeMode()"
       >
         <component :is="themeIcon" :size="15" :stroke-width="1.5" class="shrink-0" />
         <template v-if="!collapsed">

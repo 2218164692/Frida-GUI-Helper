@@ -34,9 +34,17 @@
   --surface-raised: #1b2027;
   --border: #242a33;
 
+  /* Interaction layers: hover and press read as steps, never as a new colour. */
+  --surface-hover: #1a1f26;
+  --surface-active: #20262f;
+
+  /* Overlay scrim behind dialogs, the palette, and the CodeShare review. */
+  --overlay-scrim: rgba(5, 6, 9, 0.62);
+
   /* Text. */
   --text: #e7eaf0;
   --text-muted: #8b93a1;
+  --text-disabled: #5b6472;
 
   /* Intent. */
   --accent: #3b7cff;
@@ -49,8 +57,13 @@
   --success: #3fc47a;
   --success-surface: #122a1e;
 
+  /* Focus is tokenised so a focus ring is never an accidental colour. */
+  --focus-ring: var(--accent);
+
   /* Dedicated canvases for the two high-density regions. */
   --code-background: #0d0f13;
+  --code-gutter: #0b0d11;
+  --code-active-line: #12161b;
   --terminal-background: #090a0c;
 
   /* Chrome details. */
@@ -67,8 +80,13 @@
   --surface-raised: #f9fafc;
   --border: #dfe3e9;
 
+  --surface-hover: #f2f4f8;
+  --surface-active: #e9edf3;
+  --overlay-scrim: rgba(15, 20, 28, 0.38);
+
   --text: #14181f;
   --text-muted: #5f6b7c;
+  --text-disabled: #98a2b1;
 
   --accent: #2563eb;
   --accent-foreground: #ffffff;
@@ -81,6 +99,8 @@
   --success-surface: #e7f7ee;
 
   --code-background: #ffffff;
+  --code-gutter: #f7f9fc;
+  --code-active-line: #f1f4f9;
   --terminal-background: #f2f4f7;
 
   --selection: #cfe0ff;
