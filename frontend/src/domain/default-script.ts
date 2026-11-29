@@ -1,4 +1,7 @@
-/** Default document for the M0 workbench; the script hub replaces it in M3. */
+/**
+ * The document a fresh workbench opens with: one small, working Java hook, so
+ * the editor, the parameter parser, and an injection all have real input.
+ */
 export const DEFAULT_SCRIPT = `// Frida 17 · hook a Java method on the attached target.
 Java.perform(function () {
   const Activity = Java.use("android.app.Activity");

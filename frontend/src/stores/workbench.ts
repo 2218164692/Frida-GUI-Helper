@@ -47,6 +47,9 @@ const activeSection = ref<SectionId>(SIDEBAR_SECTIONS[1]?.id ?? "targets");
 const sidebarCollapsed = ref(false);
 const terminalCollapsed = ref(false);
 const paletteOpen = ref(false);
+const preflightOpen = ref(false);
+const saveProfileOpen = ref(false);
+const parametersOpen = ref(false);
 const lines = ref<WorkbenchLine[]>([]);
 const lastFinding = ref<DiagnosticFinding | null>(null);
 
@@ -262,6 +265,33 @@ export function closePalette(): void {
   paletteOpen.value = false;
 }
 
+/**
+ * Opens the pre-flight dialog. Overlay visibility is window state, like the
+ * palette, so the header, the badge, and a blocked injection all raise the same
+ * flag instead of each owning a copy.
+ */
+export function openPreflight(): void {
+  preflightOpen.value = true;
+}
+
+export function closePreflight(): void {
+  preflightOpen.value = false;
+}
+
+/** Opens the save-profile dialog from the header or the sidebar. */
+export function openSaveProfile(): void {
+  saveProfileOpen.value = true;
+}
+
+export function closeSaveProfile(): void {
+  saveProfileOpen.value = false;
+}
+
+/** Shows or hides the `@frida-gui` parameter rail. */
+export function toggleParameters(force?: boolean): void {
+  parametersOpen.value = force ?? !parametersOpen.value;
+}
+
 export const workbenchHandshake = computed(() => handshake.value);
 export const workbenchBootError = computed(() => bootError.value);
 export const workbenchTransport = transport;
@@ -271,5 +301,8 @@ export const workbenchSectionLabel = section;
 export const workbenchSidebarCollapsed = computed(() => sidebarCollapsed.value);
 export const workbenchTerminalCollapsed = computed(() => terminalCollapsed.value);
 export const workbenchPaletteOpen = computed(() => paletteOpen.value);
+export const workbenchPreflightOpen = computed(() => preflightOpen.value);
+export const workbenchSaveProfileOpen = computed(() => saveProfileOpen.value);
+export const workbenchParametersOpen = computed(() => parametersOpen.value);
 export const workbenchLines = computed(() => lines.value);
 export const workbenchFinding = computed(() => lastFinding.value);

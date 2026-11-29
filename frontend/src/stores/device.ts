@@ -199,6 +199,7 @@ export const deviceSelectedSerial = computed(() => selectedSerial.value);
 export const deviceSelected = selectedDevice;
 export const deviceConnected = connected;
 export const deviceAppsState = computed(() => apps.value);
+export const deviceAppsIncludeSystem = computed(() => appsIncludeSystem.value);
 export const deviceProcessesState = computed(() => processes.value);
 export const deviceServer = computed(() => server.value);
 export const deviceServerRunning = serverRunning;

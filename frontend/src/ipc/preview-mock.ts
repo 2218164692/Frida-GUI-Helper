@@ -35,6 +35,7 @@ import type {
   ProcessInfo,
   Profile,
   ProfileSaveRequest,
+  ScriptParseRequest,
   ScriptSaveRequest,
   SearchResult,
   ServerArtifact,
@@ -440,7 +441,10 @@ const RESPONDERS: Record<CommandName, Responder> = {
   preflight_run: () => PREFLIGHT,
   preflight_repair: () => REPAIRED_PREFLIGHT,
 
-  script_parse: () => PARAMETER_SCHEMA,
+  script_parse: (request) =>
+    String((request as ScriptParseRequest).source ?? "").includes("@frida-gui")
+      ? PARAMETER_SCHEMA
+      : null,
   script_local_list: () => [LOCAL_SCRIPT],
   script_local_save: (request) => savedScript(request as ScriptSaveRequest),
   script_local_delete: () => null,

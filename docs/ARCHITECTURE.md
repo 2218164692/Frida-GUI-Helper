@@ -946,8 +946,14 @@ component:
 | `stores/workbench.ts`   | app identity, transport origin, selected section, collapse state, the event fan-out, and the bounded application log |
 | `stores/device.ts`      | device list and selection, apps, processes, and the selected device's `frida-server` state |
 | `stores/sessions.ts`    | one tab per session with a 1,000-line bounded log buffer, merged by `sequence`     |
-| `stores/preflight.ts`   | the last seven-check report, the repair in flight, and the pre-inject gate        |
+| `stores/preflight.ts`   | the last seven-check report, the run in flight, and the pre-inject gate           |
 | `stores/workspace.ts`   | the `Settings` document, hydrated into theme, terminal height, and the pre-inject gate |
+| `stores/run.ts`         | the target, injection mode, active profile, the pre-flight gate, and start/stop/restart |
+| `stores/editor.ts`      | the script document: source, display name, and the saved script it came from      |
+| `stores/params.ts`      | the debounced `@frida-gui` schema and one typed value per declared parameter      |
+| `stores/profiles.ts`    | saved run profiles, the last-run pointer, and their storage commands               |
+| `stores/scripts.ts`     | saved local scripts, their ordering, and the save/delete/record-run commands       |
+| `stores/toolchain.ts`   | the last `adb`/`frida`/`frida-ps` binding snapshot the sidebar strip renders       |
 
 Exactly one subscription exists per event per window, opened by
 `workbench.startEventBridge()` through `ipc/client.ts#subscribeAppEvents`; session
@@ -967,7 +973,11 @@ apps, processes, or server state. The workspace store writes `settings.json` onl
 after a successful read — an edit made before hydration is staged in memory and
 applied on top of the document that arrives — and every write carries the
 generation of the edit it snapshotted, so a slow `settings_save` never adopts an
-answer older than the newest local edit.
+answer older than the newest local edit. A third rule keeps pre-flight honest: the
+report cache and the run in flight are keyed on the whole request (serial, mode,
+target kind and value, server path), so a report for one target can never answer
+another; a restart adopts the new session id `session_restart` returns, so Stop
+and the next Re-inject address the live session rather than the exited one.
 
 With no Tauri host, `ipc/preview-mock.ts` answers every command with a fixed,
 obviously synthetic payload that carries a `[preview]` marker, so `npm run dev`
@@ -1075,7 +1085,7 @@ opacity/transform and respects `prefers-reduced-motion`.
 │ DeviceSwitcher   │ ScriptEditor (CodeMirror 6)               │ ParameterBar     │
 │ Profiles         │                                           │ (collapsible)    │
 │ Targets          │                                           │                  │
-│ Scripts/CodeShare├───────────────────────────────────────────┴──────────────────┤
+│ Scripts          ├───────────────────────────────────────────┴──────────────────┤
 │                  │ TerminalDrawer (resizable, collapsible)                      │
 │ Toolchain status │ Session tabs · log stream · filters · error recovery         │
 └──────────────────┴──────────────────────────────────────────────────────────────┘
@@ -1083,11 +1093,19 @@ opacity/transform and respects `prefers-reduced-motion`.
 
 | Region              | Components                                                                                       | Owns                                                                              | Line budget |
 | ------------------- | ------------------------------------------------------------------------------------------------ | --------------------------------------------------------------------------------- | ----------- |
-| **Sidebar**         | `layout/Sidebar`, `device/DeviceSwitcher`, `profiles/ProfileMenu`, `scripts/ScriptLibrary`       | device selection, root/ABI/server pills, context navigation, toolchain status     | 300 each    |
-| **WorkbenchHeader** | `layout/WorkbenchHeader`, `preflight/PreflightDialog`                                            | target selector, mode switch, preflight badge, inject/stop/reinject, save profile | 250 each    |
+| **Sidebar**         | `layout/Sidebar`, `layout/SidebarPanel`, `device/DeviceSwitcher`, `profiles/ProfileMenu`, `targets/TargetList`, `scripts/ScriptList` | device selection, root/ABI/server capsules, context tree, toolchain status | 350 each    |
+| **WorkbenchHeader** | `layout/WorkbenchHeader`, `targets/TargetPicker`, `preflight/PreflightDialog`                     | target selector, mode switch, preflight badge, inject/stop/reinject, save profile | 260 each    |
 | **Editor**          | `editor/CodeMirrorEditor`, `editor-extensions`, `params/ParameterBar`                            | CodeMirror instance, find/format, schema refresh, parameter values                | 300 each    |
 | **TerminalDrawer**  | `layout/TerminalDrawer`, `terminal/SessionTabs`, `LogStream`, `LogFilterBar`, `ErrorRecoveryBar` | per-session tabs, live logs, filtering, recovery actions, drag height             | 300 each    |
-| **Overlays**        | `command-palette/CommandPalette`, `settings/SettingsDialog`, `codeshare/FingerprintReview`       | command search, settings, review-before-run                                       | 350 each    |
+| **Overlays**        | `common/ModalSurface`, `profiles/SaveProfileDialog`, `command-palette/CommandPalette`, `settings/SettingsDialog`, `codeshare/FingerprintReview` | focus-trapped dialogs, run-profile save, command search, settings, review-before-run | 350 each    |
+
+Two rules make the regions agree without prop drilling. Overlay visibility —
+the pre-flight dialog, the save-profile dialog, and the parameter rail — is
+window state in the workbench store, so the header, a blocked injection, and the
+capsules raise the same flag. A run announces its outcome once: `stores/run.ts`
+opens the pre-flight dialog on a block, opens the terminal on a start, and writes
+one line for every start, stop, block, and failure. `ModalSurface` owns the scrim,
+the focus trap, Escape, and focus restore, so no dialog re-implements them.
 
 `App.vue` is the shell only: grid, region visibility, resize state, global
 keybindings, and event subscription. Budget ≤120 lines. Hard ceiling for any

@@ -1,18 +1,25 @@
 <script setup lang="ts">
 /**
- * Bottom terminal drawer: Session and System tabs over the same filter, plus the
- * live `get_app_info` handshake trace and the application log stream.
+ * Bottom terminal drawer: one tab per session plus the application log, a
+ * level/keyword filter over both, and the live `get_app_info` handshake trace.
  *
- * The lines are the workbench store's bounded buffer, already redacted by the
+ * The lines come from the session and workbench stores, already redacted by the
  * Rust side; this component decides presentation only. Height is owned by the
  * workspace store and written through AppShell, so a drag reports intent and the
  * layout stays in one place.
  */
 
-import { computed, onBeforeUnmount, ref } from "vue";
+import { computed, onBeforeUnmount, ref, watch } from "vue";
 import { ChevronDown, ChevronUp, Search } from "@lucide/vue";
-import type { AppInfoHandshake, LogLevel } from "../../ipc/types";
+import type { AppInfoHandshake, LogLevel, LogStream } from "../../ipc/types";
 import type { WorkbenchLine } from "../../stores/workbench";
+import {
+  sessionActiveId,
+  sessionListState,
+  sessionLogsFor,
+  sessionRunningCount,
+  setActiveSession
+} from "../../stores/sessions";
 
 type TabId = "session" | "system";
 
@@ -37,6 +44,8 @@ const TABS: readonly { id: TabId; label: string }[] = [
   { id: "system", label: "System log" }
 ];
 
+const LEVELS: readonly (LogLevel | "all")[] = ["all", "debug", "info", "warn", "error"];
+
 const LEVEL_DOT: Record<LogLevel, string> = {
   debug: "bg-border",
   info: "bg-text-muted",
@@ -51,16 +60,35 @@ const LEVEL_TEXT: Record<LogLevel, string> = {
   error: "text-destructive"
 };
 
-const SESSION_LINES: readonly LogLine[] = [];
+const STREAM_LABEL: Record<LogStream, string> = {
+  stdout: "out",
+  stderr: "err",
+  system: "sys"
+};
 
 const activeTab = ref<TabId>("system");
+const level = ref<LogLevel | "all">("all");
 const filter = ref("");
+
+const sessionLines = computed<LogLine[]>(() => {
+  const id = sessionActiveId.value;
+  if (id === null) {
+    return [];
+  }
+
+  return sessionLogsFor(id).map((entry) => ({
+    id: `${entry.sessionId}:${entry.sequence}`,
+    level: entry.level,
+    source: STREAM_LABEL[entry.stream],
+    text: entry.message
+  }));
+});
 
 /** The handshake trace, then every line the store retained, in arrival order. */
 const systemLines = computed<LogLine[]>(() => {
   const lines: LogLine[] = [];
-  const add = (level: LogLevel, source: string, text: string): void => {
-    lines.push({ id: `s${lines.length}`, level, source, text });
+  const add = (levelName: LogLevel, source: string, text: string): void => {
+    lines.push({ id: `s${lines.length}`, level: levelName, source, text });
   };
 
   add("info", "workbench", "workbench shell ready");
@@ -69,11 +97,7 @@ const systemLines = computed<LogLine[]>(() => {
   if (payload === null) {
     add("info", "ipc", "get_app_info → awaiting host…");
   } else {
-    add(
-      "info",
-      "ipc",
-      `get_app_info → ${payload.origin} (${payload.latencyMs.toFixed(1)} ms)`
-    );
+    add("info", "ipc", `get_app_info → ${payload.origin} (${payload.latencyMs.toFixed(1)} ms)`);
     add(
       "info",
       "ipc",
@@ -97,25 +121,43 @@ const systemLines = computed<LogLine[]>(() => {
 });
 
 const sourceLines = computed<readonly LogLine[]>(() =>
-  activeTab.value === "system" ? systemLines.value : SESSION_LINES
+  activeTab.value === "system" ? systemLines.value : sessionLines.value
 );
 
 const visibleLines = computed<readonly LogLine[]>(() => {
   const needle = filter.value.trim().toLowerCase();
-  if (needle === "") {
-    return sourceLines.value;
-  }
-  return sourceLines.value.filter((line) => line.text.toLowerCase().includes(needle));
+
+  return sourceLines.value.filter((line) => {
+    if (level.value !== "all" && line.level !== level.value) {
+      return false;
+    }
+
+    return needle === "" || line.text.toLowerCase().includes(needle);
+  });
 });
 
 const emptyMessage = computed(() => {
   if (activeTab.value === "session") {
-    return "No active session — inject a script to open one.";
+    return sessionListState.value.length === 0
+      ? "No session yet — set a target and inject to open one."
+      : "This session has produced no output.";
   }
-  return filter.value.trim() === "" ? "No system output yet." : "No line matches this filter.";
+
+  return filter.value.trim() === "" && level.value === "all"
+    ? "No system output yet."
+    : "No line matches this filter.";
 });
 
 const panelStyle = computed(() => (props.collapsed ? {} : { height: `${props.height}px` }));
+
+watch(
+  () => sessionListState.value.length,
+  (count, previous) => {
+    if (count > (previous ?? 0)) {
+      activeTab.value = "session";
+    }
+  }
+);
 
 let dragOrigin: { y: number; height: number } | null = null;
 
@@ -149,10 +191,7 @@ onBeforeUnmount(onPointerUp);
 </script>
 
 <template>
-  <section
-    class="flex flex-col border-t border-border bg-terminal-background"
-    :style="panelStyle"
-  >
+  <section class="flex flex-col border-t border-border bg-terminal-background" :style="panelStyle">
     <div
       v-if="!collapsed"
       class="group flex h-1.5 shrink-0 cursor-row-resize items-center justify-center"
@@ -174,18 +213,36 @@ onBeforeUnmount(onPointerUp);
           role="tab"
           class="rounded px-2 py-1 text-[11.5px] transition-colors duration-150"
           :class="
-            activeTab === tab.id
-              ? 'bg-surface text-text'
-              : 'text-text-muted hover:text-text'
+            activeTab === tab.id ? 'bg-surface text-text' : 'text-text-muted hover:text-text'
           "
           :aria-selected="activeTab === tab.id"
           @click="activeTab = tab.id"
         >
           {{ tab.label }}
+          <span
+            v-if="tab.id === 'session' && sessionListState.length > 0"
+            class="ml-1 font-mono text-[10px]"
+          >
+            {{ sessionRunningCount }}/{{ sessionListState.length }}
+          </span>
         </button>
       </div>
 
       <div class="ml-auto flex items-center gap-1.5">
+        <label
+          v-if="!collapsed"
+          class="flex items-center gap-1.5 rounded border border-border bg-surface px-1.5 py-0.5"
+        >
+          <select
+            v-model="level"
+            aria-label="Filter by level"
+            class="bg-surface font-mono text-[10.5px] text-text outline-none"
+          >
+            <option v-for="entry in LEVELS" :key="entry" :value="entry">
+              {{ entry }}
+            </option>
+          </select>
+        </label>
         <label
           v-if="!collapsed"
           class="flex items-center gap-1.5 rounded border border-border bg-surface px-1.5 py-0.5"
@@ -196,7 +253,7 @@ onBeforeUnmount(onPointerUp);
             type="search"
             placeholder="Filter output"
             aria-label="Filter terminal output"
-            class="w-36 bg-transparent font-mono text-[11px] text-text outline-none placeholder:text-text-muted"
+            class="w-36 bg-surface font-mono text-[11px] text-text outline-none placeholder:text-text-muted"
           />
         </label>
         <span v-if="!collapsed" class="font-mono text-[10.5px] text-text-muted">
@@ -214,6 +271,42 @@ onBeforeUnmount(onPointerUp);
           <ChevronDown v-else :size="14" :stroke-width="1.5" />
         </button>
       </div>
+    </div>
+
+    <div
+      v-if="!collapsed && activeTab === 'session' && sessionListState.length > 0"
+      class="flex shrink-0 items-center gap-0.5 overflow-x-auto border-t border-border px-2 py-1"
+      role="tablist"
+      aria-label="Sessions"
+    >
+      <button
+        v-for="session in sessionListState"
+        :key="session.sessionId"
+        type="button"
+        role="tab"
+        class="flex max-w-[180px] shrink-0 items-center gap-1.5 rounded px-1.5 py-0.5 font-mono text-[10.5px] transition-colors duration-150"
+        :class="
+          session.sessionId === sessionActiveId
+            ? 'bg-surface text-text'
+            : 'text-text-muted hover:bg-surface hover:text-text'
+        "
+        :aria-selected="session.sessionId === sessionActiveId"
+        :title="`${session.scriptName} → ${session.target}`"
+        @click="setActiveSession(session.sessionId)"
+      >
+        <span
+          class="h-1.5 w-1.5 shrink-0 rounded-full"
+          :class="
+            session.state === 'running'
+              ? 'bg-success'
+              : session.state === 'failed'
+                ? 'bg-destructive'
+                : 'bg-text-muted'
+          "
+        />
+        <span class="truncate">{{ session.scriptName }}</span>
+        <span class="shrink-0 text-text-muted">{{ session.state }}</span>
+      </button>
     </div>
 
     <div v-if="!collapsed" class="min-h-0 flex-1 overflow-y-auto py-1" aria-live="polite">

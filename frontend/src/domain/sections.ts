@@ -17,7 +17,7 @@ export interface SidebarSection {
 export const SIDEBAR_SECTIONS: readonly SidebarSection[] = [
   { id: "profiles", label: "Profiles", summary: "Saved run configurations" },
   { id: "targets", label: "Targets", summary: "Processes and installed apps" },
-  { id: "scripts", label: "Script Hub", summary: "Templates · local · CodeShare" }
+  { id: "scripts", label: "Scripts", summary: "Local scripts and saved hooks" }
 ];
 
 export function sectionLabel(id: SectionId): string {

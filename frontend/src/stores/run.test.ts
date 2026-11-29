@@ -1,0 +1,534 @@
+/**
+ * Run store: the pre-flight gate, the start/stop/restart transitions, and the
+ * profile round trip. Every test drives store actions the way the header does.
+ */
+
+import assert from "node:assert/strict";
+import { beforeEach, describe, it, mock } from "node:test";
+
+import type {
+  AppInfo,
+  ParameterSchema,
+  PreflightCheck,
+  PreflightCheckId,
+  PreflightReport,
+  PreflightRequest,
+  Profile,
+  ProfileSaveRequest,
+  SessionInfo,
+  SessionStartRequest,
+  ServerStatus
+} from "../ipc/types.ts";
+
+const APP_INFO: AppInfo = {
+  name: "Frida GUI Helper",
+  version: "1.0.9",
+  platform: "windows",
+  arch: "x86_64",
+  fridaTargetVersion: "17.2.17",
+  toolchainMode: "system"
+};
+
+const SERVER: ServerStatus = {
+  state: "running",
+  pid: "42",
+  path: "/data/local/tmp/frida-server",
+  serverVersion: "17.2.17",
+  cliVersion: "17.2.17",
+  versionMatch: true,
+  error: null
+};
+
+const CHECKS: PreflightCheck[] = (
+  ["device", "root", "abi", "cli", "server-binary", "server", "target"] as PreflightCheckId[]
+).map((id) => ({
+  id,
+  label: id,
+  status: "pass",
+  message: `${id} passed`,
+  action: null
+}));
+
+function report(ready: boolean, failing: PreflightCheckId | null = null): PreflightReport {
+  return {
+    ready,
+    deviceSerial: "S1",
+    abi: "arm64-v8a",
+    cliVersion: "17.2.17",
+    serverVersion: ready ? "17.2.17" : null,
+    serverPath: null,
+    targetAvailable: true,
+    checkedAt: "2025-01-01T00:00:00.000Z",
+    checks: CHECKS.map((entry) =>
+      entry.id === failing
+        ? { ...entry, status: "fail", message: `${entry.id} failed`, action: "repair it" }
+        : entry
+    )
+  };
+}
+
+function session(overrides: Partial<SessionInfo> = {}): SessionInfo {
+  return {
+    sessionId: "session-1",
+    serial: "S1",
+    mode: "attach",
+    targetKind: "package",
+    target: "com.example.target",
+    scriptName: "hook.js",
+    state: "running",
+    startedAt: "2025-01-01T00:00:00.000Z",
+    durationMs: 0,
+    logCount: 0,
+    ...overrides
+  };
+}
+
+function profile(overrides: Partial<Profile> = {}): Profile {
+  return {
+    id: "profile-1",
+    name: "Demo",
+    deviceSerial: "S1",
+    packageName: "com.example.target",
+    target: "com.example.target",
+    mode: "attach",
+    targetKind: "package",
+    scriptName: "hook.js",
+    scriptSource: "Java.perform(() => {});",
+    scriptID: "",
+    variables: {},
+    serverPath: "",
+    createdAt: "2025-01-01T00:00:00.000Z",
+    updatedAt: "2025-01-01T00:00:00.000Z",
+    lastRunAt: "",
+    ...overrides
+  };
+}
+
+/** Mutable transport: each test swaps in the behaviour it needs. */
+const transport = {
+  preflight: report(true) as PreflightReport,
+  preflightCalls: 0,
+  preflightRequests: [] as PreflightRequest[],
+  starts: [] as SessionStartRequest[],
+  stops: [] as string[],
+  restarts: [] as string[],
+  saves: [] as ProfileSaveRequest[],
+  schema: null as ParameterSchema | null,
+  startFails: false,
+  profiles: [] as Profile[],
+  removedProfiles: [] as string[]
+};
+
+mock.module("../ipc/client.ts", {
+  namedExports: {
+    getAppInfo: async () => APP_INFO,
+    isPreviewMode: () => false,
+    subscribeAppEvents: async () => () => {},
+
+    sessionList: async () => [],
+    sessionLogs: async () => [],
+    sessionStart: async (request: SessionStartRequest) => {
+      if (transport.startFails) {
+        throw new Error("the engine refused the start");
+      }
+      transport.starts.push(request);
+      return session({
+        sessionId: `session-${transport.starts.length}`,
+        mode: request.mode,
+        targetKind: request.targetKind,
+        target: request.target,
+        scriptName: request.scriptName ?? "untitled.js"
+      });
+    },
+    sessionStop: async (request: { sessionId: string }) => {
+      transport.stops.push(request.sessionId);
+      return session({
+        sessionId: request.sessionId,
+        state: "exited",
+        exitReason: "stopped"
+      });
+    },
+    sessionRestart: async (request: { sessionId: string }) => {
+      transport.restarts.push(request.sessionId);
+      // Mirrors `Frida::restart`: every restart mints a new session id.
+      return session({ sessionId: `restarted-${transport.restarts.length}` });
+    },
+
+    deviceList: async () => [
+      {
+        serial: "S1",
+        state: "device",
+        model: "Pixel",
+        product: null,
+        transportId: null,
+        isAuthorized: true
+      }
+    ],
+    deviceApps: async () => [],
+    deviceProcesses: async () => [],
+    serverStatus: async () => SERVER,
+    serverStart: async () => SERVER,
+    serverStop: async () => ({ wasRunning: true, detail: "" }),
+
+    preflightRun: async (request: PreflightRequest) => {
+      transport.preflightCalls += 1;
+      transport.preflightRequests.push(request);
+      return transport.preflight;
+    },
+    preflightRepair: async () => transport.preflight,
+
+    scriptParse: async () => transport.schema,
+
+    profileList: async () => transport.profiles,
+    profileGet: async (request: { id: string }) => profile({ id: request.id }),
+    profileSave: async (request: ProfileSaveRequest) => {
+      transport.saves.push(request);
+      return profile({
+        id: request.id ?? "saved",
+        name: request.name ?? "",
+        target: request.target ?? "",
+        mode: request.mode ?? "attach",
+        targetKind: request.targetKind ?? "package"
+      });
+    },
+    profileDelete: async (request: { id: string }) => {
+      transport.removedProfiles.push(request.id);
+      return null;
+    },
+    profileLast: async () => null,
+    profileMarkRun: async (request: { id: string }) => profile({ id: request.id }),
+
+    scriptLocalList: async () => [],
+    scriptLocalSave: async () => {
+      throw new Error("not stubbed");
+    },
+    scriptLocalDelete: async () => null,
+    scriptLocalRecordRun: async () => null
+  }
+});
+
+const device = await import("./device.ts");
+const preflight = await import("./preflight.ts");
+const run = await import("./run.ts");
+const sessions = await import("./sessions.ts");
+const workbench = await import("./workbench.ts");
+const params = await import("./params.ts");
+const editor = await import("./editor.ts");
+const profiles = await import("./profiles.ts");
+
+beforeEach(async () => {
+  transport.preflight = report(true);
+  transport.preflightCalls = 0;
+  transport.preflightRequests = [];
+  transport.starts = [];
+  transport.stops = [];
+  transport.restarts = [];
+  transport.saves = [];
+  transport.schema = null;
+  transport.startFails = false;
+  transport.profiles = [];
+  transport.removedProfiles = [];
+
+  device.clearDevices();
+  await device.refreshDevices();
+
+  sessions.clearSessions();
+  preflight.clearPreflight();
+  preflight.setAutoBeforeInject(false);
+  workbench.closePreflight();
+  workbench.toggleTerminal(true);
+  workbench.closeSaveProfile();
+
+  params.resetParameters();
+  editor.loadEditorDocument({
+    source: "Java.perform(() => {});",
+    name: "hook.js",
+    id: null
+  });
+
+  run.forgetRun();
+  run.setRunMode("attach");
+  run.setTargetKind("package");
+  run.chooseTarget("package", "com.example.target");
+});
+
+describe("target selection", () => {
+  it("normalises a pid selector when switching to spawn", () => {
+    run.chooseTarget("pid", "4242");
+    assert.equal(run.runTargetKind.value, "pid");
+
+    run.setRunMode("spawn");
+
+    assert.equal(run.runMode.value, "spawn");
+    assert.equal(run.runTargetKind.value, "package");
+    assert.equal(run.runTargetValue.value, "");
+  });
+
+  it("clears the value when switching how it is interpreted", () => {
+    run.chooseTarget("package", "com.example.target");
+
+    run.setTargetKind("name");
+
+    assert.equal(run.runTargetKind.value, "name");
+    assert.equal(run.runTargetValue.value, "");
+  });
+});
+
+describe("inject", () => {
+  it("starts immediately when auto pre-flight is off", async () => {
+    const outcome = await run.inject();
+
+    assert.equal(outcome.status, "started");
+    assert.equal(transport.preflightCalls, 0);
+    assert.equal(transport.starts.length, 1);
+    assert.equal(transport.starts[0]?.serial, "S1");
+    assert.equal(transport.starts[0]?.target, "com.example.target");
+    assert.equal(transport.starts[0]?.scriptSource, "Java.perform(() => {});");
+    assert.equal(run.runSessionLive.value, true);
+  });
+
+  it("runs pre-flight first when the preference is on, and proceeds when ready", async () => {
+    preflight.setAutoBeforeInject(true);
+
+    const outcome = await run.inject();
+
+    assert.equal(outcome.status, "started");
+    assert.equal(transport.preflightCalls, 1);
+    assert.equal(transport.starts.length, 1);
+  });
+
+  it("blocks the run on a failing report and opens the dialog", async () => {
+    preflight.setAutoBeforeInject(true);
+    transport.preflight = report(false, "server");
+
+    const outcome = await run.inject();
+
+    assert.equal(outcome.status, "blocked");
+    assert.equal(transport.starts.length, 0);
+    assert.equal(workbench.workbenchPreflightOpen.value, true);
+  });
+
+  it("refuses without a target", async () => {
+    run.chooseTarget("package", "");
+
+    const outcome = await run.inject();
+
+    assert.equal(outcome.status, "unavailable");
+    assert.equal(transport.starts.length, 0);
+  });
+
+  it("refuses a pid target that is not a number", async () => {
+    run.chooseTarget("pid", "not-a-pid");
+
+    const outcome = await run.inject();
+
+    assert.equal(outcome.status, "unavailable");
+    assert.equal(transport.starts.length, 0);
+  });
+
+  it("refuses while a required parameter is empty", async () => {
+    transport.schema = {
+      name: "Demo",
+      description: "",
+      parameters: [
+        {
+          name: "targetClass",
+          label: "Target class",
+          description: "",
+          placeholder: "",
+          type: "string",
+          required: true,
+          hasDefault: false
+        }
+      ]
+    };
+    await params.refreshSchema("source");
+
+    const outcome = await run.inject();
+
+    assert.equal(outcome.status, "unavailable");
+    assert.equal(transport.starts.length, 0);
+  });
+
+  it("reports a failed start without claiming a session", async () => {
+    transport.startFails = true;
+
+    const outcome = await run.inject();
+
+    assert.equal(outcome.status, "failed");
+    assert.equal(transport.starts.length, 0);
+    assert.equal(run.runSession.value, null);
+    assert.equal(run.runError.value?.code, "internal");
+  });
+});
+
+describe("stop and re-inject", () => {
+  it("stops the session this run started", async () => {
+    await run.inject();
+    const id = run.runSession.value?.sessionId;
+
+    const outcome = await run.stopActiveRun();
+
+    assert.equal(outcome.status, "stopped");
+    assert.deepEqual(transport.stops, [id]);
+    assert.equal(run.runSessionLive.value, false);
+  });
+
+  it("re-injects after the session exited", async () => {
+    await run.inject();
+    const id = run.runSession.value?.sessionId;
+    await run.stopActiveRun();
+
+    const outcome = await run.reinject();
+
+    assert.equal(outcome.status, "started");
+    assert.deepEqual(transport.restarts, [id]);
+  });
+
+  it("adopts the restarted session id so stop and re-inject keep working", async () => {
+    await run.inject();
+    const original = run.runSession.value?.sessionId;
+    assert.equal(original, "session-1");
+
+    const outcome = await run.reinject();
+
+    assert.equal(outcome.status, "started");
+    assert.equal(run.runSession.value?.sessionId, "restarted-1");
+    assert.notEqual(run.runSession.value?.sessionId, original);
+    assert.equal(run.runSessionLive.value, true);
+
+    await run.stopActiveRun();
+    assert.deepEqual(transport.stops, ["restarted-1"]);
+
+    await run.reinject();
+    assert.deepEqual(transport.restarts, ["session-1", "restarted-1"]);
+    assert.equal(run.runSession.value?.sessionId, "restarted-2");
+  });
+
+  it("refuses to re-inject before the first start", async () => {
+    const outcome = await run.reinject();
+
+    assert.equal(outcome.status, "unavailable");
+    assert.equal(transport.restarts.length, 0);
+  });
+
+  it("honours the pre-flight gate before a restart", async () => {
+    await run.inject();
+    preflight.setAutoBeforeInject(true);
+    transport.preflight = report(false, "root");
+
+    const outcome = await run.reinject();
+
+    assert.equal(outcome.status, "blocked");
+    assert.equal(transport.restarts.length, 0);
+  });
+
+  it("validates the restarted session's own target, not a target changed since", async () => {
+    await run.inject();
+    run.chooseTarget("package", "com.example.other");
+    preflight.setAutoBeforeInject(true);
+    transport.preflight = report(true);
+
+    const outcome = await run.reinject();
+
+    assert.equal(outcome.status, "started");
+    assert.equal(transport.preflightRequests.length, 1);
+    assert.deepEqual(transport.preflightRequests[0]?.target, {
+      kind: "package",
+      value: "com.example.target"
+    });
+  });
+});
+
+describe("profiles", () => {
+  it("loads a profile into the target, the mode, and the editor", () => {
+    run.applyProfile(
+      profile({
+        mode: "spawn",
+        target: "com.example.demo",
+        targetKind: "package",
+        scriptSource: "console.log('demo');",
+        scriptName: "demo.js"
+      })
+    );
+
+    assert.equal(run.runMode.value, "spawn");
+    assert.equal(run.runTargetValue.value, "com.example.demo");
+    assert.equal(editor.editorSource.value, "console.log('demo');");
+    assert.equal(editor.editorScriptName.value, "demo.js");
+  });
+
+  it("runs a profile with its own mode and target", async () => {
+    const outcome = await run.runProfile(
+      profile({ mode: "spawn", target: "com.example.demo" })
+    );
+
+    assert.equal(outcome.status, "started");
+    assert.equal(transport.starts.length, 1);
+    assert.equal(transport.starts[0]?.mode, "spawn");
+    assert.equal(transport.starts[0]?.target, "com.example.demo");
+  });
+
+  it("updates the active profile in place and pre-fills its name", async () => {
+    transport.profiles = [profile({ id: "profile-1", name: "Demo profile" })];
+    await profiles.refreshProfiles();
+    run.applyProfile(transport.profiles[0] as Profile);
+
+    assert.equal(run.runDefaultProfileName.value, "Demo profile");
+    assert.equal(run.runUpdatingProfile.value, true);
+
+    const saved = await run.saveCurrentProfile("Renamed profile");
+
+    assert.equal(saved?.id, "profile-1");
+    assert.equal(transport.saves[0]?.id, "profile-1");
+    assert.equal(transport.saves[0]?.name, "Renamed profile");
+  });
+
+  it("does not carry a deleted profile id into the next save", async () => {
+    transport.profiles = [profile({ id: "profile-1", name: "Demo profile" })];
+    await profiles.refreshProfiles();
+    run.applyProfile(transport.profiles[0] as Profile);
+    assert.equal(run.runActiveProfileId.value, "profile-1");
+
+    const removed = await run.deleteRunProfile("profile-1");
+
+    assert.equal(removed, true);
+    assert.equal(run.runActiveProfileId.value, null);
+    assert.equal(run.runUpdatingProfile.value, false);
+
+    await run.saveCurrentProfile("Fresh profile");
+
+    assert.equal(transport.saves[0]?.id, undefined);
+    assert.deepEqual(transport.removedProfiles, ["profile-1"]);
+  });
+
+  it("saves the current context and parameter values", async () => {
+    transport.schema = {
+      name: "Demo",
+      description: "",
+      parameters: [
+        {
+          name: "flag",
+          label: "Flag",
+          description: "",
+          placeholder: "",
+          type: "boolean",
+          required: false,
+          hasDefault: true,
+          default: true
+        }
+      ]
+    };
+    await params.refreshSchema("source");
+
+    const saved = await run.saveCurrentProfile("My profile");
+
+    assert.equal(saved?.name, "My profile");
+    assert.equal(transport.saves.length, 1);
+    assert.equal(transport.saves[0]?.name, "My profile");
+    assert.equal(transport.saves[0]?.deviceSerial, "S1");
+    assert.equal(transport.saves[0]?.target, "com.example.target");
+    assert.equal(transport.saves[0]?.scriptSource, "Java.perform(() => {});");
+    assert.deepEqual(transport.saves[0]?.variables, { flag: "true" });
+  });
+});
