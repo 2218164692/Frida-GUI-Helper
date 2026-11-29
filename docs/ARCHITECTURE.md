@@ -1691,6 +1691,28 @@ stub CLI that emits scripted streams, with the bounded reader tested directly;
 `commands` is covered by a small integration test per group, not by duplicating
 core assertions.
 
+### Release pipeline and size budgets
+
+`.github/workflows/ci.yml` runs the primary gate on `windows-latest` (version
+SSOT, frontend audit/test/build, the 1.5 MB `frontend/dist` budget, then Rust
+fmt/clippy/test) plus a `unix-check` job on `ubuntu-latest` that installs the
+Tauri 2 Linux dependencies and runs `cargo check --all-targets`, so
+`platform/unix.rs` cannot rot unnoticed.
+
+`.github/workflows/release.yml` repeats every gate, then ships two Windows x64
+artifacts from one build: the NSIS installer and a portable ZIP holding
+`Frida-GUI-Helper.exe` with `LICENSE`, `README.md`, and `README-CN.md`. Both are
+hard-gated below 15 MB, checksummed into a two-entry `SHA256SUMS`
+(`<hash> *<filename>`), and published to the workflow run and the tag release.
+Release-notes templates expand `{{SHA256_NSIS}}` and `{{SHA256_PORTABLE}}`; the
+legacy `{{SHA256}}` placeholder still resolves, to the NSIS digest.
+
+The frontend budget is a CI gate, not a convention: `frontend/dist` is embedded
+in the executable, so a Monaco-sized chunk would surface in the installer first.
+`src-tauri/Cargo.toml` carries a `[profile.release]` table (`codegen-units = 1`,
+`lto = true`, `opt-level = "s"`, `panic = "abort"`, `strip = true`) that keeps
+the generated executable in single-digit megabytes.
+
 ---
 
 ## 11. Risks and open questions

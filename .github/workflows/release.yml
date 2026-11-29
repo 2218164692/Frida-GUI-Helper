@@ -10,7 +10,10 @@ permissions:
   contents: write
 
 jobs:
-  installer:
+  # One Windows x64 job produces two artifacts from the same build: the NSIS
+  # installer and a portable ZIP. Both are gated at 15 MB, checksummed into
+  # SHA256SUMS, and attached to the tag release together.
+  package:
     runs-on: windows-latest
     timeout-minutes: 45
 
@@ -60,6 +63,23 @@ jobs:
       - name: Build frontend
         run: npm --prefix frontend run build
 
+      - name: Verify frontend bundle budget
+        shell: pwsh
+        run: |
+          $budget = 1572864  # 1.5 MB
+          $files = @(Get-ChildItem -Path frontend/dist -Recurse -File)
+          if ($files.Count -eq 0) {
+            throw "frontend/dist contains no files; the build produced no bundle"
+          }
+
+          $total = ($files | Measure-Object -Property Length -Sum).Sum
+          $largest = $files | Sort-Object -Property Length -Descending | Select-Object -First 1
+          "frontend/dist: $($files.Count) files, $total bytes; largest $($largest.Name) ($($largest.Length) bytes)"
+
+          if ($total -ge $budget) {
+            throw "frontend/dist is $total bytes, at or above the $budget byte (1.5 MB) budget"
+          }
+
       # A tag publishes whatever passes these gates. They mirror ci.yml so a
       # release can never ship code the pull request checks would reject.
       - name: Check Rust formatting
@@ -74,55 +94,139 @@ jobs:
       - name: Install Tauri CLI
         run: cargo install tauri-cli --version "^2" --locked
 
-      # The NSIS bundle is the shipped artifact. It embeds `frontend/dist`,
+      # The NSIS bundle is the shipped installer. It embeds `frontend/dist`,
       # which the step above produced, and is signed by nothing: the release
       # publishes a SHA-256 digest so a download can be verified.
       - name: Build installer
         working-directory: src-tauri
         run: cargo tauri build --bundles nsis
 
-      - name: Generate checksum
-        id: artifact
+      # Both artifacts come out of this one build. `release/` is a git-ignored
+      # scratch directory, never a committed payload.
+      - name: Package Windows artifacts
+        id: artifacts
         shell: pwsh
         run: |
+          $ErrorActionPreference = 'Stop'
           $version = (Get-Content VERSION -Raw).Trim()
-          $bundle = Get-ChildItem -Path "src-tauri/target/release/bundle/nsis" -Filter "*-setup.exe" |
+          $ceiling = 15 * 1024 * 1024  # 15 MB, the lightweight redline
+
+          # Fails the release when an artifact reaches the ceiling. Recorded
+          # sizes go to the step summary so the shipped footprint is auditable.
+          function Assert-ArtifactSize {
+            param([Parameter(Mandatory)][string]$Path, [Parameter(Mandatory)][string]$Label)
+
+            $size = (Get-Item -LiteralPath $Path).Length
+            $mib = [math]::Round($size / 1MB, 2)
+            Write-Host "    $Label : $size bytes ($mib MB)"
+            if ($size -ge $ceiling) {
+              throw "$Label is $size bytes ($mib MB), at or above the 15 MB lightweight ceiling"
+            }
+            return [pscustomobject]@{ Label = $Label; Bytes = $size; MiB = $mib }
+          }
+
+          New-Item -ItemType Directory -Path release -Force | Out-Null
+
+          $bundle = Get-ChildItem -Path "src-tauri/target/release/bundle/nsis" -Filter "*-setup.exe" -ErrorAction SilentlyContinue |
             Select-Object -First 1
           if ($null -eq $bundle) {
             throw "The NSIS bundle was not produced"
           }
 
           $installer = "release/Frida-GUI-Helper-v$version-windows-x64-setup.exe"
-          New-Item -ItemType Directory -Path release -Force | Out-Null
           Copy-Item -LiteralPath $bundle.FullName -Destination $installer
 
-          $hash = (Get-FileHash -LiteralPath $installer -Algorithm SHA256).Hash.ToLowerInvariant()
-          "$hash *$(Split-Path -Leaf $installer)" |
-            Set-Content -LiteralPath release/SHA256SUMS -Encoding ascii
+          # The portable package is the same executable without an installer:
+          # unpack, run, and the docs travel with it.
+          $executable = "src-tauri/target/release/frida-gui-helper.exe"
+          if (-not (Test-Path -LiteralPath $executable -PathType Leaf)) {
+            throw "The release executable was not produced at $executable"
+          }
+
+          $staging = Join-Path $env:RUNNER_TEMP "portable"
+          if (Test-Path -LiteralPath $staging) {
+            Remove-Item -LiteralPath $staging -Recurse -Force
+          }
+          New-Item -ItemType Directory -Path $staging -Force | Out-Null
+          Copy-Item -LiteralPath $executable -Destination (Join-Path $staging "Frida-GUI-Helper.exe")
+          foreach ($document in @("LICENSE", "README.md", "README-CN.md")) {
+            if (-not (Test-Path -LiteralPath $document -PathType Leaf)) {
+              throw "The portable package requires $document"
+            }
+            Copy-Item -LiteralPath $document -Destination $staging
+          }
+
+          $portable = "release/Frida-GUI-Helper-v$version-windows-x64-portable.zip"
+          Compress-Archive -Path (Join-Path $staging "*") -DestinationPath $portable -CompressionLevel Optimal -Force
+          Remove-Item -LiteralPath $staging -Recurse -Force
+
+          $measured = @(
+            Assert-ArtifactSize -Path $installer -Label "NSIS installer"
+            Assert-ArtifactSize -Path $portable -Label "Portable ZIP"
+          )
+
+          $summary = @("| Artifact | Bytes | Size |", "| --- | --- | --- |") +
+            ($measured | ForEach-Object { "| $($_.Label) | $($_.Bytes) | $($_.MiB) MB |" })
+          $summary | Add-Content -LiteralPath $env:GITHUB_STEP_SUMMARY -Encoding utf8
+
+          "installer=$installer" >> $env:GITHUB_OUTPUT
+          "portable=$portable" >> $env:GITHUB_OUTPUT
+
+      # `sha256sum -c` compatible: lowercase digest, two spaces, asterisk, then
+      # the bare file name of each artifact in release/.
+      - name: Generate checksums and release notes
+        shell: pwsh
+        run: |
+          $ErrorActionPreference = 'Stop'
+          $version = (Get-Content VERSION -Raw).Trim()
+
+          $artifacts = @(
+            "release/Frida-GUI-Helper-v$version-windows-x64-setup.exe"
+            "release/Frida-GUI-Helper-v$version-windows-x64-portable.zip"
+          )
+
+          $digests = [ordered]@{}
+          $lines = foreach ($artifact in $artifacts) {
+            if (-not (Test-Path -LiteralPath $artifact -PathType Leaf)) {
+              throw "$artifact is missing; SHA256SUMS must describe every published file"
+            }
+            $hash = (Get-FileHash -LiteralPath $artifact -Algorithm SHA256).Hash.ToLowerInvariant()
+            $digests[(Split-Path -Leaf $artifact)] = $hash
+            "$hash *$(Split-Path -Leaf $artifact)"
+          }
+          $lines | Set-Content -LiteralPath release/SHA256SUMS -Encoding ascii
+
+          $nsisHash = $digests["Frida-GUI-Helper-v$version-windows-x64-setup.exe"]
+          $portableHash = $digests["Frida-GUI-Helper-v$version-windows-x64-portable.zip"]
 
           # The notes template is optional until the release milestone adds one;
-          # a tag must never fail because prose is missing.
+          # a tag must never fail because prose is missing. `{{SHA256}}` is the
+          # v1.0.9 placeholder and still resolves, to the installer digest.
           $notesTemplate = ".github/release-notes/v$version.md"
           if (Test-Path -LiteralPath $notesTemplate -PathType Leaf) {
-            $notes = (Get-Content -LiteralPath $notesTemplate -Raw).Replace("{{SHA256}}", $hash)
+            $template = Get-Content -LiteralPath $notesTemplate -Raw
+            $notes = $template.Replace("{{SHA256_NSIS}}", $nsisHash)
+            $notes = $notes.Replace("{{SHA256_PORTABLE}}", $portableHash)
+            $notes = $notes.Replace("{{SHA256}}", $nsisHash)
           }
           else {
             $notes = @(
               "Frida GUI Helper $version for Windows (x64)."
               ""
-              "SHA-256: $hash"
+              "- Installer: ``Frida-GUI-Helper-v$version-windows-x64-setup.exe`` (SHA-256: $nsisHash)"
+              "- Portable: ``Frida-GUI-Helper-v$version-windows-x64-portable.zip`` (SHA-256: $portableHash)"
               ""
               "See README.md for installation, requirements, and verification steps."
             ) -join "`n"
           }
           $notes | Set-Content -LiteralPath release/RELEASE_NOTES.md -Encoding utf8
-          "installer=$installer" >> $env:GITHUB_OUTPUT
 
       - uses: actions/upload-artifact@v4
         with:
-          name: Frida-GUI-Helper-Windows-Installer
+          name: Frida-GUI-Helper-Windows-x64
           path: |
-            ${{ steps.artifact.outputs.installer }}
+            ${{ steps.artifacts.outputs.installer }}
+            ${{ steps.artifacts.outputs.portable }}
             release/SHA256SUMS
             release/RELEASE_NOTES.md
 
@@ -133,5 +237,6 @@ jobs:
           name: Frida GUI Helper ${{ github.ref_name }}
           body_path: release/RELEASE_NOTES.md
           files: |
-            ${{ steps.artifact.outputs.installer }}
+            ${{ steps.artifacts.outputs.installer }}
+            ${{ steps.artifacts.outputs.portable }}
             release/SHA256SUMS

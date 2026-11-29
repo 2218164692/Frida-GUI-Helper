@@ -9,6 +9,9 @@ permissions:
   contents: read
 
 jobs:
+  # The primary gate. Windows is the shipping target, so every check that can
+  # fail a release runs here: version SSOT, frontend audit/test/build and its
+  # size budget, then the Rust format, lint, and test suite.
   test:
     runs-on: windows-latest
     timeout-minutes: 30
@@ -60,6 +63,26 @@ jobs:
       - name: Build frontend
         run: npm --prefix frontend run build
 
+      # Lightweight is a budget with a gate, not an intention. `dist/` is
+      # embedded in the executable, so a Monaco-sized chunk would surface in the
+      # installer first; fail here instead, where the cause is obvious.
+      - name: Verify frontend bundle budget
+        shell: pwsh
+        run: |
+          $budget = 1572864  # 1.5 MB
+          $files = @(Get-ChildItem -Path frontend/dist -Recurse -File)
+          if ($files.Count -eq 0) {
+            throw "frontend/dist contains no files; the build produced no bundle"
+          }
+
+          $total = ($files | Measure-Object -Property Length -Sum).Sum
+          $largest = $files | Sort-Object -Property Length -Descending | Select-Object -First 1
+          "frontend/dist: $($files.Count) files, $total bytes; largest $($largest.Name) ($($largest.Length) bytes)"
+
+          if ($total -ge $budget) {
+            throw "frontend/dist is $total bytes, at or above the $budget byte (1.5 MB) budget"
+          }
+
       - name: Check Rust formatting
         run: cargo fmt --manifest-path src-tauri/Cargo.toml --all -- --check
 
@@ -68,3 +91,56 @@ jobs:
 
       - name: Test Rust crates
         run: cargo test --manifest-path src-tauri/Cargo.toml
+
+  # Windows is the primary target, so the Unix adapter (`platform/unix.rs`, the
+  # Unix-only process-group kill) would otherwise rot until someone tried a mac
+  # or Linux build. `cargo check --all-targets` compiles the library, the
+  # binary, and every test under the cfg(unix) branches.
+  unix-check:
+    runs-on: ubuntu-latest
+    timeout-minutes: 40
+
+    steps:
+      - uses: actions/checkout@v4
+
+      - uses: actions/setup-node@v4
+        with:
+          node-version: 22
+          cache: npm
+          cache-dependency-path: frontend/package-lock.json
+
+      - uses: dtolnay/rust-toolchain@stable
+
+      - uses: Swatinem/rust-cache@v2
+        with:
+          workspaces: src-tauri -> target
+
+      # Tauri 2 on Linux links against GTK 3 / WebKitGTK 4.1 and, for tray and
+      # indicator code, libayatana-appindicator. `patchelf` and `librsvg2-dev`
+      # are needed by the bundler and the icon pipeline respectively.
+      - name: Install Tauri Linux dependencies
+        run: |
+          sudo apt-get update
+          sudo apt-get install --no-install-recommends --yes \
+            build-essential \
+            curl \
+            file \
+            libayatana-appindicator3-dev \
+            librsvg2-dev \
+            libssl-dev \
+            libwebkit2gtk-4.1-dev \
+            libxdo-dev \
+            patchelf \
+            wget
+
+      - name: Install frontend dependencies
+        working-directory: frontend
+        run: npm ci
+
+      # `tauri::generate_context!()` reads ../frontend/dist at compile time, so
+      # the bundle must exist before `cargo check` runs here too.
+      - name: Build frontend
+        run: npm --prefix frontend run build
+
+      - name: Check Rust crates on Linux
+        run: cargo check --manifest-path src-tauri/Cargo.toml --all-targets

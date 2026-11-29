@@ -90,7 +90,8 @@ const moduleName = {{moduleName}};
 
 ## 快速开始
 
-1. 从 Release 下载 `Frida-GUI-Helper-v*-windows-x64-setup.exe`，并用
+1. 从 Release 下载 `Frida-GUI-Helper-v*-windows-x64-setup.exe`（安装包）或
+   `Frida-GUI-Helper-v*-windows-x64-portable.zip`（解压即用），并用
    `SHA256SUMS` 校验。
 2. 启动 Frida GUI Helper，在左侧设备切换器中选择设备。
 3. 查看底部工具链状态。若 `adb` 或 `frida` 缺失，在设置中填写路径覆盖，或按设备
@@ -156,8 +157,8 @@ cargo tauri build --bundles nsis
 
 产物位于
 `src-tauri/target/release/bundle/nsis/Frida GUI Helper_<version>_x64-setup.exe`。
-CI 与发布工作流执行相同的前端、Rust 和版本门禁；发布时会在安装包旁提供
-SHA-256 校验文件。
+CI 与发布工作流执行相同的前端、Rust 和版本门禁；发布时会同时提供安装包、便携
+ZIP 以及覆盖两者的双条目 `SHA256SUMS`。
 
 ## 常见问题排查
 

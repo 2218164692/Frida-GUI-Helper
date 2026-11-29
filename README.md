@@ -99,8 +99,9 @@ const moduleName = {{moduleName}};
 
 ## Quick Start
 
-1. Download `Frida-GUI-Helper-v*-windows-x64-setup.exe` from Releases and verify
-   it against `SHA256SUMS`.
+1. Download `Frida-GUI-Helper-v*-windows-x64-setup.exe` (installer) or
+   `Frida-GUI-Helper-v*-windows-x64-portable.zip` (unpack and run) from Releases,
+   and verify it against `SHA256SUMS`.
 2. Start Frida GUI Helper and select the device in the sidebar.
 3. Open the toolchain status strip. If `adb` or `frida` is missing, set an
    override in Settings, or fetch the single ABI artifact for this device.
@@ -172,7 +173,8 @@ cargo tauri build --bundles nsis
 The artifact is written to
 `src-tauri/target/release/bundle/nsis/Frida GUI Helper_<version>_x64-setup.exe`.
 CI and the release workflow run the same frontend, Rust, and version gates; the
-release publishes a SHA-256 checksum next to the installer.
+release publishes the installer, a portable ZIP, and a two-entry `SHA256SUMS`
+covering both.
 
 ## Troubleshooting
 

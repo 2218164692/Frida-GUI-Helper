@@ -48,3 +48,15 @@ tokio = { version = "1", features = ["macros", "rt", "rt-multi-thread", "time"] 
 # The `test` feature adds the mock runtime, so a command's `State` argument can
 # be exercised without a window: no extra crates, no webview.
 tauri = { version = "2", features = ["test"] }
+
+# Shipped Windows binary, not a workspace or dependency table: this table must
+# stay outside [package] so the version gate keeps reading only [package].version.
+# `opt-level = "s"` plus full LTO trades build time for a smaller executable;
+# `panic = "abort"` drops the unwinding tables; `strip = true` removes symbols
+# the release never needs. Together they keep the installer under 15 MB.
+[profile.release]
+codegen-units = 1
+lto = true
+opt-level = "s"
+panic = "abort"
+strip = true

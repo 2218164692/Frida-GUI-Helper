@@ -603,6 +603,28 @@ version = "1.0.9"
 "@
                 })
 
+        (New-SelfTestCase -Name 'ignores a [profile.release] table appended after [package]' -Expect pass `
+                -Files (New-VersionFixture) -ExpectCargoVersion $expectedVersion `
+                -Prepare {
+                    param($files)
+                    $files['src-tauri/Cargo.toml'] = @"
+[package]
+name = "frida-gui-helper"
+version = "1.0.9"
+edition = "2021"
+
+[dev-dependencies]
+tauri = { version = "2", features = ["test"] }
+
+[profile.release]
+codegen-units = 1
+lto = true
+opt-level = "s"
+panic = "abort"
+strip = true
+"@
+                })
+
         (New-SelfTestCase -Name 'fails when only dependency versions match VERSION' -Expect fail `
                 -Files (New-VersionFixture) -ExpectFailureIn 'src-tauri/Cargo.toml' `
                 -Prepare {
