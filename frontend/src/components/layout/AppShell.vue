@@ -19,8 +19,6 @@ import {
   closeSaveProfile,
   toggleTerminal,
   toggleParameters,
-  workbenchHandshake,
-  workbenchLines,
   workbenchPreflightOpen,
   workbenchSaveProfileOpen,
   workbenchTerminalCollapsed
@@ -53,8 +51,6 @@ watch(parameterSchema, (next, previous) => {
       class="shell-terminal"
       :collapsed="workbenchTerminalCollapsed"
       :height="workspaceTerminalHeight"
-      :handshake="workbenchHandshake"
-      :lines="workbenchLines"
       @toggle="toggleTerminal()"
       @resize="setTerminalHeight($event)"
     />

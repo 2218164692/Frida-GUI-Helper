@@ -42,6 +42,7 @@ mock.module("../ipc/client.ts", {
     sessionStop: async () => {
       throw new Error("not stubbed");
     },
+    diagnosticsClassify: async () => null,
     sessionRestart: async () => {
       throw new Error("not stubbed");
     }

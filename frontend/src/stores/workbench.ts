@@ -52,6 +52,8 @@ const saveProfileOpen = ref(false);
 const parametersOpen = ref(false);
 const lines = ref<WorkbenchLine[]>([]);
 const lastFinding = ref<DiagnosticFinding | null>(null);
+/** When the last finding arrived, so two sources can be ordered. */
+const lastFindingAt = ref<string | null>(null);
 
 let lineSequence = 0;
 let unsubscribe: Unsubscribe | null = null;
@@ -96,12 +98,18 @@ function recordLine(
 
   if (finding !== undefined) {
     lastFinding.value = finding;
+    lastFindingAt.value = at;
   }
 }
 
 /** Records one line from outside the store — a store action or a test. */
 export function recordNote(message: string, level: LogLevel = "info", source = "workbench"): void {
   recordLine(level, source, message);
+}
+
+/** Empties the application log; the retained finding is a diagnosis, not a line. */
+export function clearWorkbenchLines(): void {
+  lines.value = [];
 }
 
 function progressMessage(event: RuntimeProgressEvent): string {
@@ -306,3 +314,4 @@ export const workbenchSaveProfileOpen = computed(() => saveProfileOpen.value);
 export const workbenchParametersOpen = computed(() => parametersOpen.value);
 export const workbenchLines = computed(() => lines.value);
 export const workbenchFinding = computed(() => lastFinding.value);
+export const workbenchFindingAt = computed(() => lastFindingAt.value);

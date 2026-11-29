@@ -65,8 +65,8 @@ beforeEach(async () => {
 
 describe("terminal height", () => {
   it("clamps to the range the Rust storage accepts", () => {
-    assert.equal(store.MIN_TERMINAL_HEIGHT, 120);
-    assert.equal(store.setTerminalHeight(10), 120);
+    assert.equal(store.MIN_TERMINAL_HEIGHT, 160);
+    assert.equal(store.setTerminalHeight(10), 160);
     assert.equal(store.setTerminalHeight(5000), 800);
   });
 

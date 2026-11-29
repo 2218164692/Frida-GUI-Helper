@@ -148,6 +148,7 @@ mock.module("../ipc/client.ts", {
         exitReason: "stopped"
       });
     },
+    diagnosticsClassify: async () => null,
     sessionRestart: async (request: { sessionId: string }) => {
       transport.restarts.push(request.sessionId);
       // Mirrors `Frida::restart`: every restart mints a new session id.

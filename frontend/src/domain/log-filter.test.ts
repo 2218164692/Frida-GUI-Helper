@@ -1,0 +1,274 @@
+/**
+ * Terminal view rules: level/stream/keyword filtering, the sequence merge
+ * between history and live events, the 1,000-line cap, and copy text.
+ *
+ * Pure functions tested directly — no Vue, no IPC, no DOM.
+ */
+
+import assert from "node:assert/strict";
+import { describe, it } from "node:test";
+
+import {
+  DEFAULT_LOG_FILTER,
+  MAX_VIEW_LINES,
+  capLines,
+  filterLines,
+  formatClock,
+  formatLineForCopy,
+  formatLinesForCopy,
+  insertLine,
+  isFilterActive,
+  matchesFilter,
+  mergeSessionLines,
+  toggleLevel,
+  toggleStream,
+  viewLines,
+  withKeyword,
+  type ViewLine
+} from "./log-filter.ts";
+import type { SessionLogEntry } from "../ipc/types.ts";
+
+function line(
+  message: string,
+  level: ViewLine["level"] = "info",
+  stream: ViewLine["stream"] = "stdout",
+  source?: string
+): ViewLine {
+  return { id: message, level, stream, message, ...(source === undefined ? {} : { source }) };
+}
+
+function entry(sequence: number, message = `line ${sequence}`): SessionLogEntry {
+  return {
+    sessionId: "s1",
+    sequence,
+    timestamp: "2025-01-01T12:00:00.000Z",
+    stream: "stdout",
+    level: "info",
+    message
+  };
+}
+
+describe("filter state", () => {
+  it("treats an empty filter as no restriction", () => {
+    assert.equal(isFilterActive(DEFAULT_LOG_FILTER), false);
+    assert.equal(isFilterActive({ levels: ["error"], streams: [], keyword: "" }), true);
+    assert.equal(isFilterActive({ levels: [], streams: [], keyword: "  " }), false);
+  });
+
+  it("toggles levels and returns to the unrestricted filter when the last goes", () => {
+    const one = toggleLevel(DEFAULT_LOG_FILTER, "error");
+    assert.deepEqual(one.levels, ["error"]);
+
+    const two = toggleLevel(one, "warn");
+    assert.deepEqual(two.levels, ["error", "warn"]);
+
+    assert.deepEqual(toggleLevel(two, "error").levels, ["warn"]);
+    assert.deepEqual(toggleLevel(toggleLevel(two, "error"), "warn").levels, []);
+  });
+
+  it("toggles streams the same way", () => {
+    const one = toggleStream(DEFAULT_LOG_FILTER, "stderr");
+    assert.deepEqual(one.streams, ["stderr"]);
+    assert.deepEqual(toggleStream(one, "stderr").streams, []);
+  });
+
+  it("keeps the other axes when one changes", () => {
+    const filtered = withKeyword(toggleLevel(DEFAULT_LOG_FILTER, "info"), "dex");
+
+    assert.deepEqual(filtered, { levels: ["info"], streams: [], keyword: "dex" });
+  });
+});
+
+describe("matching", () => {
+  const lines = [
+    line("injected script", "info", "system", "run"),
+    line("ClassNotFoundError: com.example", "error", "stderr", "frida"),
+    line("warn: slow upload", "warn", "stdout")
+  ];
+
+  it("shows everything for the default filter", () => {
+    assert.deepEqual(filterLines(lines, DEFAULT_LOG_FILTER), lines);
+  });
+
+  it("filters by level", () => {
+    const filter = toggleLevel(DEFAULT_LOG_FILTER, "error");
+
+    assert.deepEqual(
+      filterLines(lines, filter).map((row) => row.message),
+      ["ClassNotFoundError: com.example"]
+    );
+  });
+
+  it("filters by stream", () => {
+    const filter = toggleStream(DEFAULT_LOG_FILTER, "system");
+
+    assert.deepEqual(
+      filterLines(lines, filter).map((row) => row.message),
+      ["injected script"]
+    );
+  });
+
+  it("matches the keyword case-insensitively in the message and the source", () => {
+    assert.deepEqual(
+      filterLines(lines, withKeyword(DEFAULT_LOG_FILTER, "CLASSNOTFOUND")).map((row) => row.level),
+      ["error"]
+    );
+    assert.deepEqual(
+      filterLines(lines, withKeyword(DEFAULT_LOG_FILTER, "frida")).map((row) => row.message),
+      ["ClassNotFoundError: com.example"]
+    );
+  });
+
+  it("combines level and keyword with AND", () => {
+    const filter = withKeyword(toggleLevel(DEFAULT_LOG_FILTER, "warn"), "slow");
+
+    assert.deepEqual(
+      filterLines(lines, filter).map((row) => row.message),
+      ["warn: slow upload"]
+    );
+    assert.equal(matchesFilter(lines[0] as ViewLine, filter), false);
+  });
+
+  it("never mutates the input", () => {
+    const before = [...lines];
+    filterLines(lines, { levels: ["error"], streams: [], keyword: "x" });
+
+    assert.deepEqual(lines, before);
+  });
+});
+
+describe("retention cap", () => {
+  it("keeps the newest lines and drops the oldest", () => {
+    const lines = Array.from({ length: MAX_VIEW_LINES + 3 }, (_, index) => index);
+
+    const capped = capLines(lines);
+
+    assert.equal(capped.length, MAX_VIEW_LINES);
+    assert.equal(capped[0], 3);
+    assert.equal(capped[capped.length - 1], MAX_VIEW_LINES + 2);
+  });
+
+  it("caps before filtering, so the view never holds more than the cap", () => {
+    const rows = Array.from({ length: MAX_VIEW_LINES + 10 }, (_, index) =>
+      line(`row ${index}`, index === 0 ? "error" : "info")
+    );
+
+    const view = viewLines(rows, toggleLevel(DEFAULT_LOG_FILTER, "error"));
+
+    // The only error line is the oldest, so the cap dropped it before filtering.
+    assert.equal(view.length, 0);
+  });
+
+  it("returns an empty view for a non-positive cap", () => {
+    assert.deepEqual(capLines([1, 2, 3], 0), []);
+  });
+});
+
+describe("sequence merge", () => {
+  it("inserts a late line by sequence, not by arrival", () => {
+    let lines: SessionLogEntry[] = [];
+    for (const sequence of [5, 2, 9]) {
+      lines = insertLine(lines, entry(sequence)).lines;
+    }
+
+    assert.deepEqual(
+      lines.map((row) => row.sequence),
+      [2, 5, 9]
+    );
+  });
+
+  it("reports a replacement as not inserted", () => {
+    const first = insertLine([], entry(1, "first"));
+    const second = insertLine(first.lines, entry(1, "again"));
+
+    assert.equal(first.inserted, true);
+    assert.equal(second.inserted, false);
+    assert.equal(second.lines.length, 1);
+    assert.equal(second.lines[0]?.message, "again");
+  });
+
+  it("merges history over live lines without duplicating or reordering", () => {
+    const live = [entry(3), entry(5)];
+    const history = [entry(1), entry(2), entry(3), entry(4)];
+
+    const merged = mergeSessionLines(history, live);
+
+    assert.deepEqual(
+      merged.map((row) => row.sequence),
+      [1, 2, 3, 4, 5]
+    );
+  });
+
+  it("lets the retained history entry win a duplicate sequence", () => {
+    const merged = mergeSessionLines([entry(1, "history")], [entry(1, "live")]);
+
+    assert.equal(merged.length, 1);
+    assert.equal(merged[0]?.message, "history");
+  });
+
+  it("merges an out-of-order history in one pass, ordered by sequence", () => {
+    const history = Array.from({ length: 100 }, (_, index) =>
+      entry(100 - index, `history ${100 - index}`)
+    );
+    const live = [entry(101), entry(50, "live 50")];
+
+    const merged = mergeSessionLines(history, live);
+
+    assert.equal(merged.length, 101);
+    assert.deepEqual(
+      merged.map((row) => row.sequence),
+      Array.from({ length: 101 }, (_, index) => index + 1)
+    );
+    // The history entry, not the live copy, is what the tab shows.
+    assert.equal(merged[49]?.message, "history 50");
+  });
+
+  it("caps a merged buffer to the newest lines", () => {
+    const history = Array.from({ length: MAX_VIEW_LINES }, (_, index) => entry(index + 1));
+    const merged = mergeSessionLines(history, [entry(MAX_VIEW_LINES + 1)]);
+
+    assert.equal(merged.length, MAX_VIEW_LINES);
+    assert.equal(merged[0]?.sequence, 2);
+    assert.equal(merged[merged.length - 1]?.sequence, MAX_VIEW_LINES + 1);
+  });
+});
+
+describe("copy text", () => {
+  it("reads the clock from an RFC 3339 stamp, defaulting the fraction", () => {
+    assert.equal(formatClock("2025-01-01T12:34:56.789Z"), "12:34:56.789");
+    assert.equal(formatClock("2025-01-01T12:34:56Z"), "12:34:56.000");
+    assert.equal(formatClock(undefined), "");
+    assert.equal(formatClock("not a timestamp"), "");
+  });
+
+  it("formats one line with aligned columns and no markup", () => {
+    const row: ViewLine = {
+      id: "s1:1",
+      timestamp: "2025-01-01T12:00:00.000Z",
+      level: "warn",
+      stream: "stderr",
+      message: "gadget required"
+    };
+
+    assert.equal(formatLineForCopy(row), "12:00:00.000  WARN  stderr  gadget required");
+  });
+
+  it("omits the clock column when the line has no timestamp", () => {
+    const row: ViewLine = { id: "a", level: "error", stream: "system", message: "boom" };
+
+    assert.equal(formatLineForCopy(row), "ERROR system  boom");
+  });
+
+  it("joins the visible rows one per line and keeps a multi-line message", () => {
+    const rows: ViewLine[] = [
+      { id: "1", level: "info", stream: "stdout", message: "one" },
+      { id: "2", level: "error", stream: "stderr", message: "two\nthree" }
+    ];
+
+    assert.equal(formatLinesForCopy(rows), "INFO  stdout  one\nERROR stderr  two\nthree");
+  });
+
+  it("is empty for no rows", () => {
+    assert.equal(formatLinesForCopy([]), "");
+  });
+});

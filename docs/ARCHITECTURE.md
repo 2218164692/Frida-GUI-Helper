@@ -119,7 +119,7 @@ frontend/
     lib/tauri-api.ts        # the only @tauri-apps/api import
     lib/errors.ts           # AppError guards + recovery dispatch
     stores/                 # module-scoped reactive stores
-    domain/                 # pure functions: palette catalog, log filter, param form
+    domain/                 # pure: palette catalog, log filter, follow-tail, finding, param form
     components/
       layout/  device/  editor/  params/  terminal/
       command-palette/  preflight/  profiles/  scripts/  codeshare/  settings/  ui/
@@ -945,7 +945,8 @@ component:
 | ----------------------- | --------------------------------------------------------------------------------- |
 | `stores/workbench.ts`   | app identity, transport origin, selected section, collapse state, the event fan-out, and the bounded application log |
 | `stores/device.ts`      | device list and selection, apps, processes, and the selected device's `frida-server` state |
-| `stores/sessions.ts`    | one tab per session with a 1,000-line bounded log buffer, merged by `sequence`     |
+| `stores/sessions.ts`    | one tab per session with a 1,000-line bounded log buffer, merged by `sequence`, plus the finding a failure line classified to |
+| `stores/recovery.ts`    | the newest actionable `DiagnosticFinding` and the handler registration a recovery click dispatches through |
 | `stores/preflight.ts`   | the last seven-check report, the run in flight, and the pre-inject gate           |
 | `stores/workspace.ts`   | the `Settings` document, hydrated into theme, terminal height, and the pre-inject gate |
 | `stores/run.ts`         | the target, injection mode, active profile, the pre-flight gate, and start/stop/restart |
@@ -1187,11 +1188,34 @@ arrows move, `Enter` runs, `Esc` closes; focus is trapped and restored.
 
 One tab per session plus a System tab. Each tab shows level and stream badges,
 auto-follows the tail until the user scrolls up, and caps rendering at 1,000
-lines (backend ring keeps 2,000 per session). Filtering is level + keyword,
-performed in `domain/log-filter.ts`. When `diagnostics_classify` returns a
-finding for the newest error, `ErrorRecoveryBar` shows the cause and the recovery
-action instead of a raw stack. Copy/export operate on the visible selection, and
-export always passes through redaction.
+lines (backend ring keeps 2,000 per session). Filtering is level + stream +
+keyword, performed in `domain/log-filter.ts`. When `diagnostics_classify` returns
+a finding for the newest error, `ErrorRecoveryBar` shows the cause and the
+recovery action instead of a raw stack. Copy/export operate on the visible
+selection, and export always passes through redaction.
+
+Three rules keep the region honest:
+
+- **One sequence is one line.** `domain/log-filter.ts` owns the merge, the cap,
+the filter, and the copy text, so the store's incremental append and the drawer's
+snapshot render cannot disagree. The merge deduplicates both inputs through one
+`Map` and one sort, so a 2,000-line history is O(N log N). Selecting a tab
+hydrates `session_logs` once; a line that arrived live in the meantime is
+replaced, never shown twice, and a fetch that resolves after the tab was
+dismissed, cleared, or torn down is dropped.
+- **Follow is one switch.** The filter bar's toggle and the reader's scroll
+gesture write the same flag in `TerminalDrawer`; the decision lives in
+`domain/follow-tail.ts` and requires `scrollTop` to actually move up, so a burst
+that grows the content is not mistaken for a reader gesture. A fresh mount (a
+collapsed drawer being expanded) lands at the tail when follow is on.
+- **A recovery button is a store action.** `ErrorRecoveryBar` renders the newest
+finding — from `app:log`, or `diagnostics_classify` over a session's stderr and
+error lines, which is where Frida reports the signatures the classifier knows
+(`SessionInfo.error` is only the CLI's exit sentence) — and dispatches it through
+`lib/errors.ts`. `stores/recovery.ts` registers only the capabilities the
+workbench has, and a handler that runs a store action inspects its outcome or
+its store's error, so an unregistered kind is reported as unavailable and a
+failed store call is reported as a failed recovery instead of "done".
 
 ---
 

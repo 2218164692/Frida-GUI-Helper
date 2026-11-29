@@ -33,10 +33,10 @@ import { setAutoBeforeInject } from "./preflight";
 /** What the drawer opens at; matches `storage::DEFAULT_TERMINAL_HEIGHT`. */
 export const DEFAULT_TERMINAL_HEIGHT = 216;
 
-/** The drawer never collapses below a usable log line count... */
-export const MIN_TERMINAL_HEIGHT = 120;
+/** The drawer never collapses below a usable log line count (docs §7.3)... */
+export const MIN_TERMINAL_HEIGHT = 160;
 
-/** ...and never takes more than `storage` will accept. */
+/** ...and never takes more than `storage` will accept, or half the viewport. */
 export const MAX_TERMINAL_HEIGHT = 800;
 
 /** A drag writes once, after the pointer settles. */

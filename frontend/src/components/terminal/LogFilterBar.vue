@@ -1,0 +1,179 @@
+<script setup lang="ts">
+/**
+ * Filter bar: level chips, a keyword box, follow, copy, and clear.
+ *
+ * The filter is a prop, not local state: the drawer owns it because it is the
+ * same object the log list is evaluated with, and a second copy inside this bar
+ * would drift the moment a keyboard shortcut changes it. Every control emits the
+ * next filter value; none of them mutates a store.
+ */
+
+import { computed } from "vue";
+import { Copy, Eraser, ArrowDownToLine, Search, X } from "@lucide/vue";
+import {
+  LOG_LEVELS,
+  LOG_STREAMS,
+  isFilterActive,
+  toggleLevel,
+  toggleStream,
+  withKeyword,
+  type LogFilter
+} from "../../domain/log-filter";
+import { LEVEL_DOT, STREAM_LABEL } from "./level-style";
+import type { LogLevel, LogStream } from "../../ipc/types";
+
+const props = defineProps<{
+  filter: LogFilter;
+  visibleCount: number;
+  totalCount: number;
+  follow: boolean;
+  canClear: boolean;
+}>();
+
+const emit = defineEmits<{
+  "update:filter": [filter: LogFilter];
+  "update:follow": [follow: boolean];
+  copy: [];
+  clear: [];
+}>();
+
+const filtering = computed(() => isFilterActive(props.filter));
+
+/** Every chip is lit while no level restriction is set. */
+function levelActive(level: LogLevel): boolean {
+  return props.filter.levels.length === 0 || props.filter.levels.includes(level);
+}
+
+/** Same rule for streams: an empty selection means every stream. */
+function streamActive(stream: LogStream): boolean {
+  return props.filter.streams.length === 0 || props.filter.streams.includes(stream);
+}
+
+function toggle(level: LogLevel): void {
+  emit("update:filter", toggleLevel(props.filter, level));
+}
+
+function toggleStreamChip(stream: LogStream): void {
+  emit("update:filter", toggleStream(props.filter, stream));
+}
+
+function onKeyword(event: Event): void {
+  emit("update:filter", withKeyword(props.filter, (event.target as HTMLInputElement).value));
+}
+
+function clearKeyword(): void {
+  emit("update:filter", withKeyword(props.filter, ""));
+}
+</script>
+
+<template>
+  <div class="flex flex-wrap items-center gap-1.5 border-t border-border px-2 py-1">
+    <div class="flex items-center gap-1" role="group" aria-label="Filter by level">
+      <button
+        v-for="level in LOG_LEVELS"
+        :key="level"
+        type="button"
+        class="flex items-center gap-1 rounded border px-1.5 py-0.5 font-mono text-[10px] uppercase tracking-wide transition-colors duration-150"
+        :class="
+          levelActive(level)
+            ? 'border-border bg-surface text-text'
+            : 'border-transparent text-text-disabled hover:text-text-muted'
+        "
+        :aria-pressed="levelActive(level)"
+        :title="`Filter by ${level} level`"
+        @click="toggle(level)"
+      >
+        <span class="h-1.5 w-1.5 shrink-0 rounded-full" :class="LEVEL_DOT[level]" />
+        {{ level }}
+      </button>
+    </div>
+
+    <div
+      class="flex items-center gap-1 border-l border-border pl-1.5"
+      role="group"
+      aria-label="Filter by stream"
+    >
+      <button
+        v-for="stream in LOG_STREAMS"
+        :key="stream"
+        type="button"
+        class="rounded border px-1.5 py-0.5 font-mono text-[10px] transition-colors duration-150"
+        :class="
+          streamActive(stream)
+            ? 'border-border bg-surface text-text'
+            : 'border-transparent text-text-disabled hover:text-text-muted'
+        "
+        :aria-pressed="streamActive(stream)"
+        :title="`Filter by ${stream}`"
+        @click="toggleStreamChip(stream)"
+      >
+        {{ STREAM_LABEL[stream] }}
+      </button>
+    </div>
+
+    <label
+      class="flex min-w-0 items-center gap-1.5 rounded border border-border bg-surface px-1.5 py-0.5"
+    >
+      <Search :size="12" :stroke-width="1.5" class="shrink-0 text-text-muted" />
+      <input
+        :value="filter.keyword"
+        type="search"
+        placeholder="Filter output"
+        aria-label="Filter terminal output by keyword"
+        class="w-40 bg-surface font-mono text-[11px] text-text outline-none placeholder:text-text-muted"
+        @input="onKeyword"
+      />
+      <button
+        v-if="filter.keyword !== ''"
+        type="button"
+        class="shrink-0 text-text-muted transition-colors duration-150 hover:text-text"
+        aria-label="Clear the keyword"
+        @click="clearKeyword"
+      >
+        <X :size="11" :stroke-width="1.5" />
+      </button>
+    </label>
+
+    <span
+      class="font-mono text-[10.5px]"
+      :class="filtering ? 'text-accent' : 'text-text-muted'"
+      :title="filtering ? 'visible / retained lines (filtered)' : 'visible / retained lines'"
+    >
+      {{ visibleCount }}/{{ totalCount }}
+    </span>
+
+    <div class="ml-auto flex items-center gap-1">
+      <button
+        type="button"
+        class="flex items-center gap-1 rounded px-1.5 py-0.5 font-mono text-[10.5px] transition-colors duration-150"
+        :class="follow ? 'bg-surface text-text' : 'text-text-muted hover:text-text'"
+        :aria-pressed="follow"
+        title="Follow the newest output"
+        @click="emit('update:follow', !follow)"
+      >
+        <ArrowDownToLine :size="12" :stroke-width="1.5" />
+        follow
+      </button>
+      <button
+        type="button"
+        class="flex items-center gap-1 rounded px-1.5 py-0.5 font-mono text-[10.5px] text-text-muted transition-colors duration-150 hover:text-text disabled:text-text-disabled"
+        :disabled="visibleCount === 0"
+        title="Copy the visible lines as plain text"
+        @click="emit('copy')"
+      >
+        <Copy :size="12" :stroke-width="1.5" />
+        copy
+      </button>
+      <button
+        type="button"
+        class="flex items-center gap-1 rounded px-1.5 py-0.5 font-mono text-[10.5px] text-text-muted transition-colors duration-150 hover:text-text disabled:text-text-disabled"
+        :disabled="!canClear"
+        title="Clear this tab's retained lines"
+        @click="emit('clear')"
+      >
+        <Eraser :size="12" :stroke-width="1.5" />
+        clear
+      </button>
+    </div>
+  </div>
+</template>
