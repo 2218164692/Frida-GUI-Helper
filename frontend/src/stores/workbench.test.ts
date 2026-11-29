@@ -6,7 +6,7 @@
 import assert from "node:assert/strict";
 import { beforeEach, describe, it, mock } from "node:test";
 
-import type { AppInfo, Profile } from "../ipc/types.ts";
+import type { AppInfo, Profile, RuntimeProgressEvent } from "../ipc/types.ts";
 
 const APP_INFO: AppInfo = {
   name: "Frida GUI Helper",
@@ -44,7 +44,8 @@ const transport = {
   lastCalls: 0,
   list: async (): Promise<Profile[]> => [PROFILE],
   last: async (): Promise<Profile | null> => PROFILE,
-  subscribe: async (): Promise<() => void> => () => {}
+  subscribe: async (): Promise<() => void> => () => {},
+  handlers: null as { onProgress?: (event: RuntimeProgressEvent) => void } | null
 };
 
 // The mock is total for the module graph the store pulls in: `workbench` also
@@ -56,8 +57,9 @@ mock.module("../ipc/client.ts", {
       return APP_INFO;
     },
     isPreviewMode: () => false,
-    subscribeAppEvents: () => {
+    subscribeAppEvents: (handlers: { onProgress?: (event: RuntimeProgressEvent) => void }) => {
       transport.subscribeCalls += 1;
+      transport.handlers = handlers;
       return transport.subscribe();
     },
     sessionList: async () => [],
@@ -69,6 +71,41 @@ mock.module("../ipc/client.ts", {
       throw new Error("not stubbed");
     },
     diagnosticsClassify: async () => null,
+
+    // The workbench folds `runtime:progress` through the toolchain store, so its
+    // four commands must resolve here: a missing export fails the module link,
+    // not just a call.
+    toolchainSnapshot: async () => {
+      throw new Error("not stubbed");
+    },
+    toolchainSetOverride: async () => {
+      throw new Error("not stubbed");
+    },
+    toolchainPrepare: async () => {
+      throw new Error("not stubbed");
+    },
+    serverEnsure: async () => {
+      throw new Error("not stubbed");
+    },
+
+    // A successful pin is synced into the settings document, so the workspace
+    // store (and the pre-flight gate it hydrates) loads here too.
+    settingsGet: async () => ({
+      toolchain: {},
+      managedDir: "",
+      mirrorBaseUrl: "",
+      proxyUrl: "",
+      theme: "dark",
+      terminalHeight: 216,
+      autoPreflightBeforeInject: false
+    }),
+    settingsSave: async (request: unknown) => request,
+    preflightRun: async () => {
+      throw new Error("not stubbed");
+    },
+    preflightRepair: async () => {
+      throw new Error("not stubbed");
+    },
     sessionRestart: async () => {
       throw new Error("not stubbed");
     },
@@ -97,6 +134,9 @@ mock.module("../ipc/client.ts", {
 
 const workbench = await import("./workbench.ts");
 const profiles = await import("./profiles.ts");
+const toolchain = await import("./toolchain.ts");
+
+const AT = "2025-01-01T00:00:00.000Z";
 
 function deferred<T>(): { promise: Promise<T>; resolve: (value: T) => void } {
   let resolve: ((value: T) => void) | null = null;
@@ -122,6 +162,7 @@ beforeEach(() => {
   transport.subscribe = async () => () => {
     transport.unlistenCalls += 1;
   };
+  transport.handlers = null;
 });
 
 describe("the event bridge", () => {
@@ -159,6 +200,30 @@ describe("the event bridge", () => {
 
     assert.equal(transport.subscribeCalls, 2);
     assert.equal(transport.unlistenCalls, 1);
+  });
+
+  it("folds a runtime:progress event into the toolchain book", async () => {
+    toolchain.clearRuntimeProgress();
+    await workbench.startEventBridge();
+
+    transport.handlers?.onProgress?.({
+      seq: 1,
+      at: AT,
+      jobId: "job-1",
+      phase: "download",
+      stage: "fetching",
+      downloadedBytes: 1024,
+      totalBytes: 4096
+    });
+
+    // One event, two regions: the fold a Settings panel reads, and the line the
+    // terminal shows.
+    assert.equal(toolchain.toolchainLatestJob.value?.percent, 25);
+    assert.ok(
+      workbench.workbenchLines.value.some(
+        (line) => line.source === "runtime" && line.level === "debug"
+      )
+    );
   });
 
   it("reads the shell identity once and records its transport origin", async () => {

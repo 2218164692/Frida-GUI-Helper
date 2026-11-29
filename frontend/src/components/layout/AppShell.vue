@@ -12,13 +12,14 @@
  * | `Ctrl/Cmd+K`  | command palette, open or close                |
  * | `Ctrl/Cmd+B`  | collapse or expand the sidebar                |
  * | `Ctrl/Cmd+\`` | collapse or expand the terminal drawer        |
+ * | `Ctrl/Cmd+,`  | open settings                                 |
  * | `Ctrl/Cmd+↵`  | inject the current script                     |
  *
  * `Ctrl+K` is checked before the palette-open guard so it can close the palette
  * it opened. A dialog that owns the screen also owns the keyboard: while
- * pre-flight, save-profile, or the CodeShare review is open every shortcut is
- * inert, so `Ctrl+Enter` cannot inject behind it and `Ctrl+K` cannot stack an
- * overlay on top of it.
+ * pre-flight, save-profile, settings, or the CodeShare review is open every
+ * shortcut is inert, so `Ctrl+Enter` cannot inject behind it and `Ctrl+K` cannot
+ * stack an overlay on top of it.
  * Sidebar and drawer toggles are skipped while a text field has focus, because
  * those keys belong to the field there.
  */
@@ -32,6 +33,7 @@ import PreflightDialog from "../preflight/PreflightDialog.vue";
 import SaveProfileDialog from "../profiles/SaveProfileDialog.vue";
 import CommandPalette from "../command-palette/CommandPalette.vue";
 import CodeShareDialog from "../codeshare/CodeShareDialog.vue";
+import SettingsDialog from "../settings/SettingsDialog.vue";
 import ErrorToastBanner from "../ui/ErrorToastBanner.vue";
 import { closeCodeShare, codeshareOpen } from "../../stores/codeshare";
 import { parameterSchema } from "../../stores/params";
@@ -39,7 +41,9 @@ import { inject } from "../../stores/run";
 import {
   closePreflight,
   closeSaveProfile,
+  closeSettings,
   initWorkbench,
+  openSettings,
   stopEventBridge,
   togglePalette,
   toggleSidebar,
@@ -48,6 +52,7 @@ import {
   workbenchPaletteOpen,
   workbenchPreflightOpen,
   workbenchSaveProfileOpen,
+  workbenchSettingsOpen,
   workbenchTerminalCollapsed
 } from "../../stores/workbench";
 import {
@@ -77,7 +82,12 @@ function onKeydown(event: KeyboardEvent): void {
     return;
   }
 
-  if (workbenchPreflightOpen.value || workbenchSaveProfileOpen.value || codeshareOpen.value) {
+  if (
+    workbenchPreflightOpen.value ||
+    workbenchSaveProfileOpen.value ||
+    workbenchSettingsOpen.value ||
+    codeshareOpen.value
+  ) {
     return;
   }
 
@@ -91,6 +101,12 @@ function onKeydown(event: KeyboardEvent): void {
 
   // The palette has its own Enter and arrow handling; nothing below may fire.
   if (workbenchPaletteOpen.value) {
+    return;
+  }
+
+  if (event.code === "Comma" || key === ",") {
+    event.preventDefault();
+    openSettings();
     return;
   }
 
@@ -151,6 +167,7 @@ onBeforeUnmount(() => {
 
     <PreflightDialog :open="workbenchPreflightOpen" @close="closePreflight()" />
     <SaveProfileDialog :open="workbenchSaveProfileOpen" @close="closeSaveProfile()" />
+    <SettingsDialog :open="workbenchSettingsOpen" @close="closeSettings()" />
     <CodeShareDialog :open="codeshareOpen" @close="closeCodeShare()" />
     <CommandPalette />
     <ErrorToastBanner />

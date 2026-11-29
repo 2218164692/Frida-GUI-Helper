@@ -157,6 +157,35 @@ mock.module("../ipc/client.ts", {
       });
     },
     diagnosticsClassify: async () => null,
+
+    // The workbench folds `runtime:progress` through the toolchain store, so its
+    // four commands must resolve here: a missing export fails the module link,
+    // not just a call.
+    toolchainSnapshot: async () => {
+      throw new Error("not stubbed");
+    },
+    toolchainSetOverride: async () => {
+      throw new Error("not stubbed");
+    },
+    toolchainPrepare: async () => {
+      throw new Error("not stubbed");
+    },
+    serverEnsure: async () => {
+      throw new Error("not stubbed");
+    },
+
+    // A successful pin is synced into the settings document, so the workspace
+    // store (and the pre-flight gate it hydrates) loads here too.
+    settingsGet: async () => ({
+      toolchain: {},
+      managedDir: "",
+      mirrorBaseUrl: "",
+      proxyUrl: "",
+      theme: "dark",
+      terminalHeight: 216,
+      autoPreflightBeforeInject: false
+    }),
+    settingsSave: async (request: unknown) => request,
     sessionRestart: async (request: { sessionId: string }) => {
       transport.restarts.push(request.sessionId);
       // Mirrors `Frida::restart`: every restart mints a new session id.

@@ -142,6 +142,18 @@ describe("operation coverage", () => {
     assert.equal(row.enabled(NO_DEVICE), true);
     assert.deepEqual(row.keywords.slice(0, 3), ["codeshare", "community", "third-party"]);
   });
+
+  it("carries settings and the bundle export as device-free rows", () => {
+    for (const id of ["nav-open-settings", "nav-export-bundle"]) {
+      const row = commandById(id);
+
+      assert.ok(row !== undefined, id);
+      assert.equal(row.group, "Navigation");
+      assert.equal(row.requiresDevice, false);
+      assert.equal(row.enabled(NO_DEVICE), true);
+      assert.equal(row.disabledReason(NO_DEVICE), null);
+    }
+  });
 });
 
 describe("availability", () => {
@@ -363,5 +375,14 @@ describe("dispatch", () => {
 
     assert.deepEqual(actions, ["run-last-profile"]);
     assert.deepEqual(operations, []);
+  });
+
+  it("runs the two settings rows as navigation actions", async () => {
+    const { context, actions } = recorder(null);
+
+    await commandById("nav-open-settings")?.run(context);
+    await commandById("nav-export-bundle")?.run(context);
+
+    assert.deepEqual(actions, ["open-settings", "export-bundle"]);
   });
 });

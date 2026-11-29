@@ -34,6 +34,7 @@ import {
   clearWorkbenchLines,
   openPreflight,
   openSaveProfile,
+  openSettings,
   recordNote,
   toggleSidebar,
   toggleTerminal
@@ -78,6 +79,14 @@ function navigate(action: NavigationAction): void {
       // The dialog is the review surface. Opening it lists the first page; a
       // source is only fetched, and trusted, from a card or a reference.
       void openCodeShare();
+      return;
+    case "open-settings":
+      openSettings();
+      return;
+    case "export-bundle":
+      // The destination is a path the user chooses, so the row lands on the
+      // panel that collects it rather than inventing one.
+      openSettings("diagnostics");
       return;
   }
 }

@@ -61,6 +61,9 @@ mock.module("./workbench.ts", {
     },
     openPreflight: () => {
       events.push("preflight");
+    },
+    openSettings: (tab?: string) => {
+      events.push(`settings:${tab ?? "general"}`);
     }
   }
 });
@@ -213,6 +216,14 @@ describe("navigation rows", () => {
     await store.executePaletteCommand(command("nav-open-codeshare"));
 
     assert.deepEqual(events, ["codeshare:null"]);
+    assert.deepEqual(operations, []);
+  });
+
+  it("opens settings, and the bundle export on the diagnostics tab", async () => {
+    await store.executePaletteCommand(command("nav-open-settings"));
+    await store.executePaletteCommand(command("nav-export-bundle"));
+
+    assert.deepEqual(events, ["settings:general", "settings:diagnostics"]);
     assert.deepEqual(operations, []);
   });
 

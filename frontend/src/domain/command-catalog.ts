@@ -40,7 +40,9 @@ export type NavigationAction =
   | "save-profile"
   | "run-last-profile"
   | "run-preflight"
-  | "open-codeshare";
+  | "open-codeshare"
+  | "open-settings"
+  | "export-bundle";
 
 /**
  * What decides availability. One field, because that is exactly what the
@@ -345,6 +347,30 @@ export const NAVIGATION_COMMANDS: readonly PaletteCommand[] = [
     description: "Browse community scripts, read the source, and trust it by fingerprint.",
     group: "Navigation",
     keywords: ["codeshare", "community", "third-party", "share", "review", "trust", "fingerprint"]
+  }),
+  navigationCommand({
+    id: "nav-open-settings",
+    action: "open-settings",
+    title: "Open settings",
+    description: "Theme, toolchain overrides, mirror and proxy, the server cache, and diagnostics.",
+    group: "Navigation",
+    keywords: [
+      "settings",
+      "preferences",
+      "toolchain",
+      "mirror",
+      "proxy",
+      "managed",
+      "override"
+    ]
+  }),
+  navigationCommand({
+    id: "nav-export-bundle",
+    action: "export-bundle",
+    title: "Export diagnostic bundle",
+    description: "Open the bundle export in Settings: choose a destination, then write the redacted archive.",
+    group: "Navigation",
+    keywords: ["bundle", "diagnostics", "export", "support", "redacted", "archive", "logs"]
   })
 ];
 

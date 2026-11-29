@@ -22,6 +22,7 @@ import type {
   SessionInfo,
   SharedProject
 } from "../ipc/types.ts";
+import { recoveryHandlerKey } from "../lib/errors.ts";
 import type { RunOutcome } from "./run.ts";
 
 const AT = "2025-01-01T00:00:00.000Z";
@@ -64,6 +65,7 @@ const transport = {
   overrides: [] as { tool: string; path?: string | null }[],
   notes: [] as { message: string; level: string }[],
   preflightOpened: 0,
+  settingsOpened: [] as string[],
   codeshareOpens: [] as (string | null)[],
   openCodeShareOutcome: null as OpenOutcome | null
 };
@@ -110,6 +112,12 @@ mock.module("./toolchain.ts", {
       transport.calls.push("refreshToolchain");
       return transport.refreshToolchain();
     },
+    setToolOverride: (tool: string, path: string | null) => {
+      // The reset delegates here instead of calling the command itself, so the
+      // store's own settings sync and error handling are the ones that run.
+      transport.overrides.push({ tool, path });
+      return transport.setOverride({ tool, path });
+    },
     toolchainError
   }
 });
@@ -118,6 +126,9 @@ mock.module("./workbench.ts", {
   namedExports: {
     openPreflight: () => {
       transport.preflightOpened += 1;
+    },
+    openSettings: (tab: string) => {
+      transport.settingsOpened.push(tab);
     },
     recordNote: (message: string, level = "info") => {
       transport.notes.push({ message, level });
@@ -145,9 +156,27 @@ mock.module("./codeshare.ts", {
 
 mock.module("../ipc/client.ts", {
   namedExports: {
-    toolchainSetOverride: (request: { tool: string; path?: string | null }) => {
-      transport.overrides.push(request);
-      return transport.setOverride(request);
+    // `recovery.ts` reaches the backend only through stores, and the toolchain
+    // store now loads the settings document; the mock stays total for the module
+    // graph while refusing the direct-command shortcut this suite forbids.
+    toolchainSetOverride: async () => {
+      throw new Error("the store must not call the command directly");
+    },
+    settingsGet: async () => ({
+      toolchain: {},
+      managedDir: "",
+      mirrorBaseUrl: "",
+      proxyUrl: "",
+      theme: "dark",
+      terminalHeight: 216,
+      autoPreflightBeforeInject: false
+    }),
+    settingsSave: async (request: unknown) => request,
+    preflightRun: async () => {
+      throw new Error("not stubbed");
+    },
+    preflightRepair: async () => {
+      throw new Error("not stubbed");
     }
   }
 });
@@ -288,6 +317,7 @@ beforeEach(() => {
   transport.overrides = [];
   transport.notes = [];
   transport.preflightOpened = 0;
+  transport.settingsOpened = [];
   transport.codeshareOpens = [];
   transport.openCodeShareOutcome = { kind: "project", project: SHARED_PROJECT };
   store.clearRecoveryOutcome();
@@ -468,8 +498,9 @@ describe("resetting a tool override", () => {
     assert.equal(result.status === "failed" && result.error.code, "toolchain_missing");
   });
 
-  it("reports a toolchain error left by the refresh", async () => {
-    transport.refreshToolchain = async () => {
+  it("reports a toolchain error the override store kept", async () => {
+    // The store never throws; it records the failure and answers `null`.
+    transport.setOverride = async () => {
       toolchainError.value = TOOL_FAILURE;
       return null;
     };
@@ -477,6 +508,28 @@ describe("resetting a tool override", () => {
     const result = await store.runRecovery(action("reset_override"));
 
     assert.equal(result.status, "failed");
+  });
+
+  it("does not refresh twice: the reset is the store's one action", async () => {
+    await store.runRecovery(action("reset_override", "adb"));
+
+    assert.deepEqual(transport.calls, []);
+    assert.deepEqual(transport.overrides, [{ tool: "adb", path: null }]);
+  });
+
+  it("re-probes instead of clearing a pin frida-ps does not have", async () => {
+    // `Tool::parse` refuses `frida-ps`, so the backend names it as the target of a
+    // `reset_override` it can never honour; the resolver ladder is the action.
+    transport.refreshToolchain = async () => {
+      toolchainError.value = null;
+      return null;
+    };
+
+    const result = await store.runRecovery(action("reset_override", "frida-ps"));
+
+    assert.equal(result.status, "handled");
+    assert.deepEqual(transport.overrides, []);
+    assert.deepEqual(transport.calls, ["refreshToolchain"]);
   });
 });
 
@@ -546,16 +599,84 @@ describe("reviewing a script", () => {
   });
 });
 
-describe("kinds the workbench cannot honour", () => {
-  for (const kind of ["fetch_server", "open_settings"] as const) {
-    it(`reports ${kind} as unavailable rather than done`, async () => {
+describe("every kind is wired", () => {
+  const kinds: readonly RecoveryKind[] = [
+    "retry",
+    "redetect",
+    "start_server",
+    "fetch_server",
+    "attach_instead",
+    "open_settings",
+    "reset_override",
+    "run_preflight",
+    "review_script"
+  ];
+
+  it("covers the nine kinds lib/errors.ts maps", () => {
+    assert.equal(kinds.length, 9);
+    // A slot exists for every kind, so misspelling one is a type error, not a
+    // runtime `unhandled` click.
+    for (const kind of kinds) {
+      assert.equal(typeof recoveryHandlerKey(kind), "string");
+    }
+  });
+
+  for (const kind of kinds) {
+    it(`dispatches ${kind} instead of reporting a gap`, async () => {
       const result = await store.runRecovery(action(kind));
 
-      assert.equal(result.status, "unhandled");
-      assert.match(result.status === "unhandled" ? result.reason : "", /no handler/);
-      assert.equal(transport.notes.at(-1)?.level, "warn");
+      assert.notEqual(result.status, "unhandled", `${kind} has no handler`);
     });
   }
+
+  it("starts frida-server and injects without leaving anything unhandled", async () => {
+    transport.inject = async () => STARTED;
+
+    const outcomes = [await store.runRecovery(action("start_server")), await store.runRecovery(action("retry"))];
+
+    assert.deepEqual(
+      outcomes.map((result) => result.status),
+      ["handled", "handled"]
+    );
+  });
+});
+
+describe("opening settings from a failure", () => {
+  it("opens the tab the action names", async () => {
+    const result = await store.runRecovery(action("open_settings", "toolchain"));
+
+    assert.equal(result.status, "handled");
+    assert.deepEqual(transport.settingsOpened, ["toolchain"]);
+  });
+
+  it("reads a tool target as the toolchain tab", async () => {
+    // Every toolchain failure the backend emits carries the tool name:
+    // `RecoveryAction::with_target(tool.name())` in `core/toolchain.rs`.
+    for (const target of ["adb", "frida", "frida-ps", "frida_ps"]) {
+      await store.runRecovery(action("open_settings", target));
+    }
+
+    assert.deepEqual(transport.settingsOpened, [
+      "toolchain",
+      "toolchain",
+      "toolchain",
+      "toolchain"
+    ]);
+  });
+
+  it("falls back to general for a target that is neither a tab nor a tool", async () => {
+    await store.runRecovery(action("open_settings", "SERIAL0001"));
+
+    assert.deepEqual(transport.settingsOpened, ["general"]);
+  });
+
+  it("opens the server cache for a fetch-server failure", async () => {
+    const result = await store.runRecovery(action("fetch_server"));
+
+    assert.equal(result.status, "handled");
+    assert.deepEqual(transport.settingsOpened, ["server"]);
+    assert.equal(transport.notes.at(-1)?.level, "info");
+  });
 });
 
 /* -------------------------------------------------------------------------- */

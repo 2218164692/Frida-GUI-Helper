@@ -26,8 +26,10 @@ import type {
   RuntimeProgressEvent
 } from "../ipc/types";
 import { SIDEBAR_SECTIONS, sectionLabel, type SectionId } from "../domain/sections";
+import { DEFAULT_SETTINGS_TAB, type SettingsTabId } from "../domain/settings-tabs";
 import { hydrateProfiles } from "./profiles";
 import { appendSessionLog, applySessionUpdated } from "./sessions";
+import { recordRuntimeProgress } from "./toolchain";
 
 /** Terminal retention in the UI; the backend keeps more. */
 export const MAX_WORKBENCH_LINES = 500;
@@ -51,6 +53,8 @@ const paletteOpen = ref(false);
 const preflightOpen = ref(false);
 const saveProfileOpen = ref(false);
 const parametersOpen = ref(false);
+const settingsOpen = ref(false);
+const settingsTab = ref<SettingsTabId>(DEFAULT_SETTINGS_TAB);
 const lines = ref<WorkbenchLine[]>([]);
 const lastFinding = ref<DiagnosticFinding | null>(null);
 /** When the last finding arrived, so two sources can be ordered. */
@@ -191,6 +195,9 @@ export function startEventBridge(): Promise<void> {
         onSessionUpdated: applySessionUpdated,
         onSessionLog: appendSessionLog,
         onProgress: (event) => {
+          // One event, two regions: the terminal keeps the line, the toolchain
+          // store folds the same payload into a job the Settings panel renders.
+          recordRuntimeProgress(event);
           recordLine("debug", "runtime", progressMessage(event), event.at);
         },
         onHandlerError: (error, event) => {
@@ -315,6 +322,27 @@ export function closeSaveProfile(): void {
   saveProfileOpen.value = false;
 }
 
+/**
+ * Opens the Settings dialog, optionally on a specific tab.
+ *
+ * Overlay visibility is window state here, like pre-flight and save-profile. The
+ * tab is part of the same flag because a recovery action that says "fetch the
+ * server artifact" is useless if it lands on General.
+ */
+export function openSettings(tab: SettingsTabId = DEFAULT_SETTINGS_TAB): void {
+  settingsTab.value = tab;
+  settingsOpen.value = true;
+}
+
+export function closeSettings(): void {
+  settingsOpen.value = false;
+}
+
+/** Switches tabs without closing the dialog. */
+export function selectSettingsTab(tab: SettingsTabId): void {
+  settingsTab.value = tab;
+}
+
 /** Shows or hides the `@frida-gui` parameter rail. */
 export function toggleParameters(force?: boolean): void {
   parametersOpen.value = force ?? !parametersOpen.value;
@@ -331,6 +359,8 @@ export const workbenchTerminalCollapsed = computed(() => terminalCollapsed.value
 export const workbenchPaletteOpen = computed(() => paletteOpen.value);
 export const workbenchPreflightOpen = computed(() => preflightOpen.value);
 export const workbenchSaveProfileOpen = computed(() => saveProfileOpen.value);
+export const workbenchSettingsOpen = computed(() => settingsOpen.value);
+export const workbenchSettingsTab = computed(() => settingsTab.value);
 export const workbenchParametersOpen = computed(() => parametersOpen.value);
 export const workbenchLines = computed(() => lines.value);
 export const workbenchFinding = computed(() => lastFinding.value);

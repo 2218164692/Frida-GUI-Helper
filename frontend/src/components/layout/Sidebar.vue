@@ -17,6 +17,7 @@ import {
   Moon,
   PanelLeft,
   RefreshCw,
+  Settings,
   Sun,
   Target,
   Zap
@@ -26,6 +27,7 @@ import { toolVersion, toolchainBusy, toolchainState, refreshToolchain } from "..
 import { themeMode } from "../../stores/theme";
 import { cycleThemeMode } from "../../stores/workspace";
 import {
+  openSettings,
   selectSection,
   toggleSidebar,
   workbenchHandshake,
@@ -160,6 +162,21 @@ const capturedAt = computed(() => toolchainState.value?.capturedAt ?? null);
         <template v-if="!collapsed">
           <span class="min-w-0 flex-1 text-left text-[12px]">Theme</span>
           <span class="font-mono text-[10px] tracking-[0.06em] uppercase">{{ themeMode }}</span>
+        </template>
+      </button>
+
+      <button
+        type="button"
+        class="flex w-full items-center gap-2 rounded-md px-1.5 py-1.5 text-text-muted transition-colors duration-150 hover:bg-surface hover:text-text"
+        :class="collapsed ? 'justify-center' : ''"
+        title="Settings — theme, toolchain, server cache, diagnostics"
+        aria-label="Open settings"
+        @click="openSettings()"
+      >
+        <Settings :size="15" :stroke-width="1.5" class="shrink-0" />
+        <template v-if="!collapsed">
+          <span class="min-w-0 flex-1 text-left text-[12px]">Settings</span>
+          <span class="font-mono text-[10px] text-text-muted">ctrl+,</span>
         </template>
       </button>
     </div>

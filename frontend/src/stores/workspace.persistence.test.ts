@@ -22,13 +22,14 @@ function document(overrides: Partial<Settings> = {}): Settings {
 
 /** Mutable transport: each test swaps in the behaviour it needs. */
 const transport = {
+  get: async (): Promise<Settings> => document(),
   save: async (request: Settings): Promise<Settings> => request,
   saves: [] as Settings[]
 };
 
 mock.module("../ipc/client.ts", {
   namedExports: {
-    settingsGet: async () => document(),
+    settingsGet: () => transport.get(),
     settingsSave: (request: Settings) => {
       transport.saves.push(request);
       return transport.save(request);
@@ -43,6 +44,16 @@ mock.module("../ipc/client.ts", {
 });
 
 const store = await import("./workspace.ts");
+const { themeMode } = await import("./theme.ts");
+const { preflightAutoBeforeInject } = await import("./preflight.ts");
+
+const REFUSED = {
+  code: "download_failed",
+  message: "the proxy URL cannot build an HTTP client",
+  detail: null,
+  recovery: null,
+  retryable: false
+} as const;
 
 function deferred<T>(): { promise: Promise<T>; resolve: (value: T) => void } {
   let resolve: ((value: T) => void) | null = null;
@@ -59,6 +70,7 @@ function deferred<T>(): { promise: Promise<T>; resolve: (value: T) => void } {
 beforeEach(async () => {
   await store.loadSettings();
   await store.flushSettings();
+  transport.get = async () => document();
   transport.saves = [];
   transport.save = async (request) => request;
 });
@@ -108,9 +120,136 @@ describe("terminal height", () => {
   it("adopts the document the backend normalised", async () => {
     transport.save = async (request) => ({ ...request, mirrorBaseUrl: "https://normalised" });
 
-    await store.saveToolchainSettings({ adbOverride: "/opt/adb2" });
+    const outcome = await store.updateSettings({ managedDir: "/asked" });
 
-    assert.equal(store.workspaceSettings.value?.toolchain.adbOverride, "/opt/adb2");
+    assert.equal(outcome.status, "saved");
+    assert.equal(store.workspaceSettings.value?.managedDir, "/asked");
     assert.equal(store.workspaceSettings.value?.mirrorBaseUrl, "https://normalised");
+  });
+});
+
+/* -------------------------------------------------------------------------- */
+/* The override the toolchain store persists itself                           */
+/* -------------------------------------------------------------------------- */
+
+describe("syncToolOverride", () => {
+  it("adopts a pin the backend already wrote, without a write of its own", async () => {
+    store.syncToolOverride("adb", "  /opt/android/adb  ");
+
+    assert.equal(store.workspaceSettings.value?.toolchain.adbOverride, "/opt/android/adb");
+
+    await store.flushSettings();
+
+    assert.deepEqual(transport.saves, [], "the pin is not rewritten as a settings edit");
+  });
+
+  it("deletes the field when the pin is cleared", () => {
+    store.syncToolOverride("frida", "/opt/frida/bin/frida");
+    store.syncToolOverride("frida", null);
+
+    const toolchain = store.workspaceSettings.value?.toolchain ?? {};
+    assert.equal("fridaOverride" in toolchain, false);
+  });
+
+  it("ignores frida-ps, which the backend refuses", () => {
+    store.syncToolOverride("frida_ps", "/opt/frida-ps");
+
+    assert.deepEqual(store.workspaceSettings.value?.toolchain, {});
+  });
+
+  it("keeps the other tool's pin when one changes", () => {
+    store.syncToolOverride("adb", "/opt/android/adb");
+    store.syncToolOverride("frida", "/opt/frida/bin/frida");
+    store.syncToolOverride("adb", null);
+
+    assert.deepEqual(store.workspaceSettings.value?.toolchain, {
+      fridaOverride: "/opt/frida/bin/frida"
+    });
+  });
+});
+
+/* -------------------------------------------------------------------------- */
+/* The Settings dialog document                                               */
+/* -------------------------------------------------------------------------- */
+
+describe("updateSettings", () => {
+  it("refuses a proxy that is not an absolute URL without writing anything", async () => {
+    const outcome = await store.updateSettings({ proxyUrl: "127.0.0.1:7890" });
+
+    assert.equal(outcome.status, "rejected");
+    assert.equal(outcome.status === "rejected" && outcome.error.code, "params_invalid");
+    assert.deepEqual(transport.saves, []);
+    assert.equal(store.workspaceSettings.value?.proxyUrl, "");
+  });
+
+  it("refuses a mirror that is not HTTP(S)", async () => {
+    const outcome = await store.updateSettings({ mirrorBaseUrl: "file:///tmp/frida" });
+
+    assert.equal(outcome.status, "rejected");
+    assert.deepEqual(transport.saves, []);
+  });
+
+  it("refuses a theme outside the three the shell supports", async () => {
+    const outcome = await store.updateSettings({
+      theme: "solarized" as unknown as Settings["theme"]
+    });
+
+    assert.equal(outcome.status, "rejected");
+    assert.deepEqual(transport.saves, []);
+  });
+
+  it("writes one trimmed document and applies theme and the pre-inject gate", async () => {
+    const outcome = await store.updateSettings({
+      managedDir: "  D:/frida-managed  ",
+      mirrorBaseUrl: " https://mirror.example/frida ",
+      proxyUrl: " http://127.0.0.1:7890 ",
+      theme: "dark",
+      autoPreflightBeforeInject: true
+    });
+
+    assert.equal(outcome.status, "saved");
+    assert.equal(transport.saves.length, 1);
+
+    const sent = transport.saves[0];
+    assert.equal(sent?.managedDir, "D:/frida-managed");
+    assert.equal(sent?.mirrorBaseUrl, "https://mirror.example/frida");
+    assert.equal(sent?.proxyUrl, "http://127.0.0.1:7890");
+    assert.equal(sent?.theme, "dark");
+
+    assert.equal(themeMode.value, "dark");
+    assert.equal(preflightAutoBeforeInject.value, true);
+  });
+
+  it("treats an empty proxy as unset rather than invalid", async () => {
+    const outcome = await store.updateSettings({ proxyUrl: "   " });
+
+    assert.equal(outcome.status, "saved");
+    assert.equal(transport.saves[0]?.proxyUrl, "");
+  });
+
+  it("keeps the persisted document when the backend refuses the value", async () => {
+    transport.save = async () => {
+      throw REFUSED;
+    };
+
+    const outcome = await store.updateSettings({ proxyUrl: "http://unusable:1" });
+
+    assert.equal(outcome.status, "failed");
+    assert.equal(outcome.status === "failed" && outcome.error.code, "download_failed");
+    // The write was attempted exactly once, and the rollback is what is shown.
+    assert.equal(transport.saves.length, 1);
+    assert.equal(store.workspaceSettings.value?.proxyUrl, "");
+    assert.equal(store.workspaceError.value?.code, "download_failed");
+  });
+
+  it("applies a theme the backend accepted and keeps the answer", async () => {
+    transport.save = async (request) => ({ ...request, managedDir: "/normalised" });
+
+    const outcome = await store.updateSettings({ theme: "light", managedDir: "/asked" });
+
+    assert.equal(outcome.status, "saved");
+    assert.equal(outcome.status === "saved" && outcome.settings.managedDir, "/normalised");
+    assert.equal(store.workspaceSettings.value?.managedDir, "/normalised");
+    assert.equal(themeMode.value, "light");
   });
 });

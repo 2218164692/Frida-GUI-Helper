@@ -1005,7 +1005,7 @@ component:
 
 | Store                   | Owns                                                                              |
 | ----------------------- | --------------------------------------------------------------------------------- |
-| `stores/workbench.ts`   | app identity, transport origin, selected section, collapse state, the event fan-out, and the bounded application log |
+| `stores/workbench.ts`   | app identity, transport origin, selected section, collapse state, the event fan-out, and the bounded application log; overlay visibility for pre-flight, save-profile, and settings (including the selected settings tab) |
 | `stores/device.ts`      | device list and selection, apps, processes, and the selected device's `frida-server` state |
 | `stores/sessions.ts`    | one tab per session with a 1,000-line bounded log buffer, merged by `sequence`, plus the finding a failure line classified to |
 | `stores/recovery.ts`    | the newest actionable `DiagnosticFinding` and the handler registration a recovery click dispatches through |
@@ -1019,7 +1019,8 @@ component:
 | `stores/profiles.ts`    | saved run profiles, the last-run pointer, and their storage commands               |
 | `stores/scripts.ts`     | saved local scripts, the built-in hub catalog, their ordering, and the save/star/metadata/import commands |
 | `stores/codeshare.ts`   | the browse page and its provenance, the reviewed project with its fingerprint and trust state, and the trust-then-adopt commands |
-| `stores/toolchain.ts`   | the last `adb`/`frida`/`frida-ps` binding snapshot the sidebar strip renders       |
+| `stores/toolchain.ts`   | the last `adb`/`frida`/`frida-ps` binding snapshot the sidebar strip renders, the two explicit install actions (`toolchain_prepare`, `server_ensure`), the last verified `ServerArtifact`, and the `runtime:progress` job book the Settings panels render |
+| `stores/diagnostics.ts` | the redacted support bundle: the destination the user chose, the write in flight, and the outcome with its redaction count |
 
 Exactly one subscription exists per event per window, opened by
 `workbench.startEventBridge()` through `ipc/client.ts#subscribeAppEvents`; session
@@ -1166,9 +1167,11 @@ opacity/transform and respects `prefers-reduced-motion`.
 | **Overlays**        | `common/ModalSurface`, `profiles/SaveProfileDialog`, `scripts/ScriptMetaDialog`, `command-palette/CommandPalette`, `settings/SettingsDialog`, `codeshare/CodeShareDialog`, `codeshare/FingerprintReview` | focus-trapped dialogs, run-profile save, script metadata, command search, settings, CodeShare browse, review-before-run | 350 each    |
 
 Two rules make the regions agree without prop drilling. Overlay visibility —
-the pre-flight dialog, the save-profile dialog, and the parameter rail — is
-window state in the workbench store, so the header, a blocked injection, and the
-capsules raise the same flag. A run announces its outcome once: `stores/run.ts`
+the pre-flight dialog, the save-profile dialog, the settings dialog (with its
+selected tab, so a recovery action can land on the right one), and the parameter
+rail — is window state in the workbench store, so the header, a blocked
+injection, and the capsules raise the same flag. A run announces its outcome
+once: `stores/run.ts`
 opens the pre-flight dialog on a block, opens the terminal on a start, and writes
 one line for every start, stop, block, and failure. `ModalSurface` owns the scrim,
 the focus trap, Escape, and focus restore, so no dialog re-implements them; a
@@ -1270,8 +1273,9 @@ diagnostic surface does not regress:
 Each entry has `id`, `title`, `group` (Diagnostics / Server / Device / Run),
 `keywords`, `enabled(state)`, and `run(context)`. Palette navigation commands
 (toggle sidebar, toggle terminal, switch theme, clear the log, save profile, run
-the last profile, run pre-flight, open the CodeShare browser) are grouped
-separately and do not count toward the eighteen. The
+the last profile, run pre-flight, open the CodeShare browser, open settings,
+export the diagnostic bundle) are grouped separately and do not count toward the
+eighteen. The
 availability predicate mirrors the backend exactly: the three device-free ids
 (`toolchain-report`, `frida-devices`, `frida-smoke-usb`) run with no device, and
 the other fifteen show their reason instead of failing as `params_invalid`.
@@ -1444,6 +1448,67 @@ run context rather than the list.
   pre-flight gate, the blocked dialog, and the terminal line are the ones any
   other Inject uses, so no entry point re-implements them; the palette row is
   device-free because the profile names the device it ran on.
+
+### 7.9 Settings, toolchain switching, and the bundle
+
+The Settings dialog is four tabs over state that already lives elsewhere:
+**General** (theme, the pre-inject gate), **Toolchain**, **Server cache**, and
+**Diagnostics**. It owns no preference: every write goes through a store action,
+and every read comes from the snapshot the backend produced.
+
+- **Progress is a pure fold.** `runtime:progress` is a stream, not a document, so
+  `domain/runtime-progress.ts` folds it into one job per `jobId`: phase, stage,
+  formatted bytes, a monotonic percent, and `active`/`done`/`failed`. The
+  envelope `seq` orders events (a replayed one is dropped), the pipeline only
+  moves forward (`resolve → download → verify → install`), bytes and percent
+  never decrease, and `done` is 100. History is bounded at twelve jobs, evicting
+  the oldest *settled* one first so a running download is never pushed out by a
+  newer one that just started. `stores/workbench.ts#onProgress` calls
+  `toolchain.recordRuntimeProgress` beside the terminal line, so one subscription
+  serves both regions.
+- **Two explicit installs, no implicit download.** `toolchain_set_override` pins
+  or clears one tool and persists the pin itself — the panel never sends a second
+  `settings_save` for it. Only `adb` and `frida` can be pinned: `Tool::parse`
+  refuses `frida-ps`, which resolves beside the CLI, so the panel renders no pin
+  and no reset for it, and `workspace.canOverride` is the one predicate the panel,
+  the sync, and the recovery handler share. The two downloads refuse to start
+  without what they need: `toolchain_prepare` requires an archive URL *and* a
+  SHA-256 (the backend fails closed without the digest), and `server_ensure`
+  fetches exactly one device ABI, re-verifying the cached binary on a hit
+  (`§5.3`). Both buttons are disabled until their required fields exist, so a
+  click cannot end in a `checksum_mismatch`.
+- **The override lives in two stores, and both are updated.** The pin is written
+  to `settings.json` by `toolchain_set_override`, but that document is owned by
+  `stores/workspace.ts`. A successful pin is therefore handed to
+  `workspace.syncToolOverride`, which patches `settings.toolchain` in memory
+  without scheduling a write of its own — the file already has it. Without that
+  sync the document would keep the previous overrides and the next unrelated
+  `settings_save` (a theme click, a drawer drag) would send them back and delete
+  the pin. Clearing deletes the field, because the Rust side serialises an absent
+  override by skipping the key. If the pin lands while a save is already in
+  flight, the generation guard refuses that stale answer and one corrective write
+  carries the merged document, so the pin wins on disk too. `reset_override`
+  delegates to the same store action, and a target the backend cannot pin
+  (`frida-ps`) re-probes the ladder instead of sending a request that can only be
+  refused.
+- **A refused preference shows what survived.** `workspace.updateSettings`
+  whitelists the patch before it is staged: an empty proxy or mirror is "unset",
+  and a value that cannot be a URL is rejected with `params_invalid` so nothing
+  reaches `settings.json`. When the backend still refuses one (an unusable
+  proxy, an unwritable file), the document is re-read and the fields render the
+  rolled-back values instead of the value the backend rejected.
+- **The export says how much it redacted.** `stores/diagnostics.ts` owns the
+  destination and the outcome; `diagnostics_bundle` composes the archive from the
+  shared log ring, so the frontend never sends log text and never performs a
+  second redaction pass. The panel reports the redaction count beside the file
+  size, because that count is the reason to trust the archive.
+- **All nine recovery handlers exist.** `open_settings` opens the dialog on the
+  tab `domain/settings-tabs.ts#settingsTabForTarget` derives from the action's
+  subject: the backend names a tool (`adb`, `frida`, `frida-ps`), never a tab, so
+  a tool target maps to **Toolchain** and anything else falls back to General.
+  `fetch_server` lands on the Server cache, which is where an ABI and a digest are
+  collected. `recovery.test.ts` dispatches every `RecoveryKind` and fails on an
+  `unhandled` gap, so a capability cannot silently disappear from the bar.
 
 ---
 

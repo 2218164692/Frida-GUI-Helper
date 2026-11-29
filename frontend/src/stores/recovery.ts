@@ -17,8 +17,8 @@
 
 import { computed, ref } from "vue";
 
-import { toolchainSetOverride } from "../ipc/client";
 import { newestFinding } from "../domain/finding";
+import { settingsTabForTarget } from "../domain/settings-tabs";
 import {
   dispatchRecoveryAction,
   type RecoveryHandlers,
@@ -35,13 +35,15 @@ import {
 } from "./device";
 import { inject, reinject, runSessionLive, setRunMode, type RunOutcome } from "./run";
 import { sessionFinding } from "./sessions";
-import { refreshToolchain, toolchainError } from "./toolchain";
+import { refreshToolchain, setToolOverride, toolchainError } from "./toolchain";
 import {
   openPreflight,
+  openSettings as openSettingsDialog,
   recordNote,
   workbenchFinding,
   workbenchFindingAt
 } from "./workbench";
+import { canOverride } from "./workspace";
 
 const pending = ref(false);
 const outcome = ref<RecoveryOutcome | null>(null);
@@ -67,11 +69,13 @@ function throwOnRunFailure(result: RunOutcome): void {
 /**
  * What this workbench can do about a failure.
  *
- * Registered: retry the run, redetect the toolchain, start `frida-server`,
- * reset a tool override, fall back to attach, open pre-flight, and open the
- * CodeShare review on the script a failure names. Not registered, because the
- * capability does not exist yet: `fetch_server` (single-ABI artifact download)
- * and `open_settings` (settings dialog). Their absence is reported, never faked.
+ * All nine kinds are registered, because the workbench now has all nine
+ * capabilities: retry the run, redetect the toolchain, start `frida-server`,
+ * fetch a single-ABI server artifact, fall back to attach, open settings, reset
+ * a tool override, open pre-flight, and open the CodeShare review on the script
+ * a failure names. `lib/errors.ts` still reports an unregistered kind rather than
+ * faking a no-op, so this object has to stay complete — `recovery.test.ts`
+ * dispatches every kind and fails on a gap.
  */
 const handlers: RecoveryHandlers = {
   retry: async () => {
@@ -139,13 +143,41 @@ const handlers: RecoveryHandlers = {
   },
   resetOverride: async (action) => {
     const tool = action.target ?? "frida";
-    await toolchainSetOverride({ tool, path: null });
-    await refreshToolchain();
+
+    if (!canOverride(tool)) {
+      // `Tool::parse` refuses anything but `adb` and `frida`, so a failure that
+      // names `frida-ps` has no pin to clear. There is still something to do:
+      // re-probe the ladder, which is what a reset means for a tool that only
+      // ever resolves beside the CLI.
+      await refreshToolchain();
+    } else {
+      // One action, not two: the toolchain store clears the pin, syncs the
+      // settings document, re-probes, and keeps its own failure.
+      await setToolOverride(tool, null);
+    }
 
     const failure = toolchainError.value;
     if (failure !== null) {
       throw failure;
     }
+  },
+  /**
+   * Opens the Settings dialog on the tab the action asks for.
+   *
+   * `settingsTabForTarget` is what makes a backend tool target useful: every
+   * toolchain failure names the tool (`adb`, `frida`, `frida-ps`) rather than a
+   * tab, and landing on General would leave the user to find the panel.
+   *
+   * A recovery button cannot download anything by itself: the artifact needs an
+   * ABI and a digest, and the Server cache panel is the one place those are
+   * collected. Opening it is the whole action, and it is done rather than faked.
+   */
+  openSettings: (action) => {
+    openSettingsDialog(settingsTabForTarget(action.target));
+  },
+  /** Fetches the server artifact by opening the panel that composes the request. */
+  fetchServer: () => {
+    openSettingsDialog("server");
   }
 };
 

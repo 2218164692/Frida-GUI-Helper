@@ -236,10 +236,264 @@ export function setAutoPreflight(value: boolean): void {
   stage({ autoPreflightBeforeInject: value });
 }
 
-/** Persists the toolchain overrides a settings dialog collected. */
-export async function saveToolchainSettings(toolchain: Settings["toolchain"]): Promise<void> {
-  stage({ toolchain });
+/**
+ * The two tools a user may pin, and the field that carries each one.
+ *
+ * Mirrors `core::toolchain::Tool::parse` and
+ * `storage::ToolchainSettings` exactly: `frida-ps` resolves beside the CLI and is
+ * never named on its own, so the backend refuses it and there is no field for it
+ * here. One map, so the panel and the sync cannot disagree about which tools are
+ * overridable.
+ */
+const OVERRIDE_FIELDS = {
+  adb: "adbOverride",
+  frida: "fridaOverride"
+} as const;
+
+/** A tool the resolver accepts an override for. */
+export type OverridableTool = keyof typeof OVERRIDE_FIELDS;
+
+/** True for the tools `toolchain_set_override` accepts. */
+export function canOverride(tool: string): tool is OverridableTool {
+  return tool === "adb" || tool === "frida";
+}
+
+function overrideValue(path: string | null): string | undefined {
+  if (path === null) {
+    return undefined;
+  }
+
+  const trimmed = path.trim();
+  return trimmed === "" ? undefined : trimmed;
+}
+
+/**
+ * Adopts an override that `toolchain_set_override` has already persisted.
+ *
+ * The override lives in `settings.json` and is written by its own command, but
+ * every other preference is written by `settings_save` from this store's
+ * document. Without this sync the document keeps the *previous* overrides, and
+ * the next theme click or drawer drag sends them back — silently deleting the pin
+ * the user just made. The Rust side serialises an absent override by skipping the
+ * key, so clearing deletes the field rather than setting `undefined`.
+ *
+ * No write is scheduled for the pin itself: the file already has it. The one
+ * exception is a write that was already in flight with the pre-pin document —
+ * its answer is refused by the generation guard, and a corrective write carries
+ * the merged document so the pin wins on disk too.
+ */
+export function syncToolOverride(tool: string, path: string | null): void {
+  if (!canOverride(tool)) {
+    return;
+  }
+
+  const current = settings.value;
+  if (current === null) {
+    // Nothing has been read yet, so there is no stale document to repair; the
+    // file already holds the override and the first read will pick it up.
+    return;
+  }
+
+  const toolchain: Settings["toolchain"] = { ...current.toolchain };
+  const value = overrideValue(path);
+
+  if (value === undefined) {
+    delete toolchain[OVERRIDE_FIELDS[tool]];
+  } else {
+    toolchain[OVERRIDE_FIELDS[tool]] = value;
+  }
+
+  settings.value = { ...current, toolchain };
+
+  if (inFlightGeneration !== null) {
+    // Supersede the snapshot that is being written, then repair the file with the
+    // merged document. `flushSettings` issues this one immediately.
+    generation += 1;
+    scheduleSave();
+  }
+}
+
+/** The document fields the Settings dialog edits as one unit. */
+export interface SettingsPatch {
+  managedDir?: string;
+  mirrorBaseUrl?: string;
+  proxyUrl?: string;
+  theme?: Theme;
+  autoPreflightBeforeInject?: boolean;
+}
+
+/**
+ * What one Settings dialog save did.
+ *
+ * `rejected` never reached the backend: a value that cannot be a URL is refused
+ * here, so `settings.json` still holds the working value. `failed` is the
+ * backend's own refusal (an unusable proxy, an unwritable file); the document is
+ * re-read, so the panel shows the values that actually survived.
+ */
+export type SettingsUpdateOutcome =
+  | { status: "saved"; settings: Settings }
+  | { status: "rejected"; error: AppError }
+  | { status: "failed"; error: AppError };
+
+/** Schemes a proxy may use; reqwest builds an `http`, `https`, or socks proxy. */
+const PROXY_SCHEMES = ["http:", "https:", "socks5:", "socks5h:"] as const;
+
+/** A mirror is an HTTP(S) base URL, because an artifact is fetched from it. */
+const MIRROR_SCHEMES = ["http:", "https:"] as const;
+
+const THEMES: readonly Theme[] = ["dark", "light", "system"];
+
+function paramsInvalid(message: string): AppError {
+  return {
+    code: "params_invalid",
+    message,
+    detail: null,
+    recovery: null,
+    retryable: false
+  };
+}
+
+/** `null` when the value is an absolute URL of an allowed scheme. */
+function urlError(
+  field: string,
+  value: string,
+  schemes: readonly string[]
+): AppError | null {
+  let parsed: URL;
+
+  try {
+    parsed = new URL(value);
+  } catch {
+    return paramsInvalid(`${field} must be an absolute URL, for example https://host/path`);
+  }
+
+  if (!schemes.includes(parsed.protocol) || parsed.hostname === "") {
+    return paramsInvalid(`${field} must use one of ${schemes.join(" ")}`);
+  }
+
+  return null;
+}
+
+/**
+ * Whitelists a patch before anything is written.
+ *
+ * The backend is the authority — it applies the candidate to the resolver and
+ * rolls back when the proxy cannot build a client — but a value that cannot even
+ * be a URL should never reach it, because a failed save is a write attempt. An
+ * empty field is not an error: it means "unset"/"use the official mirror",
+ * which is exactly what the Rust normaliser does.
+ */
+export function validateSettingsPatch(patch: SettingsPatch): AppError | null {
+  if (patch.theme !== undefined && !THEMES.includes(patch.theme)) {
+    return paramsInvalid(`theme must be one of ${THEMES.join(", ")}`);
+  }
+
+  if (patch.managedDir !== undefined) {
+    const dir = patch.managedDir.trim();
+    if (dir.length > 4096) {
+      return paramsInvalid("managedDir is longer than any filesystem accepts");
+    }
+    if (dir.includes("\u0000")) {
+      return paramsInvalid("managedDir contains a NUL byte");
+    }
+  }
+
+  if (patch.mirrorBaseUrl !== undefined && patch.mirrorBaseUrl.trim() !== "") {
+    const failure = urlError("mirrorBaseUrl", patch.mirrorBaseUrl.trim(), MIRROR_SCHEMES);
+    if (failure !== null) {
+      return failure;
+    }
+  }
+
+  if (patch.proxyUrl !== undefined && patch.proxyUrl.trim() !== "") {
+    return urlError("proxyUrl", patch.proxyUrl.trim(), PROXY_SCHEMES);
+  }
+
+  return null;
+}
+
+/**
+ * Re-reads what the backend persisted after a refused write.
+ *
+ * This is what keeps the rollback guarantee visible: `settings_save` restores
+ * the previous resolver configuration and leaves the file alone, so the panel has
+ * to stop showing the value the backend rejected.
+ */
+async function reloadPersistedSettings(): Promise<void> {
+  try {
+    applySettings(await settingsGet());
+    hydrated.value = true;
+    savedGeneration = generation;
+  } catch {
+    // The read failed too; keep what is on screen and the failure that caused it.
+  }
+}
+
+/**
+ * Saves the fields the Settings dialog edits, one document.
+ *
+ * Validation happens before the edit is staged, so an invalid proxy cannot be
+ * written, cannot be applied optimistically, and cannot be rolled back from — it
+ * simply never leaves the dialog. A valid patch is staged, written once, and
+ * answered with what the backend normalised (an empty mirror becomes the default
+ * URL on the Rust side).
+ */
+export async function updateSettings(
+  patch: SettingsPatch
+): Promise<SettingsUpdateOutcome> {
+  const invalid = validateSettingsPatch(patch);
+  if (invalid !== null) {
+    return { status: "rejected", error: invalid };
+  }
+
+  const next: Partial<Settings> = {};
+  if (patch.managedDir !== undefined) {
+    next.managedDir = patch.managedDir.trim();
+  }
+  if (patch.mirrorBaseUrl !== undefined) {
+    next.mirrorBaseUrl = patch.mirrorBaseUrl.trim();
+  }
+  if (patch.proxyUrl !== undefined) {
+    next.proxyUrl = patch.proxyUrl.trim();
+  }
+  if (patch.theme !== undefined) {
+    next.theme = patch.theme;
+  }
+  if (patch.autoPreflightBeforeInject !== undefined) {
+    next.autoPreflightBeforeInject = patch.autoPreflightBeforeInject;
+  }
+
+  stage(next);
+
+  // Two fields are also store inputs, and the dialog has to see them applied
+  // whether or not the write succeeds.
+  if (next.theme !== undefined) {
+    setTheme(next.theme);
+  }
+  if (next.autoPreflightBeforeInject !== undefined) {
+    setAutoBeforeInject(next.autoPreflightBeforeInject);
+  }
+
+  if (settings.value === null) {
+    // Nothing has been read yet: the edit is staged on the document that arrives.
+    await loadSettings();
+  }
+
   await flushSettings();
+
+  const failure = lastError.value;
+  const saved = settings.value;
+
+  if (failure !== null) {
+    await reloadPersistedSettings();
+    return { status: "failed", error: failure };
+  }
+
+  if (saved === null) {
+    return { status: "failed", error: paramsInvalid("settings.json could not be read") };
+  }
+
+  return { status: "saved", settings: saved };
 }
 
 /**
