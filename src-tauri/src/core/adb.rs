@@ -46,6 +46,16 @@ pub const DEFAULT_SERVER_PATH: &str = "/data/local/tmp/frida-server";
 /// Remote file the launched server writes its output to.
 pub const SERVER_LOG_PATH: &str = "/data/local/tmp/frida-server.log";
 
+/// Lines of [`SERVER_LOG_PATH`] one read may ask for.
+///
+/// A tail is read for the moment something went wrong; the last two hundred
+/// lines carry that, and a larger request would only push the session history out
+/// of the log ring.
+pub const MAX_TAIL_LINES: usize = 200;
+
+/// `logcat` entries one read may ask for.
+pub const MAX_LOGCAT_ENTRIES: usize = 400;
+
 /// File name the server binary must have on the device.
 ///
 /// The launcher searches for exactly this name (and its `frida-server-*`
@@ -363,6 +373,17 @@ impl Adb {
     #[must_use]
     pub fn toolchain(&self) -> &Arc<Toolchain> {
         &self.toolchain
+    }
+
+    /// The child-process seam, so one bounded runner serves every host CLI.
+    ///
+    /// `frida-ls-devices` and `frida-ps` are ordinary short-lived children with
+    /// the same deadline, output cap, and tree termination as `adb`. Sharing the
+    /// executor keeps that one implementation of "spawn, cap, kill the tree" and
+    /// lets a test script every host CLI through one fake.
+    #[must_use]
+    pub fn executor(&self) -> Arc<dyn CommandExecutor> {
+        Arc::clone(&self.executor)
     }
 
     /// Lists the attached transports, sorted by serial.
@@ -928,6 +949,58 @@ impl Adb {
         let pids = self.server_pids(serial).await?;
 
         Ok((!pids.is_empty()).then(|| pids.join(" ")))
+    }
+
+    /// Reads the last `lines` lines of the log file the launcher writes.
+    ///
+    /// The count is clamped to [`MAX_TAIL_LINES`] here, because a caller cannot
+    /// be trusted with a device read that returns an unbounded file.
+    ///
+    /// # Errors
+    ///
+    /// [`ErrorCode::DeviceNotFound`] for an empty serial, and the classified
+    /// `adb` failure otherwise.
+    pub async fn read_server_log(
+        &self,
+        serial: &str,
+        lines: usize,
+    ) -> Result<ShellOutput, AppError> {
+        let serial = require_serial(serial)?;
+        let count = lines.clamp(1, MAX_TAIL_LINES).to_string();
+
+        self.shell_argv(
+            serial,
+            vec![
+                "tail".to_owned(),
+                "-n".to_owned(),
+                count,
+                SERVER_LOG_PATH.to_owned(),
+            ],
+            false,
+        )
+        .await
+    }
+
+    /// Reads the device's recent `logcat` buffer once, without following it.
+    ///
+    /// The buffer comes back whole: deciding which lines explain a failure is
+    /// the caller's policy, and a filter here would hide the text a caller with a
+    /// different question needs.
+    ///
+    /// # Errors
+    ///
+    /// [`ErrorCode::DeviceNotFound`] for an empty serial, and the classified
+    /// `adb` failure otherwise.
+    pub async fn logcat_tail(&self, serial: &str, entries: usize) -> Result<ShellOutput, AppError> {
+        let serial = require_serial(serial)?;
+        let count = entries.clamp(1, MAX_LOGCAT_ENTRIES).to_string();
+
+        self.shell_argv(
+            serial,
+            vec!["logcat".to_owned(), "-d".to_owned(), "-t".to_owned(), count],
+            false,
+        )
+        .await
     }
 
     /// Locates an executable `frida-server` on the device.

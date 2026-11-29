@@ -20,6 +20,7 @@ use crate::core::codeshare::{
 };
 use crate::core::diagnostics::{Diagnostics, LogBuffer};
 use crate::core::frida::Frida;
+use crate::core::operations::Operations;
 use crate::core::preflight::Preflight;
 use crate::core::storage::{Settings, Storage};
 use crate::core::toolchain::{Tool, Toolchain, ToolchainConfig, ToolchainSnapshot};
@@ -52,6 +53,8 @@ pub struct AppState {
     pub frida: Arc<Frida>,
     /// The seven pre-flight checks and their repairs.
     pub preflight: Arc<Preflight>,
+    /// The eighteen allowlisted Ctrl+K palette operations.
+    pub operations: Arc<Operations>,
     /// The redacting log ring and the support-bundle writer.
     pub diagnostics: Arc<Diagnostics>,
     /// The CodeShare client, which shares the trust store with storage.
@@ -111,6 +114,12 @@ impl AppState {
         let frida = Arc::new(Frida::production(Arc::clone(&toolchain), Arc::clone(&sink)));
         let preflight = Arc::new(Preflight::new(Arc::clone(&adb), Arc::clone(&toolchain)));
         let diagnostics = Arc::new(Diagnostics::with_logs(Arc::clone(&platform), logs));
+        let operations = Arc::new(Operations::new(
+            Arc::clone(&adb),
+            Arc::clone(&toolchain),
+            Arc::clone(&preflight),
+            Arc::clone(&diagnostics),
+        ));
         let codeshare = Arc::new(CodeShare::new(
             share,
             storage.trust_store(),
@@ -124,6 +133,7 @@ impl AppState {
             adb,
             frida,
             preflight,
+            operations,
             diagnostics,
             codeshare,
         };
@@ -384,6 +394,12 @@ pub(crate) mod test_support {
             Arc::clone(&toolchain),
         ));
         let diagnostics = Arc::new(Diagnostics::with_logs(Arc::clone(&dynamic), logs));
+        let operations = Arc::new(Operations::new(
+            Arc::clone(&adb_transport),
+            Arc::clone(&toolchain),
+            Arc::clone(&preflight),
+            Arc::clone(&diagnostics),
+        ));
         let codeshare = Arc::new(CodeShare::new(
             share.clone(),
             storage.trust_store(),
@@ -397,6 +413,7 @@ pub(crate) mod test_support {
             adb: adb_transport,
             frida,
             preflight,
+            operations,
             diagnostics,
             codeshare,
         };

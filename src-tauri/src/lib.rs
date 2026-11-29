@@ -87,6 +87,7 @@ ipc_commands![
     commands::codeshare::codeshare_project,
     commands::codeshare::codeshare_trust,
     commands::diagnostics::diagnostics_classify,
+    commands::diagnostics::diagnostics_run_operation,
     commands::diagnostics::diagnostics_bundle,
     commands::diagnostics::log_list,
     commands::diagnostics::log_clear,
@@ -183,7 +184,7 @@ mod tests {
     }
 
     /// Every command in the §6.2 contract this milestone ships.
-    const EXPECTED_COMMANDS: [&str; 39] = [
+    const EXPECTED_COMMANDS: [&str; 40] = [
         "get_app_info",
         "toolchain_snapshot",
         "toolchain_set_override",
@@ -220,6 +221,7 @@ mod tests {
         "codeshare_project",
         "codeshare_trust",
         "diagnostics_classify",
+        "diagnostics_run_operation",
         "diagnostics_bundle",
         "log_list",
         "log_clear",

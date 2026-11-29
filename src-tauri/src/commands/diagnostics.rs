@@ -1,14 +1,18 @@
-//! Diagnostics: the classifier, the redacted support bundle, and the log ring.
+//! Diagnostics: the classifier, the redacted support bundle, the log ring, and
+//! the palette's one operation command.
 //!
 //! `diagnostics_classify` is pure, so the terminal can explain a line it is about
 //! to show. `diagnostics_bundle` redacts before it writes and fails closed when
 //! the destination is unusable. `log_list` returns the same ring the live
 //! `app:log` events come from, which is why a reconnect never loses history
-//! (docs/ARCHITECTURE.md §4.7).
+//! (docs/ARCHITECTURE.md §4.7). `diagnostics_run_operation` is the single seam
+//! behind the eighteen Ctrl+K shortcuts, and it is transport only: the allowlist,
+//! the composition, and the redaction belong to [`crate::core::operations`].
 
 use tauri::State;
 
 use crate::core::diagnostics::{BundleOutcome, DiagnosticFinding, LogEntry};
+use crate::core::operations::OperationOutput;
 use crate::error::AppError;
 use crate::state::AppState;
 
@@ -81,6 +85,29 @@ pub fn log_clear(state: State<'_, AppState>) -> Result<(), AppError> {
     state.logs().clear();
 
     Ok(())
+}
+
+/// Runs one allowlisted Ctrl+K palette operation.
+///
+/// The eighteen ids, the dispatch, and the redaction live in
+/// [`crate::core::operations`]; this is transport only. Nothing the caller sends
+/// becomes a command line: the id selects a compiled-in call, and the serial
+/// travels as `adb -s`.
+///
+/// # Errors
+///
+/// [`crate::error::ErrorCode::ParamsInvalid`] for an id outside the allowlist or a
+/// device-bound operation with no serial. A device or CLI failure is reported as
+/// `ok: false` inside the output, with its redacted cause in `lines`.
+#[tauri::command]
+pub async fn diagnostics_run_operation(
+    state: State<'_, AppState>,
+    request: dto::OperationRequest,
+) -> Result<OperationOutput, AppError> {
+    state
+        .operations
+        .run(&request.id, request.serial.as_deref())
+        .await
 }
 
 #[cfg(test)]

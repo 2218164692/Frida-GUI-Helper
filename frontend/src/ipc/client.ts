@@ -33,6 +33,7 @@ import type {
   ImportedScript,
   LocalScript,
   LogEntry,
+  OperationOutput,
   ParameterSchema,
   PreflightReport,
   ProcessInfo,
@@ -261,6 +262,11 @@ export const codeshareTrust = (request: CommandRequest<"codeshare_trust">): Prom
 export const diagnosticsClassify = (
   request: CommandRequest<"diagnostics_classify">
 ): Promise<DiagnosticFinding | null> => call("diagnostics_classify", request);
+
+/** `diagnostics_run_operation` — run one allowlisted palette operation. */
+export const diagnosticsRunOperation = (
+  request: CommandRequest<"diagnostics_run_operation">
+): Promise<OperationOutput> => call("diagnostics_run_operation", request);
 
 /** `diagnostics_bundle` — write a redacted bundle and report its size. */
 export const diagnosticsBundle = (request: CommandRequest<"diagnostics_bundle">): Promise<BundleOutcome> =>

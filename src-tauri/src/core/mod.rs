@@ -8,6 +8,7 @@ pub mod adb;
 pub mod codeshare;
 pub mod diagnostics;
 pub mod frida;
+pub mod operations;
 pub mod preflight;
 pub mod script_params;
 pub mod storage;

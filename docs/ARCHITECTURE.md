@@ -95,6 +95,7 @@ src-tauri/
       preflight.rs          # 7 checks + repairs
       script_params.rs      # @frida-gui schema parse + safe JS rendering
       diagnostics.rs        # classifier, log ring, redacted bundle
+      operations.rs         # 18 allowlisted palette operations (M2)
       storage.rs            # profiles, settings, local scripts, trust store
       codeshare.rs          # search, fetch, review, fingerprint trust
       script_hub.rs         # embedded, versioned script catalog
@@ -161,7 +162,7 @@ named source.
 
 ## 4. Rust deep-module map
 
-All eleven modules live under `src-tauri/src/`. Each entry states the **external
+All twelve modules live under `src-tauri/src/`. Each entry states the **external
 interface**, what the **implementation** hides, the invariant that must never
 leak, and the milestone that lands it.
 
@@ -611,6 +612,42 @@ pub async fn session_start(state: State<'_, AppState>, req: StartRequest)
 - **Depth:** intentionally shallow. It is an adapter at the IPC seam, and it
   earns its place by keeping every other module ignorant of Tauri.
 
+### 4.12 `operations` — the eighteen palette operations (M2)
+
+```rust
+pub struct Operations { /* adb, toolchain, preflight, diagnostics, executor */ }
+
+impl Operations {
+    pub async fn run(&self, id: &str, serial: Option<&str>)
+        -> Result<OperationOutput, AppError>;
+}
+
+pub struct OperationOutput { pub id: OperationId, pub ok: bool,
+                             pub summary: String, pub lines: Vec<String> }
+```
+
+- **Implementation hides:** the eighteen-item allowlist (`OperationId::ALL`, with
+  `parse`, `as_str`, and `requires_device`), which core call answers each id, the
+  `logcat` keyword filter, the CLI argument vectors, and the `Outcome` → redacted
+  `OperationOutput` mapping.
+- **Invariant:** the caller supplies an **id** and a **serial**, never a command.
+  No argv, path, or property is built from request text, and the serial is only
+  ever its own `adb -s` argument. Every line is published through the
+  `LogBuffer`, so the returned `lines` are the stored, scrubbed, classified ones —
+  the terminal, `log_list`, and the support bundle show the same text.
+- **Contract:** an id outside the eighteen, or a device-bound id with no serial,
+  is `params_invalid` and spawns nothing. A device or CLI failure is `ok: false`
+  with the cause in `lines`, because that failure is what the shortcut was used to
+  find.
+- **Depth:** one command, one allowlist, eighteen behaviours composed from four
+  modules. `frida-ps` and `frida-ls-devices` reuse the `adb` executor
+  (`CommandSpec` + `ProcessExecutor`), so there is one implementation of "spawn,
+  cap, terminate the tree".
+- **Tests:** the allowlist, wire form, and id rejection as pure cases in
+  `core/operations/tests.rs`; each id, the redaction, and the boundary refusals end
+  to end against a scripted device in `commands/diagnostics/tests.rs`; the
+  registration in `commands/ipc_tests.rs`.
+
 ---
 
 ## 5. Dual-Mode Elastic Toolchain
@@ -750,6 +787,7 @@ fetches the matching artifact on demand.
 | CodeShare   | `codeshare_project`                                                                                         | `{ reference }` → `SharedProject`                                           | codeshare     |
 | CodeShare   | `codeshare_trust`                                                                                           | `{ reference, fingerprint }` → `TrustState`                                 | codeshare     |
 | Diagnostics | `diagnostics_classify`                                                                                      | `{ source?, message }` → `DiagnosticFinding?`                               | diagnostics   |
+| Diagnostics | `diagnostics_run_operation`                                                                                 | `{ id, serial? }` → `OperationOutput`                                       | operations    |
 | Diagnostics | `diagnostics_bundle`                                                                                        | `{ destination, device?, serverLog?, logcat? }` → `BundleOutcome`           | diagnostics   |
 | Logs        | `log_list` / `log_clear`                                                                                    | `{ afterSeq? }` / `()` → `LogEntry[]` / `()`                                | diagnostics   |
 
@@ -782,6 +820,14 @@ carry the behaviour it named:
 - `codeshare_search` defaults `query` to `""` (browse) and `page` to `1`.
 - `diagnostics_bundle` names only what it collects; `appVersion` is filled from the
   crate manifest, so the bundle cannot misreport the build.
+- `diagnostics_run_operation` is one command, not eighteen: `id` is a
+  strictly-allowlisted string union of the eighteen palette operations, so the
+  allowlist lives in `core/operations.rs` where it can be unit-tested, and an id
+  outside it is `params_invalid` naming the ids that work. `serial` is required by
+  every id except `toolchain-report`, `frida-devices`, and `frida-smoke-usb`. It
+  returns `ok: false` with the redacted cause instead of an error for a device or
+  CLI failure, because "the server refused to start" is the answer the shortcut
+  was used to get.
 
 `settings_save` is the one command whose effect reaches past its own return
 value, and the order is part of the contract: the candidate is normalised, then
@@ -1183,6 +1229,12 @@ Each entry has `id`, `title`, `group` (Diagnostics / Server / Device / Run),
 (open settings, switch theme, save profile, toggle terminal) are grouped
 separately and do not count toward the eighteen. Keyboard: `Ctrl+K` opens,
 arrows move, `Enter` runs, `Esc` closes; focus is trapped and restored.
+
+Every entry runs through the same seam: `domain/command-catalog.ts` holds the id,
+`stores` call `diagnosticsRunOperation` (`ipc/client.ts`), and the backend
+`diagnostics_run_operation` command dispatches into `core/operations.rs` §4.12. A
+row renders `OperationOutput.summary`; `lines` are already in the terminal,
+because the operation published them through the log ring before it answered.
 
 ### 7.6 Terminal drawer behaviour
 

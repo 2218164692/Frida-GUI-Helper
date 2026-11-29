@@ -765,6 +765,57 @@ export interface LogListRequest {
   afterSeq?: number | null;
 }
 
+/**
+ * Mirrors `operations::OperationId` — the eighteen allowlisted Ctrl+K ids.
+ *
+ * Each id runs compiled-in backend logic through one command. There is no
+ * free-form operation: an id outside this union is refused as `params_invalid`
+ * before anything is spawned, and the palette catalog keys its entries on it.
+ */
+export type OperationId =
+  | "adb-forward-frida"
+  | "android-version"
+  | "device-abi"
+  | "frida-apps"
+  | "frida-compat-report"
+  | "frida-devices"
+  | "frida-logcat"
+  | "frida-processes"
+  | "frida-server-log"
+  | "frida-server-path"
+  | "frida-server-pid"
+  | "frida-server-start"
+  | "frida-server-stop"
+  | "frida-server-user"
+  | "frida-server-version"
+  | "frida-smoke-usb"
+  | "root-check"
+  | "toolchain-report";
+
+/**
+ * Mirrors `operations::OperationOutput` — one operation's redacted report.
+ *
+ * `lines` are the stored log lines, so what a palette row shows is exactly what
+ * the terminal appended. A failed operation still resolves: `ok: false` is the
+ * answer ("the server did not start"), not a rejection.
+ */
+export interface OperationOutput {
+  id: OperationId;
+  ok: boolean;
+  summary: string;
+  lines: string[];
+}
+
+/** `diagnostics_run_operation` request. */
+export interface OperationRequest {
+  id: OperationId;
+  /**
+   * Required by every operation except `toolchain-report`, `frida-devices`, and
+   * `frida-smoke-usb`; the boundary refuses the rest as `params_invalid`.
+   */
+  serial?: string | null;
+}
+
 /* -------------------------------------------------------------------------- */
 /* Command map                                                                */
 /* -------------------------------------------------------------------------- */
@@ -825,6 +876,7 @@ export interface Commands {
   codeshare_trust: { request: CodeshareTrustRequest; response: TrustState };
 
   diagnostics_classify: { request: ClassifyRequest; response: DiagnosticFinding | null };
+  diagnostics_run_operation: { request: OperationRequest; response: OperationOutput };
   diagnostics_bundle: { request: BundleRequest; response: BundleOutcome };
   log_list: { request: LogListRequest; response: LogEntry[] };
   log_clear: { request: null; response: null };

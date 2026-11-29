@@ -2,7 +2,7 @@
  * Preview fixtures: what the workbench answers when there is no Tauri host.
  *
  * `npm run dev` in a plain browser tab is how the UI gets reviewed, so every one
- * of the 39 commands needs an answer that renders — but a preview must never
+ * of the 40 commands needs an answer that renders — but a preview must never
  * pass for a live host. Three rules keep that honest:
  *
  * - every payload is obviously synthetic (serial `PREVIEW0001`, packages under
@@ -29,6 +29,8 @@ import type {
   ImportedScript,
   LocalScript,
   LogEntry,
+  OperationOutput,
+  OperationRequest,
   ParameterSchema,
   PreflightCheck,
   PreflightReport,
@@ -476,6 +478,18 @@ const RESPONDERS: Record<CommandName, Responder> = {
 
   diagnostics_classify: (request) =>
     classify(String((request as { message?: string }).message ?? "")),
+  diagnostics_run_operation: (request): OperationOutput => {
+    const { id } = request as OperationRequest;
+    return {
+      id,
+      ok: true,
+      summary: `${PREVIEW_PREFIX}${id} ran without a device`,
+      lines: [
+        `${PREVIEW_PREFIX}${id} is answered by the browser preview`,
+        `${PREVIEW_PREFIX}no adb or frida process exists in a plain tab`
+      ]
+    };
+  },
   diagnostics_bundle: (request): BundleOutcome => ({
     path: `${String((request as { destination?: string }).destination ?? ".").replace(/\/+$/, "")}/${PREVIEW_PREFIX}diagnostics.zip`,
     sizeBytes: 0,
@@ -488,7 +502,7 @@ const RESPONDERS: Record<CommandName, Responder> = {
 /**
  * Resolves one command to its fixture.
  *
- * The single cast is the price of answering 39 differently-typed commands from
+ * The single cast is the price of answering 40 differently-typed commands from
  * one table: `RESPONDERS` is a total map over `CommandName`, so the value a key
  * returns is the one `Commands[K]["response"]` declares.
  */

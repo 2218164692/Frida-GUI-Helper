@@ -166,6 +166,46 @@ fn a_boundary_failure_is_reported_as_params_invalid_not_a_transport_error() {
 }
 
 #[test]
+fn diagnostics_run_operation_dispatches_through_the_registered_handler() {
+    let harness = Harness::new();
+    harness.executor.reply(
+        "getprop ro.product.cpu.abilist",
+        Reply::ok(
+            "arm64-v8a,armeabi-v7a
+",
+        ),
+    );
+    let ipc = harness.dispatch();
+
+    let output: Value = ipc.invoke(
+        "diagnostics_run_operation",
+        json!({"id": "device-abi", "serial": SERIAL}),
+    );
+
+    assert_eq!(wire_keys(&output), ["id", "lines", "ok", "summary"]);
+    assert_eq!(field(&output, "id"), &json!("device-abi"));
+    assert_eq!(field(&output, "ok"), &json!(true));
+    assert_eq!(
+        field(&output, "summary"),
+        &json!("primary ABI: arm64-v8a"),
+        "the wire carries the scrubbed summary the core produced"
+    );
+    assert!(field(&output, "lines")
+        .as_array()
+        .is_some_and(|lines| !lines.is_empty()));
+
+    let error = ipc.invoke_error(
+        "diagnostics_run_operation",
+        json!({"id": "shell", "serial": SERIAL}),
+    );
+    assert_eq!(
+        field(&error, "code"),
+        &json!(ErrorCode::ParamsInvalid.as_str()),
+        "an id outside the allowlist is a boundary failure on the wire"
+    );
+}
+
+#[test]
 fn script_parse_and_diagnostics_classify_round_trip_through_the_wire() {
     let harness = Harness::new();
     let ipc = harness.dispatch();

@@ -45,10 +45,14 @@ const READ_CHUNK: usize = 8 * 1024;
 /// How often a running child is polled for exit.
 const POLL_INTERVAL: Duration = Duration::from_millis(10);
 
-/// One `adb` invocation: the resolved executable, its arguments, and its deadline.
+/// One host invocation: the resolved executable, its arguments, and its deadline.
+///
+/// Shared beyond `adb`: `frida-ps` and `frida-ls-devices` are the same kind of
+/// short-lived child, so they reuse this spec and the runner below rather than
+/// growing a second copy of the deadline, the cap, and the tree termination.
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub struct CommandSpec {
-    /// Absolute path of the resolved `adb`.
+    /// Absolute path of the resolved executable.
     pub program: PathBuf,
     /// Arguments, including any `-s <serial>` prefix.
     pub args: Vec<String>,
@@ -70,14 +74,27 @@ impl CommandSpec {
     /// The invocation as one line, without the local executable path.
     ///
     /// The path is deliberately absent: it is machine-specific, and a log line
-    /// that carries it cannot be shared in a bug report.
+    /// that carries it cannot be shared in a bug report. The executable's own
+    /// file name takes its place, so the same line reads `adb -s … shell …` or
+    /// `frida-ps -U` without a caller having to say which one it is.
     #[must_use]
     pub fn display(&self) -> String {
+        let label = self.label();
+
         if self.args.is_empty() {
-            return "adb".to_owned();
+            return label;
         }
 
-        format!("adb {}", self.args.join(" "))
+        format!("{label} {}", self.args.join(" "))
+    }
+
+    /// The executable's own name — the file stem, so the OS suffix that
+    /// `platform` adds (`adb.exe`) does not reach a log line.
+    fn label(&self) -> String {
+        self.program.file_stem().map_or_else(
+            || "adb".to_owned(),
+            |name| name.to_string_lossy().into_owned(),
+        )
     }
 }
 
@@ -225,10 +242,12 @@ fn run(platform: &dyn Platform, spec: &CommandSpec, caps: Caps) -> Result<Comman
         .stdout(Stdio::piped())
         .stderr(Stdio::piped());
 
+    let label = spec.label();
+
     let mut child = command.spawn().map_err(|error| {
         AppError::new(
             ErrorCode::AdbUnavailable,
-            "adb could not be started on this host",
+            format!("{label} could not be started on this host"),
         )
         .with_detail(format!("{}: {error}", spec.display()))
     })?;
@@ -261,7 +280,7 @@ fn run(platform: &dyn Platform, spec: &CommandSpec, caps: Caps) -> Result<Comman
                     return Err(AppError::new(
                         ErrorCode::AdbUnavailable,
                         format!(
-                            "adb did not answer within {} seconds",
+                            "{label} did not answer within {} seconds",
                             spec.timeout.as_secs()
                         ),
                     )
@@ -277,7 +296,7 @@ fn run(platform: &dyn Platform, spec: &CommandSpec, caps: Caps) -> Result<Comman
 
                 return Err(AppError::new(
                     ErrorCode::AdbUnavailable,
-                    "adb could not be waited for",
+                    format!("{label} could not be waited for"),
                 )
                 .with_detail(format!("{}: {error}", spec.display())));
             }
@@ -289,7 +308,7 @@ fn run(platform: &dyn Platform, spec: &CommandSpec, caps: Caps) -> Result<Comman
 
     if stdout_overran {
         return Err(overran(
-            &spec.display(),
+            &label,
             caps.stdout,
             "standard output",
             "this application reads",
@@ -297,7 +316,7 @@ fn run(platform: &dyn Platform, spec: &CommandSpec, caps: Caps) -> Result<Comman
     }
     if stderr_overran {
         return Err(overran(
-            &spec.display(),
+            &label,
             caps.stderr,
             "standard error",
             "this application reports",
@@ -317,12 +336,12 @@ fn stop(platform: &dyn Platform, child: &mut Child) {
 }
 
 /// The error a capped stream produces, naming the cap it exceeded.
-fn overran(what: &str, cap: usize, stream: &str, consequence: &str) -> AppError {
+fn overran(program: &str, cap: usize, stream: &str, consequence: &str) -> AppError {
     AppError::new(
         ErrorCode::Internal,
-        format!("adb produced more {stream} than {consequence}"),
+        format!("{program} produced more {stream} than {consequence}"),
     )
-    .with_detail(format!("{what} exceeded the {cap} byte cap on {stream}"))
+    .with_detail(format!("{program} exceeded the {cap} byte cap on {stream}"))
 }
 
 /// Reads a pipe into a bounded buffer, draining the surplus so the child runs on.

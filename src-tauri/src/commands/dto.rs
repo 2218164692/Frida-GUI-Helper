@@ -442,6 +442,22 @@ pub struct LogListRequest {
     pub after_seq: Option<u64>,
 }
 
+/// `diagnostics_run_operation`: one allowlisted palette operation.
+///
+/// `id` stays a string at the boundary and is parsed against the eighteen-id
+/// allowlist in [`crate::core::operations`], so an unknown id is a typed
+/// `params_invalid` failure naming the ids that work rather than a serde error
+/// that names none of them.
+#[derive(Debug, Clone, Deserialize)]
+#[serde(rename_all = "camelCase")]
+pub struct OperationRequest {
+    /// One of the eighteen canonical kebab-case ids.
+    pub id: String,
+    /// Device serial; required by every operation that touches a device.
+    #[serde(default)]
+    pub serial: Option<String>,
+}
+
 /// The response of `script_import`.
 ///
 /// The core value is internal to the store, so it gets a serialisable twin rather
