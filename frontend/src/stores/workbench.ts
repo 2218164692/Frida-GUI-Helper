@@ -46,7 +46,7 @@ export interface WorkbenchLine {
 
 const handshake = ref<AppInfoHandshake | null>(null);
 const bootError = ref<AppError | null>(null);
-const activeSection = ref<SectionId>(SIDEBAR_SECTIONS[1]?.id ?? "targets");
+const activeSection = ref<SectionId | null>(SIDEBAR_SECTIONS[1]?.id ?? "targets");
 const sidebarCollapsed = ref(false);
 const terminalCollapsed = ref(false);
 const paletteOpen = ref(false);
@@ -70,7 +70,9 @@ const transport = computed<"tauri" | "preview" | "pending">(() =>
   handshake.value === null ? "pending" : handshake.value.origin
 );
 
-const section = computed(() => sectionLabel(activeSection.value));
+const section = computed(() =>
+  activeSection.value === null ? "" : sectionLabel(activeSection.value)
+);
 
 /** Preview mode is decided by the transport, not by a failed call. */
 const preview = computed(() => isPreviewMode());
@@ -271,6 +273,16 @@ export async function initWorkbench(): Promise<void> {
 export function selectSection(next: SectionId): void {
   activeSection.value = next;
   sidebarCollapsed.value = false;
+}
+
+/** Expands a collapsed section, or collapses the active one when clicked again. */
+export function toggleSection(next: SectionId): void {
+  if (activeSection.value === next) {
+    activeSection.value = null;
+    return;
+  }
+
+  selectSection(next);
 }
 
 export function toggleSidebar(force?: boolean): void {

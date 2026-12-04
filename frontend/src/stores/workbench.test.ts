@@ -270,3 +270,21 @@ describe("launch hydration", () => {
     assert.equal(profiles.profileError.value?.code, "internal");
   });
 });
+
+describe("sidebar section toggle", () => {
+  it("collapses an expanded section when clicked again and expands another", () => {
+    workbench.selectSection("targets");
+    assert.equal(workbench.workbenchSection.value, "targets");
+
+    workbench.toggleSection("targets");
+    assert.equal(workbench.workbenchSection.value, null);
+    assert.equal(workbench.workbenchSectionLabel.value, "");
+
+    workbench.toggleSection("scripts");
+    assert.equal(workbench.workbenchSection.value, "scripts");
+    assert.equal(workbench.workbenchSectionLabel.value, "Scripts");
+
+    workbench.toggleSection("scripts");
+    assert.equal(workbench.workbenchSection.value, null);
+  });
+});

@@ -40,6 +40,7 @@ import {
   trustAndLoad,
   trustAndSave
 } from "../../stores/codeshare";
+import { t } from "../../stores/locale";
 import ModalSurface from "../common/ModalSurface.vue";
 import FingerprintReview from "./FingerprintReview.vue";
 
@@ -62,14 +63,14 @@ const canOpenReference = computed(
 const listError = computed(() => codeshareProjectError.value ?? codeshareSearchError.value);
 const emptyMessage = computed(() => {
   if (codeshareSearching.value) {
-    return "Searching CodeShare…";
+    return t("codeshare.searching");
   }
 
   if (listError.value !== null) {
-    return "CodeShare could not be read. Retry, or open a reference directly.";
+    return t("codeshare.loadError");
   }
 
-  return "No project matches this search. Try a different term.";
+  return t("codeshare.empty");
 });
 
 function close(): void {
@@ -157,15 +158,14 @@ watch(
       <div class="min-w-0 flex-1">
         <h2 class="text-[13.5px] font-medium">CodeShare</h2>
         <p class="truncate text-[11px] text-text-muted">
-          Community scripts from codeshare.frida.re — read the source, trust the fingerprint, then
-          run.
+          {{ t("codeshare.subtitle") }}
         </p>
       </div>
       <button
         type="button"
         class="flex h-7 w-7 items-center justify-center rounded-md text-text-muted transition-colors duration-150 hover:bg-surface hover:text-text"
-        aria-label="Close CodeShare"
-        title="Close"
+        :aria-label="t('codeshare.closeAria')"
+        :title="t('common.close')"
         @click="close()"
       >
         <X :size="15" :stroke-width="1.5" />
@@ -207,8 +207,8 @@ watch(
               data-autofocus
               spellcheck="false"
               :maxlength="MAX_QUERY_CHARS"
-              placeholder="Search projects — ssl pinning, dex dump, trace"
-              aria-label="Search CodeShare projects"
+              :placeholder="t('codeshare.searchPlaceholder')"
+              :aria-label="t('codeshare.searchAria')"
               class="w-full min-w-0 bg-surface font-mono text-[11.5px] text-text outline-none placeholder:text-text-muted"
             />
           </label>
@@ -218,7 +218,7 @@ watch(
             :disabled="codeshareSearching"
           >
             <Loader2 v-if="codeshareSearching" :size="12" :stroke-width="1.5" class="animate-spin" />
-            Search
+            {{ t("common.search") }}
           </button>
         </form>
 
@@ -232,8 +232,8 @@ watch(
               v-model="reference"
               type="text"
               spellcheck="false"
-              placeholder="Open a reference — author/project-slug"
-              aria-label="Open a CodeShare reference"
+              :placeholder="t('codeshare.refPlaceholder')"
+              :aria-label="t('codeshare.refAria')"
               class="w-full min-w-0 bg-transparent font-mono text-[11px] text-text outline-none placeholder:text-text-muted"
             />
           </label>
@@ -241,14 +241,14 @@ watch(
             type="submit"
             class="rounded-md border border-border px-2.5 py-1.5 text-[11.5px] text-text-muted transition-colors duration-150 hover:bg-surface hover:text-text disabled:text-text-disabled"
             :disabled="!canOpenReference"
-            title="Fetch this project for review"
+            :title="t('codeshare.openTitle')"
           >
-            Open
+            {{ t("common.open") }}
           </button>
         </form>
 
         <p v-if="referenceInvalid" class="text-[10.5px] text-destructive">
-          A reference is two path segments — <span class="font-mono">author/project-slug</span>.
+          {{ t("codeshare.refInvalidPrefix") }} <span class="font-mono">author/project-slug</span>.
         </p>
 
         <p
@@ -268,7 +268,7 @@ watch(
           class="flex items-center gap-1.5 text-[10.5px] text-text-muted"
         >
           <Loader2 :size="11" :stroke-width="1.5" class="animate-spin" />
-          Fetching the source for review…
+          {{ t("codeshare.fetching") }}
         </p>
       </div>
 
@@ -285,7 +285,7 @@ watch(
             <button
               type="button"
               class="group flex w-full items-start gap-2 rounded px-1.5 py-1.5 text-left transition-colors duration-150 hover:bg-surface"
-              :title="`Review ${item.reference}`"
+              :title="t('codeshare.reviewTitle', { ref: item.reference })"
               @click="openCard(item.reference)"
             >
               <div class="min-w-0 flex-1">
@@ -294,7 +294,13 @@ watch(
                   {{ item.description }}
                 </span>
                 <span class="mt-0.5 block truncate font-mono text-[9.5px] text-text-muted">
-                  {{ item.reference }} · {{ item.likes }} likes · {{ item.views }} views
+                  {{
+                    t("codeshare.stats", {
+                      ref: item.reference,
+                      likes: item.likes,
+                      views: item.views
+                    })
+                  }}
                 </span>
               </div>
               <ChevronRight
@@ -309,29 +315,34 @@ watch(
 
       <footer class="flex items-center gap-2 border-t border-border px-4 py-2">
         <p class="min-w-0 flex-1 font-mono text-[10px] text-text-muted">
-          page {{ codesharePage }} / {{ codeshareTotalPages }} ·
-          {{ codeshareResults.length }} listed
+          {{
+            t("codeshare.pagination", {
+              page: codesharePage,
+              total: codeshareTotalPages,
+              count: codeshareResults.length
+            })
+          }}
         </p>
         <button
           type="button"
           class="flex items-center gap-1 rounded-md border border-border px-2 py-1 text-[11px] text-text-muted transition-colors duration-150 hover:bg-surface hover:text-text disabled:text-text-disabled"
           :disabled="!codeshareCanPreviousPage || codeshareSearching"
-          title="Previous page"
-          aria-label="Previous page"
+          :title="t('codeshare.prevPage')"
+          :aria-label="t('codeshare.prevPage')"
           @click="previousCodeSharePage()"
         >
           <ChevronLeft :size="12" :stroke-width="1.5" />
-          Previous
+          {{ t("common.previous") }}
         </button>
         <button
           type="button"
           class="flex items-center gap-1 rounded-md border border-border px-2 py-1 text-[11px] text-text-muted transition-colors duration-150 hover:bg-surface hover:text-text disabled:text-text-disabled"
           :disabled="!codeshareCanNextPage || codeshareSearching"
-          title="Next page"
-          aria-label="Next page"
+          :title="t('codeshare.nextPage')"
+          :aria-label="t('codeshare.nextPage')"
           @click="nextCodeSharePage()"
         >
-          Next
+          {{ t("common.next") }}
           <ChevronRight :size="12" :stroke-width="1.5" />
         </button>
       </footer>

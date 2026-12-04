@@ -23,8 +23,10 @@ import {
   Square
 } from "@lucide/vue";
 import { preflightBadge, type PreflightBadgeState } from "../../domain/preflight";
+import type { SectionId } from "../../domain/sections";
 import type { InjectMode } from "../../ipc/types";
 import { deviceSelectedSerial } from "../../stores/device";
+import { t, type MessageKey } from "../../stores/locale";
 import { preflightReportFor, preflightRunning } from "../../stores/preflight";
 import { profileLastRun } from "../../stores/profiles";
 import {
@@ -32,6 +34,7 @@ import {
   preflightContext,
   reinject,
   runCanInject,
+  runFridaReady,
   runInjecting,
   runLastProfile,
   runMode,
@@ -47,15 +50,21 @@ import {
   toggleParameters,
   toggleTerminal,
   workbenchParametersOpen,
-  workbenchSectionLabel,
+  workbenchSection,
   workbenchTerminalCollapsed
 } from "../../stores/workbench";
 import TargetPicker from "../targets/TargetPicker.vue";
 
-const MODES: readonly { id: InjectMode; label: string }[] = [
-  { id: "attach", label: "Attach" },
-  { id: "spawn", label: "Spawn" }
+const MODES: readonly { id: InjectMode; labelKey: MessageKey }[] = [
+  { id: "attach", labelKey: "header.mode.attach" },
+  { id: "spawn", labelKey: "header.mode.spawn" }
 ];
+
+const SECTION_LABEL_KEYS: Record<SectionId, MessageKey> = {
+  profiles: "sidebar.section.profiles",
+  targets: "sidebar.section.targets",
+  scripts: "sidebar.section.scripts"
+};
 
 const BADGE_CLASS: Record<PreflightBadgeState, string> = {
   idle: "border-border text-text-muted hover:text-text",
@@ -75,14 +84,66 @@ const currentReport = computed(() => {
   const report = preflightReportFor(preflightContext());
   return report !== null && report.deviceSerial === deviceSelectedSerial.value ? report : null;
 });
-const badge = computed(() => preflightBadge(currentReport.value, preflightRunning.value));
+const rawBadge = computed(() => preflightBadge(currentReport.value, preflightRunning.value));
+const badge = computed(() => {
+  const report = currentReport.value;
+  if (rawBadge.value.state === "running") {
+    return {
+      state: "running" as const,
+      label: t("preflight.badge.running"),
+      detail: t("preflight.badge.runningDetail")
+    };
+  }
+  if (rawBadge.value.state === "idle" || report === null) {
+    return {
+      state: "idle" as const,
+      label: t("preflight.badge.idle"),
+      detail: t("preflight.badge.idleDetail")
+    };
+  }
+  if (rawBadge.value.state === "ready") {
+    return {
+      state: "ready" as const,
+      label: t("preflight.badge.ready", { count: report.checks.length }),
+      detail: t("preflight.badge.readyDetail", {
+        serial: report.deviceSerial,
+        time: report.checkedAt
+      })
+    };
+  }
+  const failures = report.checks.filter((check) => check.status === "fail");
+  return {
+    state: "failing" as const,
+    label:
+      failures.length === 0
+        ? t("preflight.badge.incomplete")
+        : t("preflight.badge.failing", { count: failures.length }),
+    detail:
+      failures.length === 0
+        ? t("preflight.badge.incompleteDetail")
+        : t("preflight.badge.failingDetail", {
+            names: failures.map((check) => check.label).join(", ")
+          })
+  };
+});
 const badgeIcon = computed<Component>(() => BADGE_ICON[badge.value.state]);
-const contextLabel = computed(() => workbenchSectionLabel.value);
+const contextLabel = computed(() =>
+  workbenchSection.value === null ? "" : t(SECTION_LABEL_KEYS[workbenchSection.value])
+);
 const hasDevice = computed(() => deviceSelectedSerial.value !== null);
 const hasRun = computed(() => runSession.value !== null);
 const live = computed(() => runSessionLive.value);
 const injecting = computed(() => runInjecting.value);
 const canInject = computed(() => runCanInject.value);
+const fridaReady = computed(() => runFridaReady.value);
+const injectTitle = computed(() => {
+  if (!canInject.value) {
+    return t("header.injectTitleBlocked");
+  }
+  return fridaReady.value
+    ? t("header.injectTitleReady")
+    : t("header.injectTitleServerRequired");
+});
 const parametersOpen = computed(() => workbenchParametersOpen.value);
 const terminalCollapsed = computed(() => workbenchTerminalCollapsed.value);
 const lastProfile = computed(() => profileLastRun.value);
@@ -91,6 +152,7 @@ const lastProfile = computed(() => profileLastRun.value);
 <template>
   <header class="flex h-12 shrink-0 items-center gap-1.5 border-b border-border bg-chrome px-2.5">
     <span
+      v-if="contextLabel !== ''"
       class="hidden shrink-0 pr-1 text-[10px] font-medium tracking-[0.08em] text-text-muted uppercase 2xl:inline"
     >
       {{ contextLabel }}
@@ -101,7 +163,7 @@ const lastProfile = computed(() => profileLastRun.value);
     <div
       class="flex shrink-0 items-center rounded-md border border-border bg-surface p-0.5"
       role="group"
-      aria-label="Injection mode"
+      :aria-label="t('header.modeAria')"
     >
       <button
         v-for="option in MODES"
@@ -116,7 +178,7 @@ const lastProfile = computed(() => profileLastRun.value);
         :aria-pressed="runMode === option.id"
         @click="setRunMode(option.id)"
       >
-        {{ option.label }}
+        {{ t(option.labelKey) }}
       </button>
     </div>
 
@@ -125,7 +187,7 @@ const lastProfile = computed(() => profileLastRun.value);
       class="flex shrink-0 items-center gap-1.5 rounded-md border px-2 py-1 text-[11.5px] transition-colors duration-150"
       :class="BADGE_CLASS[badge.state]"
       :title="badge.detail"
-      aria-label="Open pre-flight checks"
+      :aria-label="t('header.preflightAria')"
       @click="openPreflight()"
     >
       <component
@@ -143,12 +205,12 @@ const lastProfile = computed(() => profileLastRun.value);
         type="button"
         class="flex items-center gap-1.5 rounded-md border border-border px-2 py-1 text-[11.5px] transition-colors duration-150 hover:bg-surface hover:text-text disabled:text-text-disabled"
         :disabled="injecting"
-        :title="`Run the last profile again · ${lastProfile.name} (same pre-flight gate as Inject)`"
-        aria-label="Run last profile"
+        :title="t('header.runLastTitle', { name: lastProfile.name })"
+        :aria-label="t('header.runLastAria')"
         @click="runLastProfile()"
       >
         <History :size="13" :stroke-width="1.5" />
-        <span class="hidden xl:inline">Run last</span>
+        <span class="hidden xl:inline">{{ t("header.runLast") }}</span>
       </button>
 
       <button
@@ -156,41 +218,44 @@ const lastProfile = computed(() => profileLastRun.value);
         type="button"
         class="flex items-center gap-1.5 rounded-md border border-border px-2 py-1 text-[11.5px] transition-colors duration-150 hover:bg-surface hover:text-text disabled:text-text-disabled"
         :disabled="injecting"
-        title="Re-inject the same target and script"
-        aria-label="Re-inject"
+        :title="t('header.reinjectTitle')"
+        :aria-label="t('header.reinject')"
         @click="reinject()"
       >
         <Loader2 v-if="injecting" :size="13" :stroke-width="1.5" class="animate-spin" />
         <RotateCw v-else :size="13" :stroke-width="1.5" />
-        <span class="hidden xl:inline">Re-inject</span>
+        <span class="hidden xl:inline">{{ t("header.reinject") }}</span>
       </button>
 
       <button
         v-if="live"
         type="button"
         class="flex items-center gap-1.5 rounded-md border border-border px-2 py-1 text-[11.5px] text-destructive transition-colors duration-150 hover:bg-destructive-surface disabled:text-text-disabled"
-        title="Stop the active session"
-        aria-label="Stop session"
+        :title="t('header.stopTitle')"
+        :aria-label="t('header.stopAria')"
         @click="stopActiveRun()"
       >
         <Square :size="13" :stroke-width="1.5" />
-        <span class="hidden xl:inline">Stop</span>
+        <span class="hidden xl:inline">{{ t("header.stop") }}</span>
       </button>
 
       <button
         type="button"
-        class="flex items-center gap-1.5 rounded-md bg-accent px-3 py-1.5 text-[12px] font-medium text-accent-foreground transition-opacity duration-150 disabled:opacity-45"
-        :disabled="!canInject || injecting"
-        :title="
-          canInject
-            ? 'Inject the current script into the target'
-            : 'Select a device, a target, and any required parameters first'
+        class="flex items-center gap-1.5 rounded-md px-3 py-1.5 text-[12px] font-medium transition-opacity duration-150 disabled:opacity-45"
+        :class="
+          canInject && !fridaReady
+            ? 'border border-warning bg-warning-surface text-warning hover:bg-surface'
+            : 'bg-accent text-accent-foreground'
         "
+        :disabled="!canInject || injecting"
+        :aria-disabled="!canInject || !fridaReady || injecting"
+        :title="injectTitle"
         @click="inject()"
       >
         <Loader2 v-if="injecting" :size="13" :stroke-width="1.5" class="animate-spin" />
+        <ShieldAlert v-else-if="canInject && !fridaReady" :size="13" :stroke-width="1.5" />
         <Play v-else :size="13" :stroke-width="1.5" />
-        {{ injecting ? "Injecting" : "Inject" }}
+        {{ injecting ? t("header.injecting") : t("header.inject") }}
       </button>
 
       <span class="mx-0.5 h-4 w-px bg-border" />
@@ -199,8 +264,8 @@ const lastProfile = computed(() => profileLastRun.value);
         type="button"
         class="flex h-7 w-7 items-center justify-center rounded-md text-text-muted transition-colors duration-150 hover:bg-surface hover:text-text disabled:text-text-disabled"
         :disabled="!hasDevice"
-        title="Save the current configuration as a run profile"
-        aria-label="Save run profile"
+        :title="t('header.saveProfileTitle')"
+        :aria-label="t('header.saveProfileAria')"
         @click="openSaveProfile()"
       >
         <Save :size="15" :stroke-width="1.5" />
@@ -215,8 +280,8 @@ const lastProfile = computed(() => profileLastRun.value);
             : 'text-text-muted hover:bg-surface hover:text-text'
         "
         :aria-pressed="parametersOpen"
-        title="Toggle the @frida-gui parameter rail"
-        aria-label="Toggle parameter rail"
+        :title="t('header.toggleParamsTitle')"
+        :aria-label="t('header.toggleParamsAria')"
         @click="toggleParameters()"
       >
         <SlidersHorizontal :size="15" :stroke-width="1.5" />
@@ -231,8 +296,8 @@ const lastProfile = computed(() => profileLastRun.value);
             : 'bg-surface text-text'
         "
         :aria-pressed="!terminalCollapsed"
-        title="Toggle the terminal drawer"
-        aria-label="Toggle terminal drawer"
+        :title="t('header.toggleTerminalTitle')"
+        :aria-label="t('header.toggleTerminalAria')"
         @click="toggleTerminal()"
       >
         <PanelBottom :size="15" :stroke-width="1.5" />
@@ -241,8 +306,8 @@ const lastProfile = computed(() => profileLastRun.value);
       <button
         type="button"
         class="flex items-center gap-1.5 rounded-md border border-border px-2 py-1 text-text-muted transition-colors duration-150 hover:bg-surface hover:text-text"
-        title="Command palette (Ctrl+K)"
-        aria-label="Command palette"
+        :title="t('header.paletteTitle')"
+        :aria-label="t('header.paletteAria')"
         @click="togglePalette()"
       >
         <Command :size="13" :stroke-width="1.5" />

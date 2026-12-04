@@ -17,6 +17,7 @@
 
 import { computed, reactive } from "vue";
 import { CircleX, Loader2, RefreshCw, RotateCcw, SlidersHorizontal } from "@lucide/vue";
+import { t } from "../../stores/locale";
 import {
   refreshToolchain,
   setToolOverride,
@@ -41,9 +42,9 @@ const TOOL_LABELS: Record<Tool, string> = {
 function failureText(failure: ProbeFailure): string {
   switch (failure.kind) {
     case "not_found":
-      return "not found";
+      return t("settings.toolchain.notFound");
     case "not_executable":
-      return "not executable";
+      return t("settings.toolchain.notExecutable");
     case "probe_failed":
       return failure.detail;
     case "no_version":
@@ -69,10 +70,14 @@ const rows = computed<ToolRow[]>(() =>
 const managedChip = computed(() => {
   const state = snapshot.value;
   if (state === null) {
-    return "not probed";
+    return t("settings.toolchain.notProbed");
   }
 
-  return state.managedEnabled ? `managed · ${state.managedDir ?? "default"}` : "system only";
+  return state.managedEnabled
+    ? t("settings.toolchain.managed", {
+        dir: state.managedDir ?? t("settings.toolchain.defaultDir")
+      })
+    : t("settings.toolchain.systemOnly");
 });
 
 async function reProbe(): Promise<void> {
@@ -105,18 +110,18 @@ async function reset(tool: Tool): Promise<void> {
   <section class="rounded-md border border-border bg-surface">
     <header class="flex items-center gap-2 border-b border-border px-2.5 py-1.5">
       <SlidersHorizontal :size="13" :stroke-width="1.5" class="shrink-0 text-accent" />
-      <span class="text-[11.5px]">Resolution snapshot</span>
+      <span class="text-[11.5px]">{{ t("settings.toolchain.snapshot") }}</span>
       <span class="font-mono text-[10px] text-text-muted">{{ managedChip }}</span>
       <button
         type="button"
         class="ml-auto flex items-center gap-1 rounded border border-border px-1.5 py-0.5 font-mono text-[10px] text-text-muted transition-colors duration-150 hover:bg-surface-hover hover:text-text disabled:text-text-disabled"
         :disabled="busy"
-        title="Probe adb, frida, and frida-ps again"
+        :title="t('settings.toolchain.reprobeTitle')"
         @click="reProbe()"
       >
         <Loader2 v-if="busy" :size="10" :stroke-width="1.5" class="animate-spin" />
         <RefreshCw v-else :size="10" :stroke-width="1.5" />
-        re-probe
+        {{ t("settings.toolchain.reprobe") }}
       </button>
     </header>
 
@@ -124,10 +129,10 @@ async function reset(tool: Tool): Promise<void> {
       v-if="snapshot !== null"
       class="border-b border-border px-2.5 py-1 font-mono text-[9.5px] text-text-muted"
     >
-      captured {{ snapshot.capturedAt }}
+      {{ t("settings.toolchain.captured", { time: snapshot.capturedAt }) }}
     </p>
     <p v-else class="px-2.5 py-2 text-[11.5px] text-text-muted">
-      No snapshot yet. Re-probe to read this host.
+      {{ t("settings.toolchain.emptySnapshot") }}
     </p>
 
     <ul class="divide-y divide-border">
@@ -144,7 +149,9 @@ async function reset(tool: Tool): Promise<void> {
               {{ row.state.binding.source }}
             </span>
           </template>
-          <span v-else class="font-mono text-[10px] text-destructive">unresolved</span>
+          <span v-else class="font-mono text-[10px] text-destructive">
+            {{ t("settings.toolchain.unresolved") }}
+          </span>
           <span class="min-w-0 flex-1 truncate font-mono text-[10px] text-text-muted">
             {{ row.state?.binding?.path ?? "" }}
           </span>
@@ -152,11 +159,11 @@ async function reset(tool: Tool): Promise<void> {
             v-if="canOverride(row.tool)"
             type="button"
             class="flex shrink-0 items-center gap-1 rounded border border-border px-1.5 py-0.5 font-mono text-[9.5px] text-text-muted transition-colors duration-150 hover:bg-surface-hover hover:text-text"
-            title="Clear the override and return to the resolution ladder"
+            :title="t('settings.toolchain.resetTitle')"
             @click="reset(row.tool)"
           >
             <RotateCcw :size="9" :stroke-width="1.5" />
-            reset
+            {{ t("settings.toolchain.reset") }}
           </button>
         </div>
 
@@ -166,7 +173,11 @@ async function reset(tool: Tool): Promise<void> {
 
         <details v-if="(row.state?.attempts.length ?? 0) > 0" class="mt-1">
           <summary class="cursor-pointer font-mono text-[9.5px] text-text-muted">
-            {{ row.state?.attempts.length }} rejected candidate(s)
+            {{
+              t("settings.toolchain.rejectedCandidates", {
+                count: row.state?.attempts.length ?? 0
+              })
+            }}
           </summary>
           <ul class="mt-1 space-y-0.5">
             <li
@@ -190,19 +201,19 @@ async function reset(tool: Tool): Promise<void> {
             type="text"
             spellcheck="false"
             class="h-6 min-w-0 flex-1 rounded border border-border bg-surface-raised px-1.5 font-mono text-[10.5px] outline-none placeholder:text-text-disabled focus-visible:border-accent"
-            :placeholder="`absolute path to ${TOOL_LABELS[row.tool]}`"
+            :placeholder="t('settings.toolchain.overridePlaceholder', { tool: TOOL_LABELS[row.tool] })"
           />
           <button
             type="button"
             class="shrink-0 rounded border border-border px-1.5 py-0.5 font-mono text-[9.5px] text-text-muted transition-colors duration-150 hover:bg-surface-hover hover:text-text"
-            title="Pin this tool to the path"
+            :title="t('settings.toolchain.pinTitle')"
             @click="pin(row.tool)"
           >
-            pin
+            {{ t("settings.toolchain.pin") }}
           </button>
         </div>
         <p v-else class="mt-1 font-mono text-[9.5px] text-text-muted">
-          resolved beside frida · no override
+          {{ t("settings.toolchain.noOverride") }}
         </p>
       </li>
     </ul>

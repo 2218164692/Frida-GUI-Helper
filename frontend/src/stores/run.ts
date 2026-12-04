@@ -15,7 +15,7 @@
  *   the header, the profile menu, and a future palette share the same feedback.
  */
 
-import { computed, ref } from "vue";
+import { computed, ref, watch } from "vue";
 
 import { DEFAULT_SCRIPT } from "../domain/default-script";
 import { parameterProblemMessage } from "../domain/param-form";
@@ -31,7 +31,14 @@ import type {
   SessionStartRequest,
   SessionTargetKind
 } from "../ipc/types";
-import { deviceSelectedSerial, deviceServer, selectDevice } from "./device";
+import {
+  deviceSelected,
+  deviceSelectedSerial,
+  deviceServer,
+  deviceServerRunning,
+  refreshServerStatus,
+  selectDevice
+} from "./device";
 import {
   editorScriptId,
   editorScriptName,
@@ -78,6 +85,20 @@ export type RunOutcome =
   | { status: "failed"; error: AppError }
   | { status: "unavailable"; reason: string };
 
+export type RunGuardKind =
+  | "no-device"
+  | "device-unauthorized"
+  | "server-stopped"
+  | "server-mismatch"
+  | "server-unavailable";
+
+export interface RunGuardNotice {
+  kind: RunGuardKind;
+  serverVersion: string | null;
+  cliVersion: string | null;
+  detail: string | null;
+}
+
 const TARGET_KINDS: readonly SessionTargetKind[] = ["pid", "package", "name"];
 
 const mode = ref<InjectMode>("attach");
@@ -97,6 +118,7 @@ const activeProfileId = ref<string | null>(null);
 const runSessionId = ref<string | null>(null);
 const injecting = ref(false);
 const lastError = ref<AppError | null>(null);
+const guardNotice = ref<RunGuardNotice | null>(null);
 
 /** Rejects a target that is only whitespace or a pid that is not a number. */
 function targetProblem(value: string, kind: SessionTargetKind): string | null {
@@ -232,6 +254,76 @@ async function gate(context: PreflightRequest): Promise<RunOutcome | null> {
   }
 
   return null;
+}
+
+/**
+ * Verifies the device is authorized and a matching `frida-server` is running
+ * before spawning a Frida session. Blocks with an actionable notice when not.
+ */
+async function checkFridaConnected(): Promise<RunOutcome | null> {
+  if (deviceSelectedSerial.value === null) {
+    guardNotice.value = {
+      kind: "no-device",
+      serverVersion: null,
+      cliVersion: null,
+      detail: null
+    };
+    return announce({
+      status: "unavailable",
+      reason: "Connect and select an Android device before injecting."
+    });
+  }
+
+  if (deviceSelected.value !== null && !deviceSelected.value.isAuthorized) {
+    guardNotice.value = {
+      kind: "device-unauthorized",
+      serverVersion: null,
+      cliVersion: null,
+      detail: null
+    };
+    return announce({
+      status: "unavailable",
+      reason: "Authorize USB debugging on the selected device before injecting."
+    });
+  }
+
+  if (!deviceServerRunning.value || !(deviceServer.value?.versionMatch ?? false)) {
+    await refreshServerStatus();
+  }
+
+  const status = deviceServer.value;
+  if (status !== null && status.state === "running" && status.versionMatch) {
+    guardNotice.value = null;
+    return null;
+  }
+
+  const kind: RunGuardKind =
+    status?.state === "mismatch" || (status?.state === "running" && !status.versionMatch)
+      ? "server-mismatch"
+      : status?.state === "stopped"
+        ? "server-stopped"
+        : "server-unavailable";
+
+  guardNotice.value = {
+    kind,
+    serverVersion: status?.serverVersion ?? null,
+    cliVersion: status?.cliVersion ?? null,
+    detail: status?.error ?? null
+  };
+
+  const reason =
+    kind === "server-mismatch"
+      ? `frida-server (${status?.serverVersion ?? "?"}) does not match desktop CLI (${status?.cliVersion ?? "?"}).`
+      : kind === "server-stopped"
+        ? "frida-server is not running on the selected device."
+        : status?.error ?? "Cannot reach frida-server on the selected device.";
+
+  return announce({ status: "unavailable", reason });
+}
+
+/** Dismisses the active injection guard banner. */
+export function clearRunGuard(): void {
+  guardNotice.value = null;
 }
 
 /**
@@ -401,11 +493,19 @@ export async function inject(): Promise<RunOutcome> {
       return blocked;
     }
 
+    if (!preflightAutoBeforeInject.value) {
+      const disconnected = await checkFridaConnected();
+      if (disconnected !== null) {
+        return disconnected;
+      }
+    }
+
     const session = await startSession(request);
     if (session === null) {
       return failed("The session could not start", sessionError.value);
     }
 
+    guardNotice.value = null;
     runSessionId.value = session.sessionId;
     lastError.value = null;
 
@@ -490,11 +590,19 @@ export async function reinject(): Promise<RunOutcome> {
       return blocked;
     }
 
+    if (!preflightAutoBeforeInject.value) {
+      const disconnected = await checkFridaConnected();
+      if (disconnected !== null) {
+        return disconnected;
+      }
+    }
+
     const session = await restartSession(id);
     if (session === null) {
       return failed("The session could not be restarted", sessionError.value);
     }
 
+    guardNotice.value = null;
     // `Frida::restart` mints a new session id; the header's Stop and the next
     // Re-inject must address that session, not the one that just exited. The
     // restart replays the original request, so it does not re-claim whatever
@@ -612,6 +720,7 @@ export function forgetRun(): void {
   forgetActiveProfile();
   targetValue.value = "";
   lastError.value = null;
+  guardNotice.value = null;
 }
 
 export const runMode = computed(() => mode.value);
@@ -622,6 +731,19 @@ export const runTargetLabel = computed(() =>
 );
 export const runActiveProfileId = computed(() => activeProfileId.value);
 export const runActiveServerPath = computed(() => serverPath());
+export const runFridaReady = computed(
+  () =>
+    deviceSelected.value?.isAuthorized === true &&
+    deviceServerRunning.value &&
+    (deviceServer.value?.versionMatch ?? false)
+);
+export const runGuard = computed<RunGuardNotice | null>(() => guardNotice.value);
+
+watch(runFridaReady, (ready) => {
+  if (ready) {
+    guardNotice.value = null;
+  }
+});
 export const runCanInject = computed(
   () =>
     deviceSelectedSerial.value !== null &&

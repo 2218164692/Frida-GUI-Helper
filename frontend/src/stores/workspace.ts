@@ -26,7 +26,8 @@ import { computed, ref } from "vue";
 
 import { settingsGet, settingsSave } from "../ipc/client";
 import { normalizeError } from "../lib/errors";
-import type { AppError, Settings, Theme } from "../ipc/types";
+import type { AppError, McpSettings, Settings, Theme } from "../ipc/types";
+import { DEFAULT_MCP_SETTINGS, MCP_MAX_PORT, MCP_MIN_PORT } from "../domain/mcp-config";
 import { cycleTheme, setTheme, themeMode, type ThemeMode } from "./theme";
 import { setAutoBeforeInject } from "./preflight";
 
@@ -320,6 +321,11 @@ export interface SettingsPatch {
   proxyUrl?: string;
   theme?: Theme;
   autoPreflightBeforeInject?: boolean;
+  /**
+   * The MCP block, field by field: the caller sends only what it changed and the
+   * merge below keeps the rest of the block (including the token it never saw).
+   */
+  mcp?: Partial<McpSettings>;
 }
 
 /**
@@ -409,6 +415,13 @@ export function validateSettingsPatch(patch: SettingsPatch): AppError | null {
     return urlError("proxyUrl", patch.proxyUrl.trim(), PROXY_SCHEMES);
   }
 
+  if (patch.mcp?.port !== undefined) {
+    const port = patch.mcp.port;
+    if (!Number.isInteger(port) || port < MCP_MIN_PORT || port > MCP_MAX_PORT) {
+      return paramsInvalid(`port must be an integer between ${MCP_MIN_PORT} and ${MCP_MAX_PORT}`);
+    }
+  }
+
   return null;
 }
 
@@ -461,6 +474,11 @@ export async function updateSettings(
   }
   if (patch.autoPreflightBeforeInject !== undefined) {
     next.autoPreflightBeforeInject = patch.autoPreflightBeforeInject;
+  }
+  if (patch.mcp !== undefined) {
+    // A partial block is merged onto the document, so a port change never clears
+    // the token the UI deliberately does not round-trip.
+    next.mcp = { ...(settings.value?.mcp ?? DEFAULT_MCP_SETTINGS), ...patch.mcp };
   }
 
   stage(next);

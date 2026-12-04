@@ -219,11 +219,12 @@ describe("navigation rows", () => {
     assert.deepEqual(operations, []);
   });
 
-  it("opens settings, and the bundle export on the diagnostics tab", async () => {
+  it("opens settings, the MCP panel, and the bundle export on its tab", async () => {
     await store.executePaletteCommand(command("nav-open-settings"));
+    await store.executePaletteCommand(command("nav-open-mcp"));
     await store.executePaletteCommand(command("nav-export-bundle"));
 
-    assert.deepEqual(events, ["settings:general", "settings:diagnostics"]);
+    assert.deepEqual(events, ["settings:general", "settings:mcp", "settings:diagnostics"]);
     assert.deepEqual(operations, []);
   });
 

@@ -15,6 +15,7 @@ import { defineAsyncComponent, ref } from "vue";
 import EditorToolbar from "./EditorToolbar.vue";
 import ParameterBar from "../params/ParameterBar.vue";
 import { editorSource, setEditorSource } from "../../stores/editor";
+import { t } from "../../stores/locale";
 import { resolvedTheme } from "../../stores/theme";
 import { workbenchParametersOpen } from "../../stores/workbench";
 import type { EditorHandle } from "./editor-extensions";
@@ -48,7 +49,7 @@ function format(): void {
           />
           <template #fallback>
             <div class="flex h-full items-center justify-center font-mono text-[11px] text-text-muted">
-              loading editor…
+              {{ t("editor.loading") }}
             </div>
           </template>
         </Suspense>

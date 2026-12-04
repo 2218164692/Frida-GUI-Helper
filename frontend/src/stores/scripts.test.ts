@@ -36,6 +36,8 @@ function template(id: string, category = "Java"): ScriptTemplate {
     category,
     description: `What ${id} does`,
     apiGeneration: "16/17",
+    safetyTier: "safe",
+    safetyNotes: `What ${id} changes`,
     tags: ["template"],
     source: `// template ${id}\n`,
     parameterCount: 0

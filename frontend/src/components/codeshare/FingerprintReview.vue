@@ -34,6 +34,7 @@ import {
   trustPresentation,
   type TrustTone
 } from "../../domain/codeshare";
+import { t, tDynamic } from "../../stores/locale";
 import type { SharedProject } from "../../ipc/types";
 
 const props = defineProps<{
@@ -48,6 +49,17 @@ const emit = defineEmits<{
 }>();
 
 const presentation = computed(() => trustPresentation(props.project.trustState));
+const trustLabel = computed(() =>
+  tDynamic(`codeshare.trust.${presentation.value.state}.label`, presentation.value.label)
+);
+const trustSummary = computed(() =>
+  tDynamic(`codeshare.trust.${presentation.value.state}.summary`, presentation.value.summary)
+);
+const trustCallout = computed(() =>
+  presentation.value.callout === null
+    ? null
+    : tDynamic(`codeshare.trust.${presentation.value.state}.callout`, presentation.value.callout)
+);
 const gate = computed(() => reviewGate(props.project.trustState));
 
 /** The digest the trust call would record; `null` when the payload is malformed. */
@@ -60,9 +72,7 @@ const fingerprint = computed(() => formatFingerprint(props.project.fingerprint))
  * trusted project may be adopted, an unreviewed or changed one may not.
  */
 const footerNote = computed(() =>
-  gate.value.requiresReview
-    ? "Nothing has been loaded into the editor. Trust records this fingerprint first, then adopts the source."
-    : "Trusted at this fingerprint. Trust & Load opens it in the editor; Trust & Save keeps a local copy."
+  gate.value.requiresReview ? t("codeshare.footerReview") : t("codeshare.footerTrusted")
 );
 const lineCount = computed(() => props.project.source.split("\n").length);
 const byteCount = computed(() => new TextEncoder().encode(props.project.source).length);
@@ -114,13 +124,13 @@ onBeforeUnmount(() => {
 </script>
 
 <template>
-  <section class="flex min-h-0 flex-col" aria-label="CodeShare review">
+  <section class="flex min-h-0 flex-col" :aria-label="t('codeshare.reviewAria')">
     <header class="flex flex-wrap items-center gap-2 border-b border-border px-4 py-2.5">
       <button
         type="button"
         class="flex h-7 w-7 shrink-0 items-center justify-center rounded-md text-text-muted transition-colors duration-150 hover:bg-surface hover:text-text"
-        title="Back to the result list"
-        aria-label="Back to the result list"
+        :title="t('codeshare.back')"
+        :aria-label="t('codeshare.back')"
         @click="emit('back')"
       >
         <ArrowLeft :size="15" :stroke-width="1.5" />
@@ -129,22 +139,28 @@ onBeforeUnmount(() => {
       <div class="min-w-0 flex-1">
         <h3 class="truncate text-[13px] font-medium">{{ project.name }}</h3>
         <p class="truncate font-mono text-[10.5px] text-text-muted">
-          {{ project.reference }} · frida {{ project.fridaVersion }} · {{ project.likes }} likes
+          {{
+            t("codeshare.projectStats", {
+              ref: project.reference,
+              version: project.fridaVersion,
+              likes: project.likes
+            })
+          }}
         </p>
       </div>
 
       <span
         class="shrink-0 rounded border px-1.5 py-0.5 font-mono text-[10px] tracking-[0.04em] uppercase"
         :class="BADGE_CLASS[presentation.tone]"
-        :title="presentation.summary"
+        :title="trustSummary"
       >
-        {{ presentation.label }}
+        {{ trustLabel }}
       </span>
     </header>
 
     <div class="min-h-0 flex-1 space-y-2 overflow-y-auto px-4 py-3">
       <div
-        v-if="presentation.callout !== null"
+        v-if="trustCallout !== null"
         class="flex gap-2 rounded-md border px-2.5 py-2"
         :class="CALLOUT_CLASS[presentation.tone]"
         role="note"
@@ -158,9 +174,9 @@ onBeforeUnmount(() => {
         <Info v-else :size="14" :stroke-width="1.5" class="mt-0.5 shrink-0" />
         <div class="min-w-0">
           <p v-if="presentation.state === 'changed'" class="text-[11.5px] font-medium">
-            This source changed after you trusted it
+            {{ t("codeshare.changedHeading") }}
           </p>
-          <p class="text-[11px] leading-relaxed">{{ presentation.callout }}</p>
+          <p class="text-[11px] leading-relaxed">{{ trustCallout }}</p>
         </div>
       </div>
 
@@ -169,25 +185,24 @@ onBeforeUnmount(() => {
         class="rounded-md border border-border bg-destructive-surface px-2.5 py-2 text-[10.5px] leading-relaxed text-destructive"
         role="alert"
       >
-        The fetched fingerprint is not a 64-character SHA-256 digest, so this source cannot be
-        trusted. Fetch the project again before adopting it.
+        {{ t("codeshare.invalidDigest") }}
       </p>
 
       <div class="rounded-md border border-border bg-surface">
         <div class="flex items-center gap-2 border-b border-border px-2.5 py-1.5">
           <ShieldCheck :size="13" :stroke-width="1.5" class="shrink-0 text-text-muted" />
           <p class="min-w-0 flex-1 font-mono text-[9.5px] tracking-[0.08em] text-text-muted uppercase">
-            SHA-256 fingerprint
+            {{ t("codeshare.fingerprintHeading") }}
           </p>
           <span class="shrink-0 font-mono text-[9.5px] text-text-muted">
-            reviewed at this digest only
+            {{ t("codeshare.fingerprintScope") }}
           </span>
           <button
             v-if="canCopy"
             type="button"
             class="flex h-5 w-5 shrink-0 items-center justify-center rounded text-text-muted transition-colors duration-150 hover:bg-surface-hover hover:text-text"
-            :title="copied ? 'Copied' : 'Copy the fingerprint'"
-            :aria-label="copied ? 'Fingerprint copied' : 'Copy the fingerprint'"
+            :title="copied ? t('common.copied') : t('codeshare.copyFingerprint')"
+            :aria-label="copied ? t('codeshare.fingerprintCopied') : t('codeshare.copyFingerprint')"
             @click="copyFingerprint()"
           >
             <Check v-if="copied" :size="11" :stroke-width="1.5" class="text-success" />
@@ -208,13 +223,15 @@ onBeforeUnmount(() => {
           class="flex items-center gap-2 border-b border-border bg-surface px-2.5 py-1.5 text-[9.5px] text-text-muted"
         >
           <Lock :size="11" :stroke-width="1.5" class="shrink-0" />
-          <span class="font-mono tracking-[0.08em] uppercase">source · read-only</span>
+          <span class="font-mono tracking-[0.08em] uppercase">{{ t("codeshare.sourceReadOnly") }}</span>
           <span class="min-w-0 flex-1" />
-          <span class="shrink-0 font-mono">{{ lineCount }} lines · {{ byteCount }} B</span>
+          <span class="shrink-0 font-mono">
+            {{ t("codeshare.sourceStats", { lines: lineCount, bytes: byteCount }) }}
+          </span>
         </div>
         <pre
           class="max-h-[42vh] overflow-auto px-2.5 py-2 font-mono text-[11px] leading-relaxed text-text"
-          aria-label="CodeShare source"
+          :aria-label="t('codeshare.sourceAria')"
           tabindex="0"
         >{{ project.source }}</pre>
       </div>
@@ -231,23 +248,23 @@ onBeforeUnmount(() => {
         type="button"
         class="flex items-center gap-1.5 rounded-md border border-border px-2.5 py-1 text-[11.5px] text-text-muted transition-colors duration-150 hover:bg-surface hover:text-text disabled:opacity-45"
         :disabled="busy || !digestValid"
-        title="Trust this fingerprint and open the source in the editor"
+        :title="t('codeshare.trustLoadTitle')"
         @click="emit('trust-load')"
       >
         <Loader2 v-if="busy" :size="12" :stroke-width="1.5" class="animate-spin" />
         <ShieldCheck v-else :size="12" :stroke-width="1.5" />
-        Trust &amp; Load
+        {{ t("codeshare.trustLoad") }}
       </button>
       <button
         type="button"
         class="flex items-center gap-1.5 rounded-md bg-accent px-3 py-1.5 text-[11.5px] font-medium text-accent-foreground transition-opacity duration-150 disabled:opacity-45"
         :disabled="busy || !digestValid"
-        title="Trust this fingerprint and keep a local copy of the script"
+        :title="t('codeshare.trustSaveTitle')"
         @click="emit('trust-save')"
       >
         <Loader2 v-if="busy" :size="12" :stroke-width="1.5" class="animate-spin" />
         <Save v-else :size="12" :stroke-width="1.5" />
-        Trust &amp; Save
+        {{ t("codeshare.trustSave") }}
       </button>
     </footer>
   </section>

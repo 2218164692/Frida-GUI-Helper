@@ -19,6 +19,7 @@ import {
   sessionOutcome,
   sessionTitle
 } from "../../domain/session-summary";
+import { t } from "../../stores/locale";
 
 defineProps<{
   sessions: readonly SessionInfo[];
@@ -57,7 +58,7 @@ function actionVisibility(active: boolean): string {
   <div
     class="flex min-w-0 flex-1 items-center gap-1 overflow-x-auto"
     role="tablist"
-    aria-label="Terminal tabs"
+    :aria-label="t('terminal.tabsAria')"
   >
     <button
       type="button"
@@ -69,11 +70,11 @@ function actionVisibility(active: boolean): string {
           : 'text-text-muted hover:bg-surface hover:text-text'
       "
       :aria-selected="activeId === null"
-      title="Application, ADB, and CLI output"
+      :title="t('terminal.systemTabTitle')"
       @click="emit('select', null)"
     >
       <SquareTerminal :size="13" :stroke-width="1.5" class="shrink-0" />
-      System
+      {{ t("terminal.systemTab") }}
     </button>
 
     <div
@@ -105,8 +106,8 @@ function actionVisibility(active: boolean): string {
           v-if="sessionIsLive(session)"
           type="button"
           class="rounded p-0.5 text-text-muted transition-colors duration-150 hover:text-destructive"
-          title="Stop session"
-          :aria-label="`Stop ${session.scriptName}`"
+          :title="t('terminal.stopSession')"
+          :aria-label="`${t('terminal.stopSession')} ${session.scriptName}`"
           @click.stop="emit('stop', session.sessionId)"
         >
           <Square :size="11" :stroke-width="1.5" />
@@ -115,8 +116,8 @@ function actionVisibility(active: boolean): string {
           v-if="sessionIsFinished(session)"
           type="button"
           class="rounded p-0.5 text-text-muted transition-colors duration-150 hover:text-text"
-          title="Re-inject this target and script"
-          :aria-label="`Re-inject ${session.scriptName}`"
+          :title="t('terminal.reinjectSession')"
+          :aria-label="`${t('header.reinject')} ${session.scriptName}`"
           @click.stop="emit('restart', session.sessionId)"
         >
           <RotateCw :size="11" :stroke-width="1.5" />
@@ -125,8 +126,8 @@ function actionVisibility(active: boolean): string {
           v-if="sessionIsFinished(session)"
           type="button"
           class="rounded p-0.5 text-text-muted transition-colors duration-150 hover:text-text"
-          title="Remove this finished tab"
-          :aria-label="`Remove ${session.scriptName}`"
+          :title="t('terminal.removeTab')"
+          :aria-label="`${t('terminal.removeTab')} ${session.scriptName}`"
           @click.stop="emit('remove', session.sessionId)"
         >
           <X :size="11" :stroke-width="1.5" />
@@ -135,7 +136,7 @@ function actionVisibility(active: boolean): string {
     </div>
 
     <p v-if="sessions.length === 0" class="shrink-0 px-1 font-mono text-[10.5px] text-text-muted">
-      no session yet
+      {{ t("terminal.noSessionYet") }}
     </p>
   </div>
 </template>

@@ -29,7 +29,8 @@ import {
   repairCheck,
   runPreflight
 } from "../../stores/preflight";
-import { deviceSelectedSerial } from "../../stores/device";
+import { deviceSelectedSerial, refreshServerStatus } from "../../stores/device";
+import { t, tDynamic, type MessageKey } from "../../stores/locale";
 import { preflightContext } from "../../stores/run";
 import { setAutoPreflight } from "../../stores/workspace";
 import {
@@ -45,18 +46,18 @@ const props = defineProps<{ open: boolean }>();
 const emit = defineEmits<{ close: [] }>();
 
 interface RowStatus {
-  label: string;
+  labelKey: MessageKey;
   className: string;
   icon: typeof CircleCheck;
 }
 
 const STATUS: Record<CheckStatus, RowStatus> = {
-  pass: { label: "pass", className: "text-success", icon: CircleCheck },
-  fail: { label: "fail", className: "text-destructive", icon: CircleX }
+  pass: { labelKey: "preflight.status.pass", className: "text-success", icon: CircleCheck },
+  fail: { labelKey: "preflight.status.fail", className: "text-destructive", icon: CircleX }
 };
 
 const NOT_REPORTED: RowStatus = {
-  label: "not reported",
+  labelKey: "preflight.status.notReported",
   className: "text-text-muted",
   icon: Circle
 };
@@ -77,9 +78,13 @@ function statusOf(row: PreflightRow): RowStatus {
   return row.check === null ? NOT_REPORTED : STATUS[row.check.status];
 }
 
+function rowLabel(row: PreflightRow): string {
+  return tDynamic(`preflight.check.${row.id}`, row.label);
+}
+
 function timeLabel(value: string | null): string {
   if (value === null) {
-    return "never";
+    return t("preflight.never");
   }
 
   const parsed = new Date(value);
@@ -101,6 +106,7 @@ async function repair(row: PreflightRow): Promise<void> {
   const current = context.value;
   if (current !== null) {
     await repairCheck(row.id, current);
+    await refreshServerStatus();
   }
 }
 
@@ -124,15 +130,15 @@ watch(
 </script>
 
 <template>
-  <ModalSurface :open="open" title="Pre-flight checks" width-class="max-w-3xl" @close="close">
+  <ModalSurface :open="open" :title="t('preflight.dialogTitle')" width-class="max-w-3xl" @close="close">
       <header class="flex items-center gap-2.5 border-b border-border px-4 py-3">
           <ShieldCheck :size="17" :stroke-width="1.5" class="shrink-0 text-accent" />
           <div class="min-w-0 flex-1">
-            <h2 class="text-[13.5px] font-medium">Pre-flight</h2>
+            <h2 class="text-[13.5px] font-medium">{{ t("preflight.heading") }}</h2>
             <p class="truncate font-mono text-[10.5px] text-text-muted">
-              {{ report?.deviceSerial ?? context?.serial ?? "no device selected" }}
+              {{ report?.deviceSerial ?? context?.serial ?? t("preflight.noDevice") }}
               <template v-if="report !== null">
-                · {{ passed }}/7 passed · checked {{ timeLabel(report.checkedAt) }}
+                {{ t("preflight.summary", { passed, time: timeLabel(report.checkedAt) }) }}
               </template>
             </p>
           </div>
@@ -140,18 +146,18 @@ watch(
             type="button"
             class="flex items-center gap-1.5 rounded-md border border-border px-2 py-1 text-[11.5px] text-text-muted transition-colors duration-150 hover:bg-surface hover:text-text disabled:text-text-disabled"
             :disabled="running || context === null"
-            title="Run all seven checks again"
+            :title="t('preflight.rerunTitle')"
             @click="reRun()"
           >
             <Loader2 v-if="running" :size="12" :stroke-width="1.5" class="animate-spin" />
             <RefreshCw v-else :size="12" :stroke-width="1.5" />
-            Re-run all
+            {{ t("preflight.rerun") }}
           </button>
           <button
             type="button"
             class="flex h-7 w-7 items-center justify-center rounded-md text-text-muted transition-colors duration-150 hover:bg-surface hover:text-text"
-            aria-label="Close pre-flight"
-            title="Close"
+            :aria-label="t('preflight.closeAria')"
+            :title="t('common.close')"
             @click="close()"
           >
             <X :size="15" :stroke-width="1.5" />
@@ -167,8 +173,8 @@ watch(
             :checked="auto"
             @change="onAuto"
           />
-          Run pre-flight before every injection
-          <span class="ml-auto font-mono text-[10px]">saved to settings.json</span>
+          {{ t("preflight.autoLabel") }}
+          <span class="ml-auto font-mono text-[10px]">{{ t("preflight.savedHint") }}</span>
         </label>
 
         <p
@@ -182,7 +188,7 @@ watch(
           v-if="context === null && report === null"
           class="px-4 py-6 text-[12px] text-text-muted"
         >
-          Select a device first. The checks read the device; they never change it.
+          {{ t("preflight.selectDeviceFirst") }}
         </p>
 
         <ul v-else class="divide-y divide-border">
@@ -200,13 +206,13 @@ watch(
             />
             <div class="min-w-0 flex-1">
               <div class="flex items-baseline gap-2">
-                <span class="text-[12px]">{{ row.label }}</span>
+                <span class="text-[12px]">{{ rowLabel(row) }}</span>
                 <span class="font-mono text-[10px]" :class="statusOf(row).className">
-                  {{ statusOf(row).label }}
+                  {{ t(statusOf(row).labelKey) }}
                 </span>
               </div>
               <p class="text-[11.5px] text-text-muted">
-                {{ row.check === null ? "The report did not include this check." : row.check.message }}
+                {{ row.check === null ? t("preflight.missingCheck") : row.check.message }}
               </p>
               <p
                 v-if="row.check !== null && row.check.status === 'fail' && row.check.action !== null"
@@ -230,7 +236,7 @@ watch(
                 class="animate-spin"
               />
               <Wrench v-else :size="12" :stroke-width="1.5" />
-              Repair
+              {{ t("preflight.repair") }}
             </button>
           </li>
         </ul>
@@ -244,7 +250,7 @@ watch(
           <span class="truncate">path {{ report?.serverPath ?? "—" }}</span>
           <span class="ml-auto flex items-center gap-1.5">
             <Circle :size="10" :stroke-width="1.5" />
-            read-only · repairs are explicit
+            {{ t("preflight.footerReadOnly") }}
           </span>
         </footer>
       </ModalSurface>

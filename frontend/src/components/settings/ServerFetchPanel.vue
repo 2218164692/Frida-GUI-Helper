@@ -22,6 +22,7 @@
 import { computed, ref } from "vue";
 import { Download, HardDriveDownload, Loader2, ShieldCheck } from "@lucide/vue";
 import { formatBytes, jobsFor } from "../../domain/runtime-progress";
+import { t } from "../../stores/locale";
 import {
   ensureServerArtifact,
   toolchainArtifact,
@@ -53,7 +54,9 @@ const cliVersion = computed(() => workbenchHandshake.value?.info.fridaTargetVers
 const assetHint = computed(
   () => ABIS.find((entry) => entry.value === abi.value)?.asset ?? "android-arm64"
 );
-const requestVersion = computed(() => version.value.trim() || cliVersion.value || "cli version");
+const requestVersion = computed(
+  () => version.value.trim() || cliVersion.value || t("settings.server.cliVersion")
+);
 
 async function fetchArtifact(): Promise<void> {
   await ensureServerArtifact({
@@ -70,11 +73,10 @@ async function fetchArtifact(): Promise<void> {
     <section class="space-y-2">
       <div class="flex items-center gap-2">
         <HardDriveDownload :size="14" :stroke-width="1.5" class="shrink-0 text-accent" />
-        <h3 class="text-[12.5px] font-medium">frida-server, one ABI at a time</h3>
+        <h3 class="text-[12.5px] font-medium">{{ t("settings.server.heading") }}</h3>
       </div>
       <p class="text-[11.5px] leading-relaxed text-text-muted">
-        The cached binary is verified against its SHA-256 on every cache hit, so a second run
-        downloads nothing. The ABI below must match
+        {{ t("settings.server.descPrefix") }}
         <code class="font-mono text-[10.5px]">getprop ro.product.cpu.abi</code>.
       </p>
     </section>
@@ -82,7 +84,7 @@ async function fetchArtifact(): Promise<void> {
     <div class="grid grid-cols-1 gap-2.5 sm:grid-cols-2">
       <label class="flex flex-col gap-1">
         <span class="font-mono text-[9.5px] tracking-[0.08em] text-text-muted uppercase">
-          Device ABI
+          {{ t("settings.server.abi") }}
         </span>
         <select
           v-model="abi"
@@ -96,40 +98,42 @@ async function fetchArtifact(): Promise<void> {
 
       <label class="flex flex-col gap-1">
         <span class="font-mono text-[9.5px] tracking-[0.08em] text-text-muted uppercase">
-          Version
+          {{ t("settings.server.version") }}
         </span>
         <input
           v-model="version"
           type="text"
           spellcheck="false"
           class="h-7 rounded-md border border-border bg-surface px-2 font-mono text-[11px] outline-none placeholder:text-text-disabled focus-visible:border-accent"
-          :placeholder="cliVersion ?? 'resolved CLI version'"
+          :placeholder="cliVersion ?? t('settings.server.versionPlaceholder')"
         />
       </label>
 
       <label class="flex flex-col gap-1 sm:col-span-2">
         <span class="font-mono text-[9.5px] tracking-[0.08em] text-text-muted uppercase">
-          Artifact URL — optional
+          {{ t("settings.server.url") }}
         </span>
         <input
           v-model="url"
           type="text"
           spellcheck="false"
           class="h-7 rounded-md border border-border bg-surface px-2 font-mono text-[11px] outline-none placeholder:text-text-disabled focus-visible:border-accent"
-          :placeholder="`mirror base URL + frida-server-${requestVersion}-${assetHint}.xz`"
+          :placeholder="
+            t('settings.server.urlPlaceholder', { version: requestVersion, asset: assetHint })
+          "
         />
       </label>
 
       <label class="flex flex-col gap-1 sm:col-span-2">
         <span class="font-mono text-[9.5px] tracking-[0.08em] text-text-muted uppercase">
-          SHA-256 digest — required when the cache is cold
+          {{ t("settings.server.digest") }}
         </span>
         <input
           v-model="digest"
           type="text"
           spellcheck="false"
           class="h-7 rounded-md border border-border bg-surface px-2 font-mono text-[11px] outline-none placeholder:text-text-disabled focus-visible:border-accent"
-          placeholder="64 hex characters"
+          :placeholder="t('settings.server.digestPlaceholder')"
         />
       </label>
     </div>
@@ -139,12 +143,12 @@ async function fetchArtifact(): Promise<void> {
         type="button"
         class="flex items-center gap-1.5 rounded-md border border-accent bg-accent-surface px-2.5 py-1 text-[11.5px] text-accent transition-colors duration-150 hover:bg-surface disabled:border-border disabled:text-text-disabled"
         :disabled="busy"
-        title="Resolve, download only when the cache misses, verify, and install"
+        :title="t('settings.server.fetchTitle')"
         @click="fetchArtifact()"
       >
         <Loader2 v-if="busy" :size="12" :stroke-width="1.5" class="animate-spin" />
         <Download v-else :size="12" :stroke-width="1.5" />
-        Fetch &amp; verify
+        {{ t("settings.server.fetch") }}
       </button>
       <p class="font-mono text-[10px] text-text-muted">
         {{ requestVersion }} · {{ assetHint }}
@@ -164,7 +168,7 @@ async function fetchArtifact(): Promise<void> {
     >
       <div class="flex items-center gap-2">
         <ShieldCheck :size="13" :stroke-width="1.5" class="shrink-0 text-success" />
-        <span class="text-[11.5px]">Verified artifact</span>
+        <span class="text-[11.5px]">{{ t("settings.server.verified") }}</span>
         <span
           class="ml-auto rounded border px-1.5 py-0.5 font-mono text-[9.5px] tracking-[0.06em] uppercase"
           :class="
@@ -173,19 +177,19 @@ async function fetchArtifact(): Promise<void> {
               : 'border-accent text-accent'
           "
         >
-          {{ artifact.fromCache ? "cache hit" : "downloaded" }}
+          {{ artifact.fromCache ? t("settings.server.cacheHit") : t("settings.server.downloaded") }}
         </span>
       </div>
       <dl class="mt-1.5 grid grid-cols-[auto_1fr] gap-x-3 gap-y-0.5 font-mono text-[10.5px]">
-        <dt class="text-text-muted">version</dt>
+        <dt class="text-text-muted">{{ t("settings.server.fieldVersion") }}</dt>
         <dd>{{ artifact.version }}</dd>
-        <dt class="text-text-muted">abi</dt>
+        <dt class="text-text-muted">{{ t("settings.server.fieldAbi") }}</dt>
         <dd>{{ artifact.abi }}</dd>
-        <dt class="text-text-muted">size</dt>
+        <dt class="text-text-muted">{{ t("settings.server.fieldSize") }}</dt>
         <dd>{{ formatBytes(artifact.size) }}</dd>
-        <dt class="text-text-muted">sha256</dt>
+        <dt class="text-text-muted">{{ t("settings.server.fieldSha256") }}</dt>
         <dd class="truncate" :title="artifact.sha256">{{ artifact.sha256 }}</dd>
-        <dt class="text-text-muted">path</dt>
+        <dt class="text-text-muted">{{ t("settings.server.fieldPath") }}</dt>
         <dd class="truncate" :title="artifact.path">{{ artifact.path }}</dd>
       </dl>
     </section>
@@ -194,7 +198,7 @@ async function fetchArtifact(): Promise<void> {
       <p
         class="border-b border-border px-3 py-1.5 font-mono text-[9.5px] tracking-[0.08em] text-text-muted uppercase"
       >
-        Progress · runtime:progress
+        {{ t("settings.server.progressHeading") }}
       </p>
       <ul class="divide-y divide-border">
         <ProgressRow v-for="job in jobs" :key="job.jobId" :job="job" />

@@ -19,6 +19,7 @@ import { computed, onMounted, ref, watch } from "vue";
 import { ArrowDownToLine } from "@lucide/vue";
 import { followAfterScroll, type ScrollMetrics } from "../../domain/follow-tail";
 import { formatClock, type ViewLine } from "../../domain/log-filter";
+import { t } from "../../stores/locale";
 import { LEVEL_LABEL, LEVEL_TEXT, lineBadge } from "./level-style";
 
 const props = defineProps<{
@@ -106,7 +107,7 @@ watch(
       class="min-h-0 flex-1 overflow-y-auto overflow-x-hidden"
       role="log"
       aria-live="polite"
-      aria-label="Terminal output"
+      :aria-label="t('terminal.outputAria')"
       tabindex="0"
       @scroll.passive="onScroll"
     >
@@ -146,11 +147,11 @@ watch(
       v-if="!follow"
       type="button"
       class="absolute bottom-2 right-3 flex items-center gap-1.5 rounded border border-border bg-surface-raised px-2 py-1 font-mono text-[10.5px] text-text-muted transition-colors duration-150 hover:text-text"
-      title="Follow the newest output again"
+      :title="t('terminal.jumpToTailTitle')"
       @click="emit('update:follow', true)"
     >
       <ArrowDownToLine :size="12" :stroke-width="1.5" />
-      Jump to tail
+      {{ t("terminal.jumpToTail") }}
     </button>
   </div>
 </template>

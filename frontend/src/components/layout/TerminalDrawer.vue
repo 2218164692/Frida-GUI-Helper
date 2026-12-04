@@ -32,6 +32,7 @@ import {
   type ViewLine
 } from "../../domain/log-filter";
 import { normalizeError } from "../../lib/errors";
+import { t } from "../../stores/locale";
 import { recoveryFinding } from "../../stores/recovery";
 import {
   clearSessionLogs,
@@ -103,12 +104,12 @@ const visible = computed<ViewLine[]>(() => filterLines(retained.value, filter.va
 
 const emptyMessage = computed(() => {
   if (isFilterActive(filter.value)) {
-    return "No line matches this filter.";
+    return t("terminal.emptyFiltered");
   }
 
   return sessionActiveId.value === null
-    ? "No application output yet."
-    : "This session has produced no output yet.";
+    ? t("terminal.emptySystem")
+    : t("terminal.emptySession");
 });
 
 const panelStyle = computed(() => (props.collapsed ? {} : { height: `${props.height}px` }));
@@ -215,8 +216,8 @@ onBeforeUnmount(onPointerUp);
       class="group flex h-1.5 shrink-0 cursor-row-resize items-center justify-center"
       role="separator"
       aria-orientation="horizontal"
-      aria-label="Resize terminal drawer"
-      :title="`Drag to resize (${height}px)`"
+      :aria-label="t('terminal.resizeAria')"
+      :title="t('terminal.resizeTitle', { height })"
       @pointerdown="startResize"
     >
       <span class="h-px w-10 bg-border transition-colors duration-150 group-hover:bg-accent" />
@@ -234,7 +235,12 @@ onBeforeUnmount(onPointerUp);
 
       <span
         class="shrink-0 font-mono text-[10px] text-text-muted"
-        :title="`${sessionRunningCount} live of ${sessionListState.length} session(s)`"
+        :title="
+          t('terminal.sessionSummaryTitle', {
+            live: sessionRunningCount,
+            total: sessionListState.length
+          })
+        "
       >
         {{ sessionRunningCount }}/{{ sessionListState.length }}
       </span>
@@ -243,8 +249,8 @@ onBeforeUnmount(onPointerUp);
         type="button"
         class="flex h-6 w-6 shrink-0 items-center justify-center rounded text-text-muted transition-colors duration-150 hover:bg-surface hover:text-text"
         :aria-expanded="!collapsed"
-        aria-label="Toggle terminal drawer"
-        :title="collapsed ? 'Expand terminal' : 'Collapse terminal'"
+        :aria-label="t('terminal.toggleAria')"
+        :title="collapsed ? t('terminal.expand') : t('terminal.collapse')"
         @click="emit('toggle')"
       >
         <ChevronUp v-if="collapsed" :size="14" :stroke-width="1.5" />

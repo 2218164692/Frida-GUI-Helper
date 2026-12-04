@@ -17,10 +17,13 @@ import { CornerDownLeft, Loader2, Search } from "@lucide/vue";
 import {
   COMMAND_CATALOG,
   firstEnabledIndex,
+  groupCommands,
   layoutCommands,
   stepEnabledIndex,
-  type PaletteCommand
+  type PaletteCommand,
+  type PaletteGroup
 } from "../../domain/command-catalog";
+import { t, tDynamic } from "../../stores/locale";
 import {
   executePaletteCommand,
   paletteError,
@@ -40,13 +43,55 @@ const query = ref("");
 const activeIndex = ref(0);
 const list = ref<HTMLElement | null>(null);
 
+function commandTitle(command: PaletteCommand): string {
+  return tDynamic(`palette.cmd.${command.id}.title`, command.title);
+}
+
+function commandDescription(command: PaletteCommand): string {
+  return tDynamic(`palette.cmd.${command.id}.desc`, command.description);
+}
+
+function groupLabel(group: PaletteGroup): string {
+  return tDynamic(`palette.group.${group}`, group);
+}
+
 /**
  * One layout for both jobs: `sections` is what renders, `rows` is what the
- * keyboard walks. Indexing anything else — the rank order `filterCommands`
- * returns — makes the highlight jump, because grouping reorders rows across
- * sections while the query narrows them.
+ * keyboard walks. Matches both canonical English catalog entries and localized
+ * Chinese titles/descriptions so users can search in either language.
  */
-const layout = computed(() => layoutCommands(query.value));
+const layout = computed(() => {
+  const trimmed = query.value.trim();
+  if (trimmed === "") {
+    return layoutCommands("");
+  }
+
+  const base = layoutCommands(trimmed);
+  const tokens = trimmed.toLowerCase().split(/\s+/);
+  const extra = COMMAND_CATALOG.filter((command) => {
+    if (base.rows.some((row) => row.id === command.id)) {
+      return false;
+    }
+    const haystack = [
+      command.id,
+      command.title,
+      command.description,
+      commandTitle(command),
+      commandDescription(command),
+      ...command.keywords
+    ]
+      .join(" ")
+      .toLowerCase();
+    return tokens.every((token) => haystack.includes(token));
+  });
+
+  if (extra.length === 0) {
+    return base;
+  }
+
+  const sections = groupCommands([...base.rows, ...extra]);
+  return { sections, rows: sections.flatMap((section) => section.commands) };
+});
 const rows = computed(() => layout.value.rows);
 const active = computed<PaletteCommand | null>(() => rows.value[activeIndex.value] ?? null);
 const activeId = computed(() =>
@@ -157,7 +202,9 @@ function onKeydown(event: KeyboardEvent): void {
 
 /** The short reason a row cannot run, from the catalog's own predicate. */
 function reasonOf(command: PaletteCommand): string | null {
-  return command.disabledReason(state.value);
+  return command.disabledReason(state.value) === null
+    ? null
+    : t("palette.deviceRequiredReason");
 }
 
 const total = COMMAND_CATALOG.length;
@@ -166,7 +213,7 @@ const total = COMMAND_CATALOG.length;
 <template>
   <ModalSurface
     :open="open"
-    title="Command palette"
+    :title="t('palette.title')"
     width-class="max-w-xl"
     @close="closePalette()"
   >
@@ -184,8 +231,8 @@ const total = COMMAND_CATALOG.length;
           aria-controls="palette-results"
           aria-autocomplete="list"
           :aria-activedescendant="activeId"
-          aria-label="Search commands"
-          placeholder="Search commands and diagnostics…"
+          :aria-label="t('palette.searchAria')"
+          :placeholder="t('palette.searchPlaceholder')"
           autocomplete="off"
           spellcheck="false"
           class="min-w-0 flex-1 bg-transparent text-[13px] text-text placeholder:text-text-muted focus:outline-none"
@@ -201,7 +248,7 @@ const total = COMMAND_CATALOG.length;
         id="palette-results"
         ref="list"
         role="listbox"
-        aria-label="Commands"
+        :aria-label="t('palette.listAria')"
         class="max-h-[52vh] overflow-y-auto p-1"
       >
         <div v-for="section in sections" :key="section.group" class="mb-1 last:mb-0">
@@ -209,7 +256,7 @@ const total = COMMAND_CATALOG.length;
             class="px-2 py-1 font-mono text-[10px] uppercase tracking-[0.08em] text-text-muted"
             role="presentation"
           >
-            {{ section.group }}
+            {{ groupLabel(section.group) }}
           </p>
 
           <button
@@ -229,14 +276,14 @@ const total = COMMAND_CATALOG.length;
                 ? 'bg-surface-hover text-text'
                 : 'text-text-muted hover:bg-surface-hover hover:text-text'
             "
-            :title="reasonOf(item.command) ?? item.command.description"
+            :title="reasonOf(item.command) ?? commandDescription(item.command)"
             @mouseenter="highlight(item.index)"
             @click="run(item.command)"
           >
             <span class="min-w-0 flex-1">
-              <span class="block truncate text-[12.5px]">{{ item.command.title }}</span>
+              <span class="block truncate text-[12.5px]">{{ commandTitle(item.command) }}</span>
               <span class="block truncate text-[10.5px] text-text-muted">
-                {{ item.command.description }}
+                {{ commandDescription(item.command) }}
               </span>
             </span>
 
@@ -249,7 +296,7 @@ const total = COMMAND_CATALOG.length;
             <span
               v-else-if="reasonOf(item.command) !== null"
               class="shrink-0 font-mono text-[10px] text-text-disabled"
-              >needs device</span
+              >{{ t("palette.needsDevice") }}</span
             >
             <span v-else class="shrink-0 font-mono text-[10px] text-text-disabled">
               {{ item.command.id }}
@@ -262,7 +309,7 @@ const total = COMMAND_CATALOG.length;
           class="px-3 py-6 text-center text-[11.5px] text-text-muted"
           role="presentation"
         >
-          No command matches “{{ query }}”.
+          {{ t("palette.empty", { query }) }}
         </p>
       </div>
 
@@ -275,16 +322,16 @@ const total = COMMAND_CATALOG.length;
           class="min-w-0 truncate text-destructive"
           :title="lastError.detail ?? lastError.message"
         >
-          last run failed: {{ lastError.message }}
+          {{ t("palette.lastRunFailed", { message: lastError.message }) }}
         </span>
         <span class="ml-auto flex items-center gap-1">
           <kbd class="rounded border border-border px-1 font-mono">↑</kbd>
           <kbd class="rounded border border-border px-1 font-mono">↓</kbd>
-          move
+          {{ t("palette.move") }}
         </span>
         <span class="flex items-center gap-1">
           <CornerDownLeft :size="11" :stroke-width="1.5" />
-          run
+          {{ t("palette.run") }}
         </span>
       </div>
     </div>

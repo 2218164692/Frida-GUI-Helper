@@ -11,6 +11,7 @@
 import { computed, ref } from "vue";
 import { Download, Loader2, Wrench } from "@lucide/vue";
 import { jobsFor } from "../../domain/runtime-progress";
+import { t } from "../../stores/locale";
 import {
   prepareManagedTool,
   toolchainBusy,
@@ -51,7 +52,7 @@ async function prepare(): Promise<void> {
   });
 
   if (next !== null) {
-    notice.value = `${TOOL_LABELS[tool.value]} prepared from the mirror`;
+    notice.value = t("settings.managed.prepared", { tool: TOOL_LABELS[tool.value] });
   }
 }
 </script>
@@ -60,13 +61,15 @@ async function prepare(): Promise<void> {
   <section class="space-y-2">
     <div class="flex items-center gap-2">
       <Download :size="13" :stroke-width="1.5" class="shrink-0 text-accent" />
-      <h3 class="text-[12.5px] font-medium">Managed install</h3>
-      <span class="font-mono text-[10px] text-text-muted">explicit · digest-verified</span>
+      <h3 class="text-[12.5px] font-medium">{{ t("settings.managed.heading") }}</h3>
+      <span class="font-mono text-[10px] text-text-muted">{{ t("settings.managed.badge") }}</span>
     </div>
 
     <div class="grid grid-cols-1 gap-2.5 sm:grid-cols-2">
       <label class="flex flex-col gap-1">
-        <span class="font-mono text-[9.5px] tracking-[0.08em] text-text-muted uppercase">Tool</span>
+        <span class="font-mono text-[9.5px] tracking-[0.08em] text-text-muted uppercase">
+          {{ t("settings.managed.tool") }}
+        </span>
         <select
           v-model="tool"
           class="h-7 rounded-md border border-border bg-surface px-2 font-mono text-[11px] outline-none focus-visible:border-accent"
@@ -79,20 +82,20 @@ async function prepare(): Promise<void> {
 
       <label class="flex flex-col gap-1">
         <span class="font-mono text-[9.5px] tracking-[0.08em] text-text-muted uppercase">
-          Version — optional
+          {{ t("settings.managed.version") }}
         </span>
         <input
           v-model="version"
           type="text"
           spellcheck="false"
           class="h-7 rounded-md border border-border bg-surface px-2 font-mono text-[11px] outline-none placeholder:text-text-disabled focus-visible:border-accent"
-          placeholder="expected version"
+          :placeholder="t('settings.managed.versionPlaceholder')"
         />
       </label>
 
       <label class="flex flex-col gap-1 sm:col-span-2">
         <span class="font-mono text-[9.5px] tracking-[0.08em] text-text-muted uppercase">
-          Archive URL
+          {{ t("settings.managed.archiveUrl") }}
         </span>
         <input
           v-model="url"
@@ -105,14 +108,14 @@ async function prepare(): Promise<void> {
 
       <label class="flex flex-col gap-1 sm:col-span-2">
         <span class="font-mono text-[9.5px] tracking-[0.08em] text-text-muted uppercase">
-          SHA-256 of the archive
+          {{ t("settings.managed.digest") }}
         </span>
         <input
           v-model="digest"
           type="text"
           spellcheck="false"
           class="h-7 rounded-md border border-border bg-surface px-2 font-mono text-[11px] outline-none placeholder:text-text-disabled focus-visible:border-accent"
-          placeholder="64 hex characters — the install fails closed without it"
+          :placeholder="t('settings.managed.digestPlaceholder')"
         />
       </label>
     </div>
@@ -123,15 +126,13 @@ async function prepare(): Promise<void> {
         class="flex items-center gap-1.5 rounded-md border border-border px-2.5 py-1 text-[11.5px] transition-colors duration-150 hover:bg-surface hover:text-text disabled:text-text-disabled"
         :disabled="!ready"
         :title="
-          ready
-            ? 'Download, verify, extract, and activate this version'
-            : 'An archive URL and its digest are both required'
+          ready ? t('settings.managed.prepareReadyTitle') : t('settings.managed.prepareBlockedTitle')
         "
         @click="prepare()"
       >
         <Loader2 v-if="busy" :size="12" :stroke-width="1.5" class="animate-spin" />
         <Wrench v-else :size="12" :stroke-width="1.5" />
-        Prepare
+        {{ t("settings.managed.prepare") }}
       </button>
       <p v-if="notice !== null" class="font-mono text-[10px] text-success">{{ notice }}</p>
     </div>

@@ -18,6 +18,7 @@ import { Loader2, RefreshCw, RotateCcw, SlidersHorizontal, X } from "@lucide/vue
 import ParameterField from "./ParameterField.vue";
 import type { ScriptParameter } from "../../ipc/types";
 import { editorSource } from "../../stores/editor";
+import { t } from "../../stores/locale";
 import {
   parameterDrafts,
   parameterError,
@@ -93,11 +94,11 @@ function refresh(): void {
 </script>
 
 <template>
-  <aside v-show="props.open" class="param-panel" aria-label="Script parameters">
+  <aside v-show="props.open" class="param-panel" :aria-label="t('params.aria')">
     <div class="panel-header">
       <SlidersHorizontal :size="13" :stroke-width="1.5" class="shrink-0 text-text-muted" />
       <p class="min-w-0 flex-1 truncate text-[11.5px] font-medium">
-        {{ schema === null ? "Parameters" : schema.name.trim() || "Parameters" }}
+        {{ schema === null ? t("params.title") : schema.name.trim() || t("params.title") }}
       </p>
       <span v-if="schema !== null" class="shrink-0 font-mono text-[10px] text-text-muted">
         {{ schema.parameters.length }}
@@ -107,8 +108,8 @@ function refresh(): void {
         type="button"
         class="panel-icon"
         :disabled="schema === null || parsing"
-        title="Reset every field to its declared default"
-        aria-label="Reset parameters to defaults"
+        :title="t('params.resetTitle')"
+        :aria-label="t('params.resetAria')"
         @click="resetParameterValues()"
       >
         <RotateCcw :size="12" :stroke-width="1.5" />
@@ -118,8 +119,8 @@ function refresh(): void {
         type="button"
         class="panel-icon"
         :disabled="parsing"
-        title="Re-parse @frida-gui metadata"
-        aria-label="Re-parse parameters"
+        :title="t('params.reparseTitle')"
+        :aria-label="t('params.reparseAria')"
         @click="refresh()"
       >
         <Loader2 v-if="parsing" :size="12" :stroke-width="1.5" class="animate-spin" />
@@ -129,8 +130,8 @@ function refresh(): void {
       <button
         type="button"
         class="panel-icon"
-        title="Hide parameters"
-        aria-label="Hide parameters"
+        :title="t('params.hide')"
+        :aria-label="t('params.hide')"
         @click="toggleParameters(false)"
       >
         <X :size="12" :stroke-width="1.5" />
@@ -139,7 +140,7 @@ function refresh(): void {
 
     <div class="min-h-0 flex-1 overflow-y-auto px-2.5 py-2">
       <p v-if="schema === null && !parsing" class="text-[11.5px] text-text-muted">
-        This script declares no <span class="font-mono">@frida-gui</span> parameters.
+        {{ t("params.emptyPrefix") }} <span class="font-mono">@frida-gui</span> {{ t("params.emptySuffix") }}
       </p>
 
       <div v-else-if="schema !== null" class="space-y-2.5">
@@ -161,14 +162,18 @@ function refresh(): void {
 
       <p v-if="parsing" class="mt-2 flex items-center gap-1.5 text-[10.5px] text-text-muted">
         <Loader2 :size="11" :stroke-width="1.5" class="animate-spin" />
-        parsing metadata…
+        {{ t("params.parsing") }}
       </p>
 
       <p
         v-if="missing.length > 0"
         class="mt-2 rounded border border-border bg-warning-surface px-1.5 py-1 text-[10.5px] text-warning"
       >
-        Fill in: {{ missing.map((issue) => issue.message.replace(" is required", "")).join(", ") }}
+        {{
+          t("params.fillIn", {
+            fields: missing.map((issue) => issue.message.replace(" is required", "")).join(", ")
+          })
+        }}
       </p>
 
       <p

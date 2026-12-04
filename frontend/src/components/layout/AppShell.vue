@@ -27,6 +27,7 @@
 import { onBeforeUnmount, onMounted, watch } from "vue";
 import Sidebar from "./Sidebar.vue";
 import WorkbenchHeader from "./WorkbenchHeader.vue";
+import RunGuardBanner from "./RunGuardBanner.vue";
 import TerminalDrawer from "./TerminalDrawer.vue";
 import EditorSurface from "../editor/EditorSurface.vue";
 import PreflightDialog from "../preflight/PreflightDialog.vue";
@@ -151,6 +152,7 @@ onBeforeUnmount(() => {
 
     <div class="shell-main">
       <WorkbenchHeader />
+      <RunGuardBanner />
 
       <div class="relative flex min-h-0 flex-1">
         <EditorSurface />

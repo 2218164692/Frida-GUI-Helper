@@ -16,6 +16,7 @@
 
 import { computed, ref, watch } from "vue";
 import { FolderCog } from "@lucide/vue";
+import { t } from "../../stores/locale";
 import { toolchainError } from "../../stores/toolchain";
 import { updateSettings, workspaceSettings } from "../../stores/workspace";
 import ManagedInstallPanel from "./ManagedInstallPanel.vue";
@@ -63,7 +64,7 @@ async function saveConfig(): Promise<void> {
       managedDir.value = outcome.settings.managedDir;
       mirrorBaseUrl.value = outcome.settings.mirrorBaseUrl;
       proxyUrl.value = outcome.settings.proxyUrl;
-      notice.value = { tone: "ok", text: "Saved to settings.json" };
+      notice.value = { tone: "ok", text: t("settings.toolchain.saved") };
       return;
     }
 
@@ -99,27 +100,27 @@ async function saveConfig(): Promise<void> {
     <section class="space-y-2 border-t border-border pt-3">
       <div class="flex items-center gap-2">
         <FolderCog :size="13" :stroke-width="1.5" class="shrink-0 text-accent" />
-        <h3 class="text-[12.5px] font-medium">Download sources</h3>
+        <h3 class="text-[12.5px] font-medium">{{ t("settings.toolchain.sources") }}</h3>
         <span class="font-mono text-[10px] text-text-muted">settings.json</span>
       </div>
 
       <div class="space-y-2.5">
         <label class="flex flex-col gap-1">
           <span class="font-mono text-[9.5px] tracking-[0.08em] text-text-muted uppercase">
-            Mirror base URL
+            {{ t("settings.toolchain.mirrorLabel") }}
           </span>
           <input
             v-model="mirrorBaseUrl"
             type="text"
             spellcheck="false"
             class="h-7 rounded-md border border-border bg-surface px-2 font-mono text-[11px] outline-none placeholder:text-text-disabled focus-visible:border-accent"
-            placeholder="blank uses the official GitHub releases"
+            :placeholder="t('settings.toolchain.mirrorPlaceholder')"
           />
         </label>
 
         <label class="flex flex-col gap-1">
           <span class="font-mono text-[9.5px] tracking-[0.08em] text-text-muted uppercase">
-            Proxy URL — optional
+            {{ t("settings.toolchain.proxyLabel") }}
           </span>
           <input
             v-model="proxyUrl"
@@ -132,14 +133,14 @@ async function saveConfig(): Promise<void> {
 
         <label class="flex flex-col gap-1">
           <span class="font-mono text-[9.5px] tracking-[0.08em] text-text-muted uppercase">
-            Managed directory
+            {{ t("settings.toolchain.managedDirLabel") }}
           </span>
           <input
             v-model="managedDir"
             type="text"
             spellcheck="false"
             class="h-7 rounded-md border border-border bg-surface px-2 font-mono text-[11px] outline-none placeholder:text-text-disabled focus-visible:border-accent"
-            placeholder="blank uses the AppCache toolchain directory"
+            :placeholder="t('settings.toolchain.managedDirPlaceholder')"
           />
         </label>
       </div>
@@ -149,10 +150,10 @@ async function saveConfig(): Promise<void> {
           type="button"
           class="rounded-md border border-border px-2.5 py-1 text-[11.5px] transition-colors duration-150 hover:bg-surface hover:text-text disabled:text-text-disabled"
           :disabled="saving"
-          title="Persist these values; a value that cannot be a URL is refused before it is written"
+          :title="t('settings.toolchain.saveTitle')"
           @click="saveConfig()"
         >
-          Save settings
+          {{ t("settings.toolchain.save") }}
         </button>
         <p
           v-if="notice !== null"
@@ -164,8 +165,7 @@ async function saveConfig(): Promise<void> {
       </div>
 
       <p class="text-[10.5px] leading-relaxed text-text-muted">
-        A cache hit re-verifies the installed copy and downloads nothing, so an offline
-        machine keeps working.
+        {{ t("settings.toolchain.offlineHint") }}
       </p>
     </section>
   </div>

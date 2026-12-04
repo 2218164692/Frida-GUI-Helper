@@ -17,6 +17,7 @@
 import { computed } from "vue";
 import { CircleAlert, Loader2, X } from "@lucide/vue";
 import { dismissAlert, globalAlert } from "../../stores/alert";
+import { t, type MessageKey } from "../../stores/locale";
 import { recoveryMessage, recoveryPending, runRecovery } from "../../stores/recovery";
 
 const alert = computed(() => globalAlert.value);
@@ -26,12 +27,12 @@ const recovery = computed(() => error.value?.recovery ?? null);
 const pending = computed(() => recoveryPending.value);
 const outcome = computed(() => recoveryMessage.value);
 
-const SOURCE_LABEL = {
-  boot: "handshake",
-  device: "device",
-  toolchain: "toolchain",
-  settings: "settings"
-} as const;
+const SOURCE_LABEL_KEYS: Record<"boot" | "device" | "toolchain" | "settings", MessageKey> = {
+  boot: "toast.source.boot",
+  device: "toast.source.device",
+  toolchain: "toast.source.toolchain",
+  settings: "toast.source.settings"
+};
 
 async function recover(): Promise<void> {
   const action = recovery.value;
@@ -51,7 +52,7 @@ async function recover(): Promise<void> {
     <section
       role="alert"
       aria-live="assertive"
-      aria-label="Application error"
+      :aria-label="t('toast.aria')"
       class="pointer-events-auto flex w-full max-w-[640px] items-start gap-2 rounded-lg border border-destructive bg-surface-raised px-3 py-2"
     >
       <CircleAlert :size="15" :stroke-width="1.5" class="mt-0.5 shrink-0 text-destructive" />
@@ -59,7 +60,7 @@ async function recover(): Promise<void> {
       <div class="min-w-0 flex-1">
         <p class="flex items-baseline gap-2">
           <span class="shrink-0 font-mono text-[10px] uppercase tracking-wide text-destructive">
-            {{ SOURCE_LABEL[source] }}
+            {{ t(SOURCE_LABEL_KEYS[source]) }}
           </span>
           <span class="shrink-0 font-mono text-[10px] text-text-disabled">
             {{ error.code }}
@@ -95,8 +96,8 @@ async function recover(): Promise<void> {
       <button
         type="button"
         class="shrink-0 rounded p-0.5 text-text-muted transition-colors duration-150 hover:text-text"
-        aria-label="Dismiss the error banner"
-        title="Dismiss"
+        :aria-label="t('toast.dismissAria')"
+        :title="t('common.dismiss')"
         @click="dismissAlert()"
       >
         <X :size="12" :stroke-width="1.5" />

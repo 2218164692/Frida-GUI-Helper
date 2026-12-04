@@ -21,6 +21,7 @@ import {
 } from "../../domain/log-filter";
 import { LEVEL_DOT, STREAM_LABEL } from "./level-style";
 import type { LogLevel, LogStream } from "../../ipc/types";
+import { t } from "../../stores/locale";
 
 const props = defineProps<{
   filter: LogFilter;
@@ -68,7 +69,7 @@ function clearKeyword(): void {
 
 <template>
   <div class="flex flex-wrap items-center gap-1.5 border-t border-border px-2 py-1">
-    <div class="flex items-center gap-1" role="group" aria-label="Filter by level">
+    <div class="flex items-center gap-1" role="group" :aria-label="t('terminal.filterLevelAria')">
       <button
         v-for="level in LOG_LEVELS"
         :key="level"
@@ -80,7 +81,7 @@ function clearKeyword(): void {
             : 'border-transparent text-text-disabled hover:text-text-muted'
         "
         :aria-pressed="levelActive(level)"
-        :title="`Filter by ${level} level`"
+        :title="t('terminal.filterLevelTitle', { level })"
         @click="toggle(level)"
       >
         <span class="h-1.5 w-1.5 shrink-0 rounded-full" :class="LEVEL_DOT[level]" />
@@ -91,7 +92,7 @@ function clearKeyword(): void {
     <div
       class="flex items-center gap-1 border-l border-border pl-1.5"
       role="group"
-      aria-label="Filter by stream"
+      :aria-label="t('terminal.filterStreamAria')"
     >
       <button
         v-for="stream in LOG_STREAMS"
@@ -104,7 +105,7 @@ function clearKeyword(): void {
             : 'border-transparent text-text-disabled hover:text-text-muted'
         "
         :aria-pressed="streamActive(stream)"
-        :title="`Filter by ${stream}`"
+        :title="t('terminal.filterStreamTitle', { stream })"
         @click="toggleStreamChip(stream)"
       >
         {{ STREAM_LABEL[stream] }}
@@ -118,8 +119,8 @@ function clearKeyword(): void {
       <input
         :value="filter.keyword"
         type="search"
-        placeholder="Filter output"
-        aria-label="Filter terminal output by keyword"
+        :placeholder="t('terminal.filterPlaceholder')"
+        :aria-label="t('terminal.filterAria')"
         class="w-40 bg-surface font-mono text-[11px] text-text outline-none placeholder:text-text-muted"
         @input="onKeyword"
       />
@@ -127,7 +128,7 @@ function clearKeyword(): void {
         v-if="filter.keyword !== ''"
         type="button"
         class="shrink-0 text-text-muted transition-colors duration-150 hover:text-text"
-        aria-label="Clear the keyword"
+        :aria-label="t('terminal.clearKeywordAria')"
         @click="clearKeyword"
       >
         <X :size="11" :stroke-width="1.5" />
@@ -137,7 +138,7 @@ function clearKeyword(): void {
     <span
       class="font-mono text-[10.5px]"
       :class="filtering ? 'text-accent' : 'text-text-muted'"
-      :title="filtering ? 'visible / retained lines (filtered)' : 'visible / retained lines'"
+      :title="filtering ? t('terminal.countFiltered') : t('terminal.countAll')"
     >
       {{ visibleCount }}/{{ totalCount }}
     </span>
@@ -148,31 +149,31 @@ function clearKeyword(): void {
         class="flex items-center gap-1 rounded px-1.5 py-0.5 font-mono text-[10.5px] transition-colors duration-150"
         :class="follow ? 'bg-surface text-text' : 'text-text-muted hover:text-text'"
         :aria-pressed="follow"
-        title="Follow the newest output"
+        :title="t('terminal.followTitle')"
         @click="emit('update:follow', !follow)"
       >
         <ArrowDownToLine :size="12" :stroke-width="1.5" />
-        follow
+        {{ t("terminal.follow") }}
       </button>
       <button
         type="button"
         class="flex items-center gap-1 rounded px-1.5 py-0.5 font-mono text-[10.5px] text-text-muted transition-colors duration-150 hover:text-text disabled:text-text-disabled"
         :disabled="visibleCount === 0"
-        title="Copy the visible lines as plain text"
+        :title="t('terminal.copyTitle')"
         @click="emit('copy')"
       >
         <Copy :size="12" :stroke-width="1.5" />
-        copy
+        {{ t("terminal.copy") }}
       </button>
       <button
         type="button"
         class="flex items-center gap-1 rounded px-1.5 py-0.5 font-mono text-[10.5px] text-text-muted transition-colors duration-150 hover:text-text disabled:text-text-disabled"
         :disabled="!canClear"
-        title="Clear this tab's retained lines"
+        :title="t('terminal.clearTitle')"
         @click="emit('clear')"
       >
         <Eraser :size="12" :stroke-width="1.5" />
-        clear
+        {{ t("terminal.clear") }}
       </button>
     </div>
   </div>

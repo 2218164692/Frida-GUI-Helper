@@ -36,12 +36,14 @@ export type NavigationAction =
   | "toggle-sidebar"
   | "toggle-terminal"
   | "cycle-theme"
+  | "cycle-locale"
   | "clear-terminal"
   | "save-profile"
   | "run-last-profile"
   | "run-preflight"
   | "open-codeshare"
   | "open-settings"
+  | "open-mcp-settings"
   | "export-bundle";
 
 /**
@@ -307,6 +309,14 @@ export const NAVIGATION_COMMANDS: readonly PaletteCommand[] = [
     keywords: ["theme", "dark", "light", "system", "appearance"]
   }),
   navigationCommand({
+    id: "nav-cycle-locale",
+    action: "cycle-locale",
+    title: "Switch language",
+    description: "Cycle system, Simplified Chinese, and English.",
+    group: "Navigation",
+    keywords: ["language", "locale", "i18n", "chinese", "english", "中文", "语言"]
+  }),
+  navigationCommand({
     id: "nav-clear-terminal",
     action: "clear-terminal",
     title: "Clear terminal log",
@@ -363,6 +373,15 @@ export const NAVIGATION_COMMANDS: readonly PaletteCommand[] = [
       "managed",
       "override"
     ]
+  }),
+  navigationCommand({
+    id: "nav-open-mcp",
+    action: "open-mcp-settings",
+    title: "Open MCP server settings",
+    description: "Start the built-in endpoint, rotate its bearer token, and copy a client configuration.",
+    group: "Navigation",
+    keywords: ["mcp", "agent", "server", "endpoint", "token", "claude", "cursor", "codex"],
+    requiresDevice: false
   }),
   navigationCommand({
     id: "nav-export-bundle",

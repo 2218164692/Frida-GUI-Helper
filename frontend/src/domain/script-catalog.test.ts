@@ -45,6 +45,8 @@ function template(id: string, category: string, overrides: Partial<ScriptTemplat
     category,
     description: "",
     apiGeneration: "16/17",
+    safetyTier: "safe",
+    safetyNotes: "touches nothing",
     tags: [],
     source: `// ${id}\n`,
     parameterCount: 0,

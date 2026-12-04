@@ -20,6 +20,7 @@
 import { computed, ref } from "vue";
 import { FileUp, Loader2, Pencil, Save, Star, Trash2, X } from "@lucide/vue";
 import type { TagCount } from "../../domain/script-catalog";
+import { t } from "../../stores/locale";
 import {
   deleteScript,
   importLocalScript,
@@ -95,20 +96,20 @@ async function submitImport(): Promise<void> {
         type="button"
         class="flex min-w-0 flex-1 items-center justify-center gap-1.5 rounded border border-border px-1.5 py-1 text-[10.5px] text-text-muted transition-colors duration-150 hover:bg-surface hover:text-text disabled:text-text-disabled"
         :disabled="busy"
-        title="Save the editor document as a local script"
+        :title="t('scripts.saveCurrentTitle')"
         @click="saveCurrentScript()"
       >
         <Loader2 v-if="busy" :size="11" :stroke-width="1.5" class="animate-spin" />
         <Save v-else :size="11" :stroke-width="1.5" />
-        Save current
+        {{ t("scripts.saveCurrent") }}
       </button>
       <button
         type="button"
         class="flex h-6 w-6 items-center justify-center rounded transition-colors duration-150 hover:bg-surface"
         :class="favoritesOnly ? 'text-warning' : 'text-text-muted hover:text-text'"
         :aria-pressed="favoritesOnly"
-        title="Show starred scripts only"
-        aria-label="Show starred scripts only"
+        :title="t('scripts.starredOnly')"
+        :aria-label="t('scripts.starredOnly')"
         @click="toggleFavorites()"
       >
         <Star :size="12" :stroke-width="1.5" :class="favoritesOnly ? 'fill-current' : ''" />
@@ -118,8 +119,8 @@ async function submitImport(): Promise<void> {
         class="flex h-6 w-6 items-center justify-center rounded transition-colors duration-150 hover:bg-surface"
         :class="importOpen ? 'bg-surface text-text' : 'text-text-muted hover:text-text'"
         :aria-expanded="importOpen"
-        title="Import a .js file from disk"
-        aria-label="Import a script file"
+        :title="t('scripts.importTitle')"
+        :aria-label="t('scripts.importAria')"
         @click="importOpen = !importOpen"
       >
         <FileUp :size="12" :stroke-width="1.5" />
@@ -131,9 +132,9 @@ async function submitImport(): Promise<void> {
         v-model="importPath"
         type="text"
         spellcheck="false"
-        placeholder="/path/to/script.js"
-        aria-label="Script file path"
-        title="The file is read into the editor; Save current keeps it in the library."
+        :placeholder="t('scripts.importPathPlaceholder')"
+        :aria-label="t('scripts.importPathAria')"
+        :title="t('scripts.importPathTitle')"
         class="min-w-0 flex-1 rounded border border-border bg-surface px-1.5 py-1 font-mono text-[10.5px] outline-none placeholder:text-text-muted"
       />
       <button
@@ -141,13 +142,13 @@ async function submitImport(): Promise<void> {
         class="rounded border border-border px-1.5 py-1 text-[10.5px] text-text-muted transition-colors duration-150 hover:bg-surface hover:text-text disabled:text-text-disabled"
         :disabled="!canImport"
       >
-        Import
+        {{ t("scripts.importSubmit") }}
       </button>
       <button
         type="button"
         class="flex h-6 w-6 items-center justify-center rounded text-text-muted transition-colors duration-150 hover:bg-surface hover:text-text"
-        title="Cancel import"
-        aria-label="Cancel import"
+        :title="t('scripts.importCancel')"
+        :aria-label="t('scripts.importCancel')"
         @click="importOpen = false"
       >
         <X :size="12" :stroke-width="1.5" />
@@ -161,7 +162,7 @@ async function submitImport(): Promise<void> {
         :class="chipClass(selectedTag === '')"
         @click="selectTag('')"
       >
-        All
+        {{ t("common.all") }}
       </button>
       <button
         v-for="entry in tags"
@@ -169,7 +170,7 @@ async function submitImport(): Promise<void> {
         type="button"
         class="rounded border px-1.5 py-0.5 text-[10px] transition-colors duration-150"
         :class="chipClass(selectedTag === entry.tag)"
-        :title="`Filter by ${entry.tag}`"
+        :title="t('scripts.filterByTag', { tag: entry.tag })"
         @click="selectTag(entry.tag)"
       >
         {{ entry.tag }}
@@ -193,8 +194,8 @@ async function submitImport(): Promise<void> {
           class="flex h-6 w-5 shrink-0 items-center justify-center rounded transition-colors duration-150"
           :class="script.favorite ? 'text-warning' : 'text-text-muted hover:text-text'"
           :aria-pressed="script.favorite"
-          :title="script.favorite ? 'Remove the star' : 'Star this script'"
-          aria-label="Toggle star"
+          :title="script.favorite ? t('scripts.starRemove') : t('scripts.starAdd')"
+          :aria-label="t('scripts.starToggleAria')"
           @click="toggleScriptFavorite(script.id)"
         >
           <Star :size="12" :stroke-width="1.5" :class="script.favorite ? 'fill-current' : ''" />
@@ -202,7 +203,7 @@ async function submitImport(): Promise<void> {
         <button
           type="button"
           class="min-w-0 flex-1 text-left"
-          :title="`Open ${script.name}`"
+          :title="t('scripts.openTitle', { name: script.name })"
           @click="openScript(script.id)"
         >
           <span class="block truncate text-[12px]">{{ script.name }}</span>
@@ -213,8 +214,8 @@ async function submitImport(): Promise<void> {
         <button
           type="button"
           class="flex h-6 w-6 shrink-0 items-center justify-center rounded text-text-muted opacity-0 transition-opacity duration-150 group-hover:opacity-100 hover:bg-surface hover:text-text focus-visible:opacity-100"
-          title="Edit name, tags, and the star"
-          aria-label="Edit script metadata"
+          :title="t('scripts.editMetaTitle')"
+          :aria-label="t('scripts.editMetaAria')"
           @click="editMetadata(script)"
         >
           <Pencil :size="12" :stroke-width="1.5" />
@@ -222,8 +223,8 @@ async function submitImport(): Promise<void> {
         <button
           type="button"
           class="flex h-6 w-6 shrink-0 items-center justify-center rounded text-text-muted opacity-0 transition-opacity duration-150 group-hover:opacity-100 hover:bg-destructive-surface hover:text-destructive focus-visible:opacity-100"
-          title="Delete this script"
-          aria-label="Delete script"
+          :title="t('scripts.deleteTitle')"
+          :aria-label="t('scripts.deleteAria')"
           @click="deleteScript(script.id)"
         >
           <Trash2 :size="12" :stroke-width="1.5" />

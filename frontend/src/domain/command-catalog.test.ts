@@ -143,8 +143,8 @@ describe("operation coverage", () => {
     assert.deepEqual(row.keywords.slice(0, 3), ["codeshare", "community", "third-party"]);
   });
 
-  it("carries settings and the bundle export as device-free rows", () => {
-    for (const id of ["nav-open-settings", "nav-export-bundle"]) {
+  it("carries the settings, MCP, and bundle export rows as device-free", () => {
+    for (const id of ["nav-open-settings", "nav-open-mcp", "nav-export-bundle"]) {
       const row = commandById(id);
 
       assert.ok(row !== undefined, id);
@@ -377,12 +377,13 @@ describe("dispatch", () => {
     assert.deepEqual(operations, []);
   });
 
-  it("runs the two settings rows as navigation actions", async () => {
+  it("runs the three settings rows as navigation actions", async () => {
     const { context, actions } = recorder(null);
 
     await commandById("nav-open-settings")?.run(context);
+    await commandById("nav-open-mcp")?.run(context);
     await commandById("nav-export-bundle")?.run(context);
 
-    assert.deepEqual(actions, ["open-settings", "export-bundle"]);
+    assert.deepEqual(actions, ["open-settings", "open-mcp-settings", "export-bundle"]);
   });
 });

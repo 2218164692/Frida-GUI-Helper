@@ -12,6 +12,7 @@
 import { computed } from "vue";
 import { CircleAlert, FileCode2, Loader2, Save, Search, SlidersHorizontal, Wand2 } from "@lucide/vue";
 import { editorScriptName, setEditorName } from "../../stores/editor";
+import { t } from "../../stores/locale";
 import {
   parameterError,
   parameterSchema,
@@ -38,14 +39,14 @@ const badgeTone = computed<"error" | "ready" | "muted">(() => {
 
 const badgeLabel = computed(() => {
   if (error.value !== null) {
-    return "@frida-gui error";
+    return t("editor.badgeError");
   }
 
   if (schema.value === null) {
-    return "no @frida-gui";
+    return t("editor.badgeNone");
   }
 
-  return `${parameterCount.value} @frida-gui`;
+  return t("editor.badgeCount", { count: parameterCount.value });
 });
 
 const badgeTitle = computed(() => {
@@ -54,11 +55,13 @@ const badgeTitle = computed(() => {
   }
 
   if (schema.value === null) {
-    return "This script declares no parameters";
+    return t("editor.badgeNoneTitle");
   }
 
   const name = schema.value.name.trim();
-  return `${name === "" ? "@frida-gui parameters" : name} — click to toggle the panel`;
+  return t("editor.badgeReadyTitle", {
+    name: name === "" ? t("editor.badgeDefaultName") : name
+  });
 });
 
 function rename(event: Event): void {
@@ -76,7 +79,7 @@ async function save(): Promise<void> {
 
     <input
       :value="editorScriptName"
-      aria-label="Script name"
+      :aria-label="t('editor.nameAria')"
       spellcheck="false"
       class="min-w-0 max-w-[16rem] flex-1 rounded bg-transparent px-1 py-0.5 font-mono text-[11.5px] text-text outline-none hover:bg-surface focus:bg-surface"
       @change="rename"
@@ -92,7 +95,7 @@ async function save(): Promise<void> {
       }"
       :title="badgeTitle"
       :aria-pressed="parametersOpen"
-      aria-label="Toggle parameter panel"
+      :aria-label="t('editor.toggleParamsAria')"
       @click="toggleParameters()"
     >
       <Loader2 v-if="parsing" :size="11" :stroke-width="1.5" class="animate-spin" />
@@ -106,23 +109,23 @@ async function save(): Promise<void> {
     <button
       type="button"
       class="flex h-6 items-center gap-1 rounded px-1.5 text-[11px] text-text-muted transition-colors duration-150 hover:bg-surface hover:text-text"
-      title="Find and replace (Ctrl+F, Ctrl+H)"
-      aria-label="Find and replace"
+      :title="t('editor.findTitle')"
+      :aria-label="t('editor.findAria')"
       @click="emit('find')"
     >
       <Search :size="12" :stroke-width="1.5" />
-      <span>Find</span>
+      <span>{{ t("editor.find") }}</span>
     </button>
 
     <button
       type="button"
       class="flex h-6 items-center gap-1 rounded px-1.5 text-[11px] text-text-muted transition-colors duration-150 hover:bg-surface hover:text-text"
-      title="Re-indent the document"
-      aria-label="Format document"
+      :title="t('editor.formatTitle')"
+      :aria-label="t('editor.formatAria')"
       @click="emit('format')"
     >
       <Wand2 :size="12" :stroke-width="1.5" />
-      <span>Format</span>
+      <span>{{ t("editor.format") }}</span>
     </button>
 
     <span class="h-4 w-px bg-border" />
@@ -131,13 +134,13 @@ async function save(): Promise<void> {
       type="button"
       class="flex h-6 items-center gap-1 rounded px-1.5 text-[11px] text-text-muted transition-colors duration-150 hover:bg-surface hover:text-text disabled:text-text-disabled"
       :disabled="scriptBusy"
-      title="Save this document to the local script library"
-      aria-label="Save local script"
+      :title="t('editor.saveTitle')"
+      :aria-label="t('editor.saveAria')"
       @click="save()"
     >
       <Loader2 v-if="scriptBusy" :size="12" :stroke-width="1.5" class="animate-spin" />
       <Save v-else :size="12" :stroke-width="1.5" />
-      <span>Save</span>
+      <span>{{ t("editor.save") }}</span>
     </button>
   </div>
 </template>

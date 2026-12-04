@@ -9,53 +9,19 @@
  */
 
 import { computed, ref, watch } from "vue";
-import {
-  ChevronDown,
-  Loader2,
-  Play,
-  RefreshCw,
-  RotateCw,
-  Server,
-  Smartphone,
-  Square,
-  Usb,
-  Wifi
-} from "@lucide/vue";
-import {
-  abiCapsule,
-  deviceDisplayName,
-  deviceSubtitle,
-  deviceTransport,
-  rootCapsule,
-  serverCapsule,
-  type StatusTone
-} from "../../domain/device";
+import { ChevronDown, Loader2, Play, RefreshCw, RotateCw, Server, Smartphone, Square, Usb, Wifi } from "@lucide/vue";
+import { abiCapsule, deviceDisplayName, deviceSubtitle, deviceTransport, rootCapsule, serverCapsule, type StatusTone } from "../../domain/device";
 import type { Device } from "../../ipc/types";
-import {
-  deviceBusy,
-  deviceError,
-  deviceListState,
-  deviceSelected,
-  deviceSelectedSerial,
-  deviceServer,
-  deviceServerRunning,
-  refreshDevices,
-  refreshServerStatus,
-  selectDevice,
-  startServer,
-  stopServer
-} from "../../stores/device";
-import {
-  ensurePreflight,
-  preflightReport,
-  preflightRunning
-} from "../../stores/preflight";
+import { deviceBusy, deviceError, deviceListState, deviceSelected, deviceSelectedSerial, deviceServer, deviceServerRunning, refreshDevices, refreshServerStatus, selectDevice, startServer, stopServer } from "../../stores/device";
+import { t } from "../../stores/locale";
+import { ensurePreflight, preflightReport, preflightRunning, runPreflight } from "../../stores/preflight";
 import { preflightContext } from "../../stores/run";
 import { openPreflight, recordNote, toggleSidebar } from "../../stores/workbench";
 
 defineProps<{ collapsed: boolean }>();
 
 const pickerOpen = ref(false);
+const autoStartedSerials = new Set<string>();
 
 const DOT: Record<StatusTone, string> = {
   success: "bg-success",
@@ -71,13 +37,58 @@ const CAPSULE_TEXT: Record<StatusTone, string> = {
   muted: "text-text-muted"
 };
 
+function localizedDeviceName(device: Device | null): string {
+  return device === null ? t("device.none") : deviceDisplayName(device);
+}
+
+function localizedDeviceSubtitle(device: Device | null): string {
+  if (device === null) {
+    return t("device.noneSubtitle");
+  }
+  if (!device.isAuthorized) {
+    return t("device.unauthorized", { serial: device.serial });
+  }
+  return deviceSubtitle(device);
+}
+
 const currentReport = computed(() => {
   const report = preflightReport.value;
   return report !== null && report.deviceSerial === deviceSelectedSerial.value ? report : null;
 });
-const root = computed(() => rootCapsule(currentReport.value));
-const abi = computed(() => abiCapsule(currentReport.value));
-const server = computed(() => serverCapsule(deviceServer.value));
+const root = computed(() => {
+  const base = rootCapsule(currentReport.value);
+  const label =
+    base.tone === "muted"
+      ? t("device.rootUnknown")
+      : base.tone === "success"
+        ? t("device.rootOk")
+        : t("device.rootMissing");
+  return { ...base, label };
+});
+const abi = computed(() => {
+  const base = abiCapsule(currentReport.value);
+  return base.tone === "muted" ? { ...base, label: t("device.abiUnknown") } : base;
+});
+const server = computed(() => {
+  const status = deviceServer.value;
+  const base = serverCapsule(status);
+  if (status === null) {
+    return { ...base, label: t("device.serverUnknown") };
+  }
+  if (status.state === "running") {
+    return {
+      ...base,
+      label: status.versionMatch ? t("device.serverRunning") : t("device.serverMismatch")
+    };
+  }
+  const map = {
+    stopped: "device.serverStopped",
+    mismatch: "device.serverMismatch",
+    degraded: "device.serverDegraded",
+    unavailable: "device.serverUnavailable"
+  } as const;
+  return { ...base, label: t(map[status.state] ?? "device.serverUnknown") };
+});
 const transport = computed(() => deviceTransport(deviceSelected.value));
 const hasDevice = computed(() => deviceSelectedSerial.value !== null);
 const canStop = computed(
@@ -88,20 +99,44 @@ const canStop = computed(
     deviceServer.value.state !== "stopped"
 );
 
-/** Re-reads the server state and, once per device, the root/ABI facts. */
+/** Re-reads the server state, probes root/ABI, and auto-starts on rooted devices once. */
 async function syncDevice(): Promise<void> {
-  if (deviceSelectedSerial.value === null) {
+  const serial = deviceSelectedSerial.value;
+  if (serial === null) {
     return;
   }
 
   await refreshServerStatus();
 
-  // Root and ABI come from a pre-flight report, so one is requested only when
-  // there is a target to validate; with none, the header badge honestly says
-  // "not run" and the capsules say "—" until the user runs the checks.
   const context = preflightContext();
-  if (context !== null && context.target !== null && !preflightRunning.value) {
-    void ensurePreflight(context);
+  if (context === null || deviceSelected.value?.isAuthorized !== true || preflightRunning.value) {
+    return;
+  }
+
+  const report = await ensurePreflight(context);
+  if (
+    report === null ||
+    deviceSelectedSerial.value !== serial ||
+    deviceServer.value?.state !== "stopped" ||
+    autoStartedSerials.has(serial)
+  ) {
+    return;
+  }
+
+  const rooted = report.checks.some((check) => check.id === "root" && check.status === "pass");
+  if (!rooted) {
+    return;
+  }
+
+  autoStartedSerials.add(serial);
+  const started = await startServer({ silent: true });
+  if (started !== null && deviceSelectedSerial.value === serial) {
+    const version = started.serverVersion === null ? "" : ` · ${started.serverVersion}`;
+    recordNote(`frida-server auto-started${version}`, "info", "server");
+    const freshContext = preflightContext();
+    if (freshContext !== null) {
+      void runPreflight(freshContext);
+    }
   }
 }
 
@@ -167,8 +202,8 @@ watch(
     <button
       type="button"
       class="relative flex h-9 w-9 items-center justify-center rounded-md border border-border bg-surface text-text-muted transition-colors duration-150 hover:bg-surface-hover hover:text-text"
-      :title="`${deviceDisplayName(deviceSelected)} — expand to switch device`"
-      aria-label="Expand sidebar to switch device"
+      :title="t('device.expandToSwitch', { name: localizedDeviceName(deviceSelected) })"
+      :aria-label="t('device.expandAria')"
       @click="toggleSidebar(false)"
     >
       <Smartphone :size="15" :stroke-width="1.5" />
@@ -181,13 +216,15 @@ watch(
 
   <div v-else class="shrink-0 px-2.5 pt-3">
     <div class="mb-1.5 flex items-center justify-between">
-      <p class="text-[10px] font-medium tracking-[0.08em] text-text-muted uppercase">Device</p>
+      <p class="text-[10px] font-medium tracking-[0.08em] text-text-muted uppercase">
+        {{ t("device.heading") }}
+      </p>
       <button
         type="button"
         class="flex h-6 w-6 items-center justify-center rounded text-text-muted transition-colors duration-150 hover:bg-surface hover:text-text disabled:text-text-disabled"
         :disabled="deviceBusy"
-        title="Refresh devices and server state"
-        aria-label="Refresh devices"
+        :title="t('device.refreshTitle')"
+        :aria-label="t('device.refreshAria')"
         @click="refresh()"
       >
         <Loader2 v-if="deviceBusy" :size="13" :stroke-width="1.5" class="animate-spin" />
@@ -200,7 +237,7 @@ watch(
         type="button"
         class="flex w-full items-center gap-2 rounded-md border border-border bg-surface px-2 py-1.5 text-left transition-colors duration-150 hover:bg-surface-hover"
         :aria-expanded="pickerOpen"
-        aria-label="Choose device"
+        :aria-label="t('device.chooseAria')"
         @click="pickerOpen = !pickerOpen"
       >
         <component
@@ -218,10 +255,10 @@ watch(
         />
         <span class="min-w-0 flex-1">
           <span class="block truncate text-[12px] leading-tight">
-            {{ deviceDisplayName(deviceSelected) }}
+            {{ localizedDeviceName(deviceSelected) }}
           </span>
           <span class="block truncate font-mono text-[10px] leading-tight text-text-muted">
-            {{ deviceSubtitle(deviceSelected) }}
+            {{ localizedDeviceSubtitle(deviceSelected) }}
           </span>
         </span>
         <ChevronDown
@@ -239,7 +276,7 @@ watch(
         class="absolute inset-x-0 top-full z-20 mt-1 overflow-hidden rounded-md border border-border bg-surface-raised"
       >
         <p v-if="deviceListState.length === 0" class="px-2.5 py-2 text-[11.5px] text-text-muted">
-          No device attached. Connect over USB or Wi-Fi, then refresh.
+          {{ t("device.empty") }}
         </p>
         <div class="max-h-56 overflow-y-auto">
           <button
@@ -258,9 +295,9 @@ watch(
               :class="device.isAuthorized ? 'text-success' : 'text-warning'"
             />
             <span class="min-w-0 flex-1">
-              <span class="block truncate text-[12px]">{{ deviceDisplayName(device) }}</span>
+              <span class="block truncate text-[12px]">{{ localizedDeviceName(device) }}</span>
               <span class="block truncate font-mono text-[10px] text-text-muted">
-                {{ deviceSubtitle(device) }}
+                {{ localizedDeviceSubtitle(device) }}
               </span>
             </span>
           </button>
@@ -273,7 +310,7 @@ watch(
         type="button"
         class="rounded border border-border px-1.5 py-0.5 font-mono text-[10px] transition-colors duration-150 hover:bg-surface"
         :class="CAPSULE_TEXT[root.tone]"
-        title="Root state from the last pre-flight report — open pre-flight"
+        :title="t('device.rootTitle')"
         @click="openPreflight()"
       >
         {{ root.label }}
@@ -282,7 +319,7 @@ watch(
         type="button"
         class="rounded border border-border px-1.5 py-0.5 font-mono text-[10px] transition-colors duration-150 hover:bg-surface"
         :class="CAPSULE_TEXT[abi.tone]"
-        title="Device ABI from the last pre-flight report — open pre-flight"
+        :title="t('device.abiTitle')"
         @click="openPreflight()"
       >
         {{ abi.label }}
@@ -290,7 +327,7 @@ watch(
       <span
         class="inline-flex items-center gap-1 rounded border border-border px-1.5 py-0.5 font-mono text-[10px]"
         :class="CAPSULE_TEXT[server.tone]"
-        :title="deviceServer?.error ?? 'frida-server state on the selected device'"
+        :title="deviceServer?.error ?? t('device.serverTitle')"
       >
         <Server :size="10" :stroke-width="1.5" />
         {{ server.label }}
@@ -302,31 +339,31 @@ watch(
         type="button"
         class="flex flex-1 items-center justify-center gap-1 rounded border border-border px-1 py-1 text-[10.5px] transition-colors duration-150 hover:bg-surface hover:text-text disabled:text-text-disabled"
         :disabled="!hasDevice || deviceBusy"
-        title="Start frida-server with the binary already on the device"
+        :title="t('device.serverStartTitle')"
         @click="start(false)"
       >
         <Play :size="11" :stroke-width="1.5" />
-        Start
+        {{ t("device.serverStart") }}
       </button>
       <button
         type="button"
         class="flex flex-1 items-center justify-center gap-1 rounded border border-border px-1 py-1 text-[10.5px] transition-colors duration-150 hover:bg-surface hover:text-text disabled:text-text-disabled"
         :disabled="!hasDevice || deviceBusy"
-        title="Force-restart frida-server"
+        :title="t('device.serverRestartTitle')"
         @click="start(true)"
       >
         <RotateCw :size="11" :stroke-width="1.5" />
-        Restart
+        {{ t("device.serverRestart") }}
       </button>
       <button
         type="button"
         class="flex flex-1 items-center justify-center gap-1 rounded border border-border px-1 py-1 text-[10.5px] text-text-muted transition-colors duration-150 hover:bg-destructive-surface hover:text-destructive disabled:text-text-disabled"
         :disabled="!canStop"
-        title="Stop every frida-server process on the device"
+        :title="t('device.serverStopTitle')"
         @click="stop()"
       >
         <Square :size="11" :stroke-width="1.5" />
-        Stop
+        {{ t("device.serverStop") }}
       </button>
     </div>
 
@@ -334,7 +371,12 @@ watch(
       v-if="deviceServerRunning && deviceServer !== null && !deviceServer.versionMatch"
       class="mt-1.5 rounded border border-border bg-warning-surface px-1.5 py-1 font-mono text-[10px] text-warning"
     >
-      server {{ deviceServer.serverVersion ?? "?" }} ≠ cli {{ deviceServer.cliVersion ?? "?" }}
+      {{
+        t("device.versionMismatch", {
+          server: deviceServer.serverVersion ?? "?",
+          cli: deviceServer.cliVersion ?? "?"
+        })
+      }}
     </p>
 
     <p

@@ -14,6 +14,7 @@
 import { computed, onMounted, ref } from "vue";
 import { Check, FolderOpen, Loader2, Play, RefreshCw, Search, Trash2 } from "@lucide/vue";
 import { filterProfiles } from "../../domain/profile-filter";
+import { t } from "../../stores/locale";
 import {
   applyProfile,
   deleteRunProfile,
@@ -76,18 +77,24 @@ onMounted(() => {
         type="button"
         class="flex min-w-0 flex-1 items-center gap-1.5 rounded border border-border px-1.5 py-1 text-[10.5px] text-text-muted transition-colors duration-150 hover:bg-surface hover:text-text disabled:text-text-disabled"
         :disabled="lastRun === null || profileBusy"
-        :title="lastRun === null ? 'No profile has run yet' : `Run ${lastRun.name}`"
+        :title="
+          lastRun === null
+            ? t('profiles.runLastEmptyTitle')
+            : t('profiles.runTitle', { name: lastRun.name })
+        "
         @click="runLastProfile()"
       >
         <Loader2 v-if="profileBusy" :size="11" :stroke-width="1.5" class="animate-spin" />
         <Play v-else :size="11" :stroke-width="1.5" />
-        <span class="truncate">Run last{{ lastRun === null ? "" : ` · ${lastRun.name}` }}</span>
+        <span class="truncate">
+          {{ t("header.runLast") }}{{ lastRun === null ? "" : ` · ${lastRun.name}` }}
+        </span>
       </button>
       <button
         type="button"
         class="flex h-6 w-6 shrink-0 items-center justify-center rounded text-text-muted transition-colors duration-150 hover:bg-surface hover:text-text"
-        title="Refresh profiles"
-        aria-label="Refresh profiles"
+        :title="t('profiles.refreshTitle')"
+        :aria-label="t('profiles.refreshTitle')"
         @click="load()"
       >
         <RefreshCw :size="12" :stroke-width="1.5" />
@@ -102,8 +109,8 @@ onMounted(() => {
       <input
         v-model="query"
         type="search"
-        placeholder="Filter profiles"
-        aria-label="Filter profiles"
+        :placeholder="t('profiles.filterPlaceholder')"
+        :aria-label="t('profiles.filterPlaceholder')"
         class="w-full min-w-0 bg-surface font-mono text-[11px] text-text outline-none placeholder:text-text-muted"
       />
       <span class="shrink-0 font-mono text-[10px] text-text-muted">{{ rows.length }}</span>
@@ -117,11 +124,11 @@ onMounted(() => {
     </p>
 
     <p v-if="nothingSaved" class="px-1 py-2 text-[11.5px] text-text-muted">
-      No saved profiles yet. Configure a target, then save the workbench as a profile.
+      {{ t("profiles.empty") }}
     </p>
 
     <p v-else-if="rows.length === 0" class="px-1 py-2 text-[11.5px] text-text-muted">
-      No profile matches this filter.
+      {{ t("profiles.emptyFiltered") }}
     </p>
 
     <ul v-else class="space-y-0.5">
@@ -134,8 +141,8 @@ onMounted(() => {
         <span
           v-if="profile.id === activeId"
           class="flex shrink-0 text-accent"
-          title="Loaded into the workbench"
-          aria-label="Loaded profile"
+          :title="t('profiles.loadedTitle')"
+          :aria-label="t('profiles.loadedAria')"
         >
           <Check :size="11" :stroke-width="1.5" />
         </span>
@@ -149,16 +156,16 @@ onMounted(() => {
         >
           <span class="block truncate text-[12px]">{{ profile.name }}</span>
           <span class="block truncate font-mono text-[10px] text-text-muted">
-            {{ profile.mode }} · {{ profile.target || "no target" }}
-            <template v-if="profile.id === lastRun?.id"> · last run</template>
+            {{ profile.mode }} · {{ profile.target || t("profiles.noTarget") }}
+            <template v-if="profile.id === lastRun?.id">{{ t("profiles.lastRunSuffix") }}</template>
           </span>
         </button>
 
         <button
           type="button"
           class="flex h-6 w-6 shrink-0 items-center justify-center rounded text-text-muted opacity-0 transition-opacity duration-150 group-hover:opacity-100 hover:bg-surface-raised hover:text-text focus-visible:opacity-100"
-          title="Load this profile"
-          aria-label="Load profile"
+          :title="t('profiles.loadTitle')"
+          :aria-label="t('profiles.loadAria')"
           @click="open(profile)"
         >
           <FolderOpen :size="12" :stroke-width="1.5" />
@@ -166,8 +173,8 @@ onMounted(() => {
         <button
           type="button"
           class="flex h-6 w-6 shrink-0 items-center justify-center rounded text-text-muted opacity-0 transition-opacity duration-150 group-hover:opacity-100 hover:bg-surface-raised hover:text-accent focus-visible:opacity-100"
-          title="Run this profile now"
-          aria-label="Run profile"
+          :title="t('profiles.runNowTitle')"
+          :aria-label="t('profiles.runNowAria')"
           @click="repeat(profile)"
         >
           <Play :size="12" :stroke-width="1.5" />
@@ -175,8 +182,8 @@ onMounted(() => {
         <button
           type="button"
           class="flex h-6 w-6 shrink-0 items-center justify-center rounded text-text-muted opacity-0 transition-opacity duration-150 group-hover:opacity-100 hover:bg-destructive-surface hover:text-destructive focus-visible:opacity-100"
-          title="Delete this profile"
-          aria-label="Delete profile"
+          :title="t('profiles.deleteTitle')"
+          :aria-label="t('profiles.deleteAria')"
           @click="remove(profile)"
         >
           <Trash2 :size="12" :stroke-width="1.5" />

@@ -26,6 +26,7 @@ import {
 } from "../../domain/script-catalog";
 import { openCodeShare } from "../../stores/codeshare";
 import { editorScriptId } from "../../stores/editor";
+import { t } from "../../stores/locale";
 import {
   loadHubTemplates,
   openHubTemplate,
@@ -41,9 +42,9 @@ import ScriptMetaDialog from "./ScriptMetaDialog.vue";
 
 type PanelTab = "local" | "hub";
 
-const TABS: readonly { id: PanelTab; label: string }[] = [
-  { id: "local", label: "Local" },
-  { id: "hub", label: "Hub" }
+const TABS: readonly { id: PanelTab; labelKey: "scripts.tab.local" | "scripts.tab.hub" }[] = [
+  { id: "local", labelKey: "scripts.tab.local" },
+  { id: "hub", labelKey: "scripts.tab.hub" }
 ];
 
 const tab = ref<PanelTab>("local");
@@ -65,15 +66,15 @@ const templates = computed(() => filterTemplates(scriptHubState.value, query.val
 const groups = computed(() => groupTemplatesByCategory(templates.value));
 const hubEmpty = computed(() =>
   scriptHubState.value.length > 0
-    ? "No template matches this filter."
+    ? t("scripts.hubEmptyFiltered")
     : scriptError.value === null
-      ? "Loading the hub catalog…"
-      : "The hub catalog could not be read — reload it."
+      ? t("scripts.hubLoading")
+      : t("scripts.hubLoadError")
 );
 const localEmpty = computed(() =>
   scriptListState.value.length === 0
-    ? "No local scripts yet. Save the editor document to keep it here."
-    : "No script matches this filter."
+    ? t("scripts.localEmpty")
+    : t("scripts.localEmptyFiltered")
 );
 
 function selectTab(next: PanelTab): void {
@@ -123,15 +124,15 @@ onMounted(() => void refreshScripts());
           :aria-selected="tab === entry.id"
           @click="selectTab(entry.id)"
         >
-          {{ entry.label }}
+          {{ t(entry.labelKey) }}
         </button>
       </div>
       <button
         type="button"
         class="flex h-6 w-6 items-center justify-center rounded text-text-muted transition-colors duration-150 hover:bg-surface hover:text-text disabled:text-text-disabled"
         :disabled="scriptBusy"
-        :title="tab === 'local' ? 'Refresh local scripts' : 'Reload the hub catalog'"
-        :aria-label="tab === 'local' ? 'Refresh local scripts' : 'Reload the hub catalog'"
+        :title="tab === 'local' ? t('scripts.refreshLocal') : t('scripts.reloadHub')"
+        :aria-label="tab === 'local' ? t('scripts.refreshLocal') : t('scripts.reloadHub')"
         @click="reload()"
       >
         <Loader2 v-if="scriptBusy" :size="12" :stroke-width="1.5" class="animate-spin" />
@@ -144,8 +145,8 @@ onMounted(() => void refreshScripts());
       <input
         v-model="query"
         type="search"
-        :placeholder="tab === 'local' ? 'Filter scripts' : 'Filter templates'"
-        :aria-label="tab === 'local' ? 'Filter local scripts' : 'Filter hub templates'"
+        :placeholder="tab === 'local' ? t('scripts.filterLocal') : t('scripts.filterHub')"
+        :aria-label="tab === 'local' ? t('scripts.filterLocalAria') : t('scripts.filterHubAria')"
         class="w-full min-w-0 bg-surface font-mono text-[11px] text-text outline-none placeholder:text-text-muted"
       />
       <span class="shrink-0 font-mono text-[10px] text-text-muted">
@@ -186,7 +187,7 @@ onMounted(() => void refreshScripts());
             <button
               type="button"
               class="w-full rounded px-1 py-1 text-left transition-colors duration-150 hover:bg-surface"
-              :title="`Load ${template.name} into the editor`"
+              :title="t('scripts.loadTemplateTitle', { name: template.name })"
               @click="openHubTemplate(template.id)"
             >
               <span class="flex items-baseline gap-1.5">
@@ -195,7 +196,7 @@ onMounted(() => void refreshScripts());
                   v-if="template.parameterCount > 0"
                   class="shrink-0 font-mono text-[9.5px] text-text-muted"
                 >
-                  {{ template.parameterCount }} in
+                  {{ t("scripts.paramCount", { count: template.parameterCount }) }}
                 </span>
               </span>
               <span class="mt-0.5 block line-clamp-2 text-[10.5px] leading-snug text-text-muted">
@@ -213,11 +214,11 @@ onMounted(() => void refreshScripts());
     <button
       type="button"
       class="mt-1 flex w-full items-center justify-center gap-1.5 rounded border border-border px-1.5 py-1 text-[10.5px] text-text-muted transition-colors duration-150 hover:bg-surface hover:text-text"
-      title="Browse CodeShare, read the source, then trust it by SHA-256 fingerprint"
+      :title="t('scripts.codeshareTitle')"
       @click="openCodeShare()"
     >
       <Globe :size="11" :stroke-width="1.5" />
-      CodeShare — browse &amp; review
+      {{ t("scripts.codeshareButton") }}
     </button>
 
     <ScriptMetaDialog :open="metaOpen" :script="metaTarget" @close="metaOpen = false" />

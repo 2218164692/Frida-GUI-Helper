@@ -1,7 +1,8 @@
 <script setup lang="ts">
 /**
- * Settings dialog: four tabs over the two halves of configuration that are not
- * about the script — the shell's own preferences, and the toolchain.
+ * Settings dialog: five tabs over the configuration that is not about the script
+ * — the shell's own preferences, the toolchain, the server cache, the built-in MCP
+ * endpoint, and diagnostics.
  *
  * The tabs are a catalog (`domain/settings-tabs.ts`) and the selection is window
  * state in the workbench store, so a recovery action can open the dialog on the
@@ -24,9 +25,11 @@ import { computed, watch, type Component } from "vue";
 import {
   Download,
   FileArchive,
+  Globe,
   Loader2,
   Monitor,
   Moon,
+  Plug,
   ScrollText,
   Settings,
   ShieldCheck,
@@ -44,6 +47,7 @@ import {
   exportBundle,
   setBundleDestination
 } from "../../stores/diagnostics";
+import { localeMode, setLocale, t, type LocaleMode, type MessageKey } from "../../stores/locale";
 import { preflightAutoBeforeInject } from "../../stores/preflight";
 import { themeMode } from "../../stores/theme";
 import { setAutoPreflight, setThemeMode } from "../../stores/workspace";
@@ -54,6 +58,7 @@ import {
 } from "../../stores/workbench";
 import type { Theme } from "../../ipc/types";
 import ModalSurface from "../common/ModalSurface.vue";
+import McpSettingsPanel from "./McpSettingsPanel.vue";
 import ServerFetchPanel from "./ServerFetchPanel.vue";
 import ToolchainSettingsPanel from "./ToolchainSettingsPanel.vue";
 
@@ -63,21 +68,50 @@ const emit = defineEmits<{ close: [] }>();
 
 interface ThemeChoice {
   id: Theme;
-  label: string;
+  labelKey: MessageKey;
   icon: Component;
 }
 
 const THEMES: readonly ThemeChoice[] = [
-  { id: "dark", label: "Dark", icon: Moon },
-  { id: "light", label: "Light", icon: Sun },
-  { id: "system", label: "System", icon: Monitor }
+  { id: "dark", labelKey: "theme.dark", icon: Moon },
+  { id: "light", labelKey: "theme.light", icon: Sun },
+  { id: "system", labelKey: "theme.system", icon: Monitor }
+];
+
+interface LocaleChoice {
+  id: LocaleMode;
+  labelKey: MessageKey;
+  icon: Component;
+}
+
+const LOCALES: readonly LocaleChoice[] = [
+  { id: "system", labelKey: "locale.system", icon: Monitor },
+  { id: "zh-CN", labelKey: "locale.zh-CN", icon: Globe },
+  { id: "en", labelKey: "locale.en", icon: Globe }
 ];
 
 const TAB_ICONS: Record<SettingsTabId, Component> = {
   general: Settings,
   toolchain: ScrollText,
   server: Download,
+  mcp: Plug,
   diagnostics: FileArchive
+};
+
+const TAB_LABEL_KEYS: Record<SettingsTabId, MessageKey> = {
+  general: "settings.tab.general",
+  toolchain: "settings.tab.toolchain",
+  server: "settings.tab.server",
+  mcp: "settings.tab.mcp",
+  diagnostics: "settings.tab.diagnostics"
+};
+
+const TAB_SUMMARY_KEYS: Record<SettingsTabId, MessageKey> = {
+  general: "settings.tab.general.summary",
+  toolchain: "settings.tab.toolchain.summary",
+  server: "settings.tab.server.summary",
+  mcp: "settings.tab.mcp.summary",
+  diagnostics: "settings.tab.diagnostics.summary"
 };
 
 const tab = computed(() => workbenchSettingsTab.value);
@@ -87,6 +121,7 @@ const outcome = computed(() => bundleOutcome.value);
 const error = computed(() => bundleError.value);
 const autoGate = computed(() => preflightAutoBeforeInject.value);
 const theme = computed(() => themeMode.value);
+const locale = computed(() => localeMode.value);
 const appVersion = computed(() => workbenchHandshake.value?.info.version ?? "2.0");
 const canExport = computed(() => !busy.value && destination.value.trim() !== "");
 
@@ -96,6 +131,10 @@ function close(): void {
 
 function onTheme(id: Theme): void {
   setThemeMode(id);
+}
+
+function onLocale(id: LocaleMode): void {
+  setLocale(id);
 }
 
 function onAutoGate(event: Event): void {
@@ -123,20 +162,20 @@ watch(
 </script>
 
 <template>
-  <ModalSurface :open="open" title="Settings" width-class="max-w-3xl" @close="close">
+  <ModalSurface :open="open" :title="t('settings.title')" width-class="max-w-3xl" @close="close">
     <header class="flex items-center gap-2.5 border-b border-border px-4 py-3">
       <Settings :size="17" :stroke-width="1.5" class="shrink-0 text-accent" />
       <div class="min-w-0 flex-1">
-        <h2 class="text-[13.5px] font-medium">Settings</h2>
+        <h2 class="text-[13.5px] font-medium">{{ t("settings.title") }}</h2>
         <p class="truncate font-mono text-[10.5px] text-text-muted">
-          preferences · toolchain · server cache · diagnostics
+          {{ t("settings.subtitle") }}
         </p>
       </div>
       <button
         type="button"
         class="flex h-7 w-7 items-center justify-center rounded-md text-text-muted transition-colors duration-150 hover:bg-surface hover:text-text"
-        aria-label="Close settings"
-        title="Close"
+        :aria-label="t('settings.closeAria')"
+        :title="t('common.close')"
         @click="close()"
       >
         <X :size="15" :stroke-width="1.5" />
@@ -146,7 +185,7 @@ watch(
     <nav
       class="flex items-center gap-1 border-b border-border px-2 py-1.5"
       role="tablist"
-      aria-label="Settings sections"
+      :aria-label="t('settings.sectionsAria')"
     >
       <button
         v-for="entry in SETTINGS_TABS"
@@ -154,7 +193,7 @@ watch(
         type="button"
         role="tab"
         :aria-selected="entry.id === tab"
-        :title="entry.summary"
+        :title="t(TAB_SUMMARY_KEYS[entry.id])"
         class="flex items-center gap-1.5 rounded-md px-2 py-1 text-[11.5px] transition-colors duration-150"
         :class="
           entry.id === tab
@@ -164,7 +203,7 @@ watch(
         @click="selectSettingsTab(entry.id)"
       >
         <component :is="TAB_ICONS[entry.id]" :size="12" :stroke-width="1.5" />
-        {{ entry.label }}
+        {{ t(TAB_LABEL_KEYS[entry.id]) }}
       </button>
       <span class="ml-auto pr-1 font-mono text-[9.5px] text-text-muted">settings.json</span>
     </nav>
@@ -173,7 +212,32 @@ watch(
       <!-- General -->
       <div v-if="tab === 'general'" class="space-y-4 px-4 py-3">
         <section class="space-y-2">
-          <h3 class="text-[12.5px] font-medium">Theme</h3>
+          <h3 class="text-[12.5px] font-medium">{{ t("settings.language") }}</h3>
+          <div class="flex items-center gap-1.5">
+            <button
+              v-for="choice in LOCALES"
+              :key="choice.id"
+              type="button"
+              class="flex items-center gap-1.5 rounded-md border px-2.5 py-1 text-[11.5px] transition-colors duration-150"
+              :class="
+                choice.id === locale
+                  ? 'border-accent bg-accent-surface text-accent'
+                  : 'border-border text-text-muted hover:bg-surface hover:text-text'
+              "
+              :aria-pressed="choice.id === locale"
+              @click="onLocale(choice.id)"
+            >
+              <component :is="choice.icon" :size="12" :stroke-width="1.5" />
+              {{ t(choice.labelKey) }}
+            </button>
+          </div>
+          <p class="text-[11.5px] leading-relaxed text-text-muted">
+            {{ t("settings.languageHint") }}
+          </p>
+        </section>
+
+        <section class="space-y-2 border-t border-border pt-3">
+          <h3 class="text-[12.5px] font-medium">{{ t("settings.theme") }}</h3>
           <div class="flex items-center gap-1.5">
             <button
               v-for="choice in THEMES"
@@ -189,17 +253,16 @@ watch(
               @click="onTheme(choice.id)"
             >
               <component :is="choice.icon" :size="12" :stroke-width="1.5" />
-              {{ choice.label }}
+              {{ t(choice.labelKey) }}
             </button>
           </div>
           <p class="text-[11.5px] leading-relaxed text-text-muted">
-            Dark is the default. Every surface reads from the same tokens, so the switch
-            repaints without a reload.
+            {{ t("settings.themeHint") }}
           </p>
         </section>
 
         <section class="space-y-2 border-t border-border pt-3">
-          <h3 class="text-[12.5px] font-medium">Injection</h3>
+          <h3 class="text-[12.5px] font-medium">{{ t("settings.injection") }}</h3>
           <label class="flex items-start gap-2 text-[11.5px]">
             <input
               type="checkbox"
@@ -208,45 +271,43 @@ watch(
               @change="onAutoGate"
             />
             <span>
-              Run the seven pre-flight checks before every injection
+              {{ t("settings.autoPreflightLabel") }}
               <span class="block text-text-muted">
-                Off by default, so Inject stays one click. The checks run in the pre-flight
-                dialog either way.
+                {{ t("settings.autoPreflightHint") }}
               </span>
             </span>
           </label>
         </section>
 
         <section class="space-y-1 border-t border-border pt-3">
-          <h3 class="text-[12.5px] font-medium">Storage</h3>
+          <h3 class="text-[12.5px] font-medium">{{ t("settings.storage") }}</h3>
           <p class="text-[11.5px] leading-relaxed text-text-muted">
-            Preferences are written to one file, <code class="font-mono text-[10.5px]">settings.json</code>,
-            through one serialised write. A value the backend refuses is rolled back there and
-            the dialog shows the value that survived.
+            {{ t("settings.storageHintPrefix") }}
+            <code class="font-mono text-[10.5px]">settings.json</code>
+            {{ t("settings.storageHintSuffix") }}
           </p>
         </section>
       </div>
 
       <ToolchainSettingsPanel v-else-if="tab === 'toolchain'" />
       <ServerFetchPanel v-else-if="tab === 'server'" />
+      <McpSettingsPanel v-else-if="tab === 'mcp'" />
 
       <!-- Diagnostics -->
       <div v-else class="space-y-4 px-4 py-3">
         <section class="space-y-2">
           <div class="flex items-center gap-2">
             <ShieldCheck :size="13" :stroke-width="1.5" class="shrink-0 text-success" />
-            <h3 class="text-[12.5px] font-medium">Redacted support bundle</h3>
+            <h3 class="text-[12.5px] font-medium">{{ t("settings.diagnostics.heading") }}</h3>
           </div>
           <p class="text-[11.5px] leading-relaxed text-text-muted">
-            One archive with the application log ring, the toolchain snapshot, the build
-            version, and the device facts this host knows. Serials, usernames, home paths, temp
-            paths, and registered tokens are replaced before anything is written.
+            {{ t("settings.diagnostics.desc") }}
           </p>
         </section>
 
         <label class="flex flex-col gap-1">
           <span class="font-mono text-[9.5px] tracking-[0.08em] text-text-muted uppercase">
-            Destination archive
+            {{ t("settings.diagnostics.destLabel") }}
           </span>
           <input
             :value="destination"
@@ -258,7 +319,7 @@ watch(
             @input="onDestination"
           />
           <span class="font-mono text-[9.5px] text-text-muted">
-            a missing .zip suffix is appended by the backend
+            {{ t("settings.diagnostics.destHint") }}
           </span>
         </label>
 
@@ -269,14 +330,14 @@ watch(
             :disabled="!canExport"
             :title="
               canExport
-                ? 'Write the redacted archive'
-                : 'Choose a destination archive first'
+                ? t('settings.diagnostics.exportReadyTitle')
+                : t('settings.diagnostics.exportBlockedTitle')
             "
             @click="writeBundle()"
           >
             <Loader2 v-if="busy" :size="12" :stroke-width="1.5" class="animate-spin" />
             <FileArchive v-else :size="12" :stroke-width="1.5" />
-            Export bundle
+            {{ t("settings.diagnostics.export") }}
           </button>
           <p class="font-mono text-[10px] text-text-muted">diagnostics_bundle</p>
         </div>
@@ -293,9 +354,9 @@ watch(
           class="rounded-md border border-border bg-surface px-2.5 py-2"
         >
           <div class="flex items-baseline gap-2">
-            <span class="text-[11.5px]">Bundle written</span>
+            <span class="text-[11.5px]">{{ t("settings.diagnostics.written") }}</span>
             <span class="font-mono text-[10.5px] text-success">
-              {{ outcome.redactions }} redaction{{ outcome.redactions === 1 ? "" : "s" }}
+              {{ t("settings.diagnostics.redactions", { count: outcome.redactions }) }}
             </span>
             <span class="ml-auto font-mono text-[10px] text-text-muted">
               {{ formatBytes(outcome.sizeBytes) }}
@@ -311,7 +372,7 @@ watch(
     <footer
       class="flex flex-wrap items-center gap-x-3 gap-y-1 border-t border-border px-4 py-2 font-mono text-[10px] text-text-muted"
     >
-      <span>esc closes · focus stays in this dialog</span>
+      <span>{{ t("settings.footer") }}</span>
       <span class="ml-auto">frida-gui-helper {{ appVersion }}</span>
     </footer>
   </ModalSurface>

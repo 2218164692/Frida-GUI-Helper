@@ -10,6 +10,7 @@
 
 import type { ParameterIssue } from "../../domain/param-form";
 import type { ScriptParameter } from "../../ipc/types";
+import { t } from "../../stores/locale";
 
 const props = defineProps<{
   parameter: ScriptParameter;
@@ -34,7 +35,7 @@ function onInput(event: Event): void {
         {{ props.parameter.label }}
       </label>
       <span v-if="props.parameter.required" class="shrink-0 font-mono text-[9.5px] text-warning">
-        required
+        {{ t("common.required") }}
       </span>
     </div>
 
@@ -75,7 +76,7 @@ function onInput(event: Event): void {
       @change="onInput"
     >
       <option v-if="!props.parameter.required" value="">—</option>
-      <option v-else-if="props.text === ''" value="" disabled>choose…</option>
+      <option v-else-if="props.text === ''" value="" disabled>{{ t("common.choose") }}</option>
       <option v-for="option in props.parameter.options ?? []" :key="option" :value="option">
         {{ option }}
       </option>

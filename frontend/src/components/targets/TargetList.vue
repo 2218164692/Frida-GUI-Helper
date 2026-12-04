@@ -20,14 +20,15 @@ import {
   refreshApps,
   refreshProcesses
 } from "../../stores/device";
+import { t, type MessageKey } from "../../stores/locale";
 import { chooseTarget, runTargetKind, runTargetValue } from "../../stores/run";
 import { recordNote } from "../../stores/workbench";
 
 type TargetTab = "processes" | "apps";
 
-const TABS: readonly { id: TargetTab; label: string }[] = [
-  { id: "processes", label: "Processes" },
-  { id: "apps", label: "Apps" }
+const TABS: readonly { id: TargetTab; labelKey: MessageKey }[] = [
+  { id: "processes", labelKey: "target.tab.processes" },
+  { id: "apps", labelKey: "target.tab.apps" }
 ];
 
 const tab = ref<TargetTab>("processes");
@@ -100,15 +101,15 @@ watch(
           :aria-selected="tab === entry.id"
           @click="selectTab(entry.id)"
         >
-          {{ entry.label }}
+          {{ t(entry.labelKey) }}
         </button>
       </div>
       <button
         type="button"
         class="flex h-6 w-6 items-center justify-center rounded text-text-muted transition-colors duration-150 hover:bg-surface hover:text-text disabled:text-text-disabled"
         :disabled="!hasDevice || deviceBusy"
-        title="Refresh target list"
-        aria-label="Refresh target list"
+        :title="t('target.refreshTitle')"
+        :aria-label="t('target.refreshTitle')"
         @click="load()"
       >
         <Loader2 v-if="deviceBusy" :size="12" :stroke-width="1.5" class="animate-spin" />
@@ -121,8 +122,8 @@ watch(
       <input
         v-model="query"
         type="search"
-        :placeholder="tab === 'processes' ? 'Filter processes' : 'Filter apps'"
-        aria-label="Filter targets"
+        :placeholder="tab === 'processes' ? t('target.filterProcesses') : t('target.filterApps')"
+        :aria-label="t('target.filterAria')"
         class="w-full min-w-0 bg-surface font-mono text-[11px] text-text outline-none placeholder:text-text-muted"
       />
       <span class="shrink-0 font-mono text-[10px] text-text-muted">{{ activeRows.total }}</span>
@@ -138,15 +139,15 @@ watch(
         class="h-3 w-3 accent-accent"
         @change="onIncludeSystem"
       />
-      Include system apps
+      {{ t("target.includeSystem") }}
     </label>
 
     <p v-if="!hasDevice" class="px-1 py-2 text-[11.5px] text-text-muted">
-      Select a device to list its targets.
+      {{ t("target.selectDeviceFirst") }}
     </p>
 
     <p v-else-if="activeRows.rows.length === 0" class="px-1 py-2 text-[11.5px] text-text-muted">
-      {{ query.trim() === "" ? "Nothing loaded yet — refresh." : "No target matches this filter." }}
+      {{ query.trim() === "" ? t("target.emptyUnloaded") : t("target.emptyFiltered") }}
     </p>
 
     <ul v-else class="space-y-0.5">
@@ -160,7 +161,7 @@ watch(
                 ? 'bg-surface-raised'
                 : ''
             "
-            :title="`Attach to pid ${process.pid}`"
+            :title="t('target.attachPidTitle', { pid: process.pid })"
             @click="chooseTarget('pid', processTarget(process.pid))"
           >
             <span class="min-w-0 flex-1 truncate text-[11.5px]">{{ process.name }}</span>
@@ -178,7 +179,7 @@ watch(
                 ? 'bg-surface-raised'
                 : ''
             "
-            :title="`Spawn or attach ${app.package}`"
+            :title="t('target.spawnOrAttachTitle', { pkg: app.package })"
             @click="chooseTarget('package', app.package)"
           >
             <span class="min-w-0 flex-1 truncate text-[11.5px]">{{ app.name }}</span>
@@ -191,7 +192,7 @@ watch(
     </ul>
 
     <p v-if="activeRows.truncated" class="px-1 pt-1 text-[10px] text-text-muted">
-      Showing {{ activeRows.rows.length }} of {{ activeRows.total }} — refine the filter to see the rest.
+      {{ t("target.truncated", { shown: activeRows.rows.length, total: activeRows.total }) }}
     </p>
   </div>
 </template>

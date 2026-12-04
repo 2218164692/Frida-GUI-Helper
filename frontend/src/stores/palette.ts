@@ -28,6 +28,7 @@ import type {
 } from "../domain/command-catalog";
 import { openCodeShare } from "./codeshare";
 import { deviceSelectedSerial } from "./device";
+import { cycleLocale } from "./locale";
 import { runLastProfile } from "./run";
 import { setActiveSession } from "./sessions";
 import {
@@ -59,6 +60,9 @@ function navigate(action: NavigationAction): void {
     case "cycle-theme":
       cycleThemeMode();
       return;
+    case "cycle-locale":
+      cycleLocale();
+      return;
     case "clear-terminal":
       clearWorkbenchLines();
       return;
@@ -82,6 +86,11 @@ function navigate(action: NavigationAction): void {
       return;
     case "open-settings":
       openSettings();
+      return;
+    case "open-mcp-settings":
+      // The panel is where the endpoint is started and the token is shown, so the
+      // row lands on it rather than toggling a listener the user cannot see.
+      openSettings("mcp");
       return;
     case "export-bundle":
       // The destination is a path the user chooses, so the row lands on the

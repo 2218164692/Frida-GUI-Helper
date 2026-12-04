@@ -147,26 +147,34 @@ export async function startServer(options: {
   localPath?: string | null;
   remotePath?: string | null;
   forceRestart?: boolean;
+  silent?: boolean;
 } = {}): Promise<ServerStatus | null> {
   const serial = selectedSerial.value;
   if (serial === null) {
     return null;
   }
 
-  const status = await track(() =>
-    serverStart({
+  pending.value += 1;
+  try {
+    const status = await serverStart({
       serial,
       localPath: options.localPath ?? null,
       remotePath: options.remotePath ?? null,
       forceRestart: options.forceRestart ?? false
-    })
-  );
-
-  if (status !== null && selectedSerial.value === serial) {
-    server.value = status;
+    });
+    lastError.value = null;
+    if (selectedSerial.value === serial) {
+      server.value = status;
+    }
+    return selectedSerial.value === serial ? server.value : null;
+  } catch (error) {
+    if (options.silent !== true) {
+      lastError.value = normalizeError(error);
+    }
+    return null;
+  } finally {
+    pending.value -= 1;
   }
-
-  return server.value;
 }
 
 /** Stops every server process, then re-reads the state rather than guessing it. */

@@ -19,27 +19,33 @@ import {
   refreshApps,
   refreshProcesses
 } from "../../stores/device";
+import { t, type MessageKey } from "../../stores/locale";
 import {
   chooseTarget,
   runTargetKind,
-  runTargetLabel,
   runTargetValue,
   setTargetKind,
   setTargetValue
 } from "../../stores/run";
 
-const KINDS: readonly { id: SessionTargetKind; label: string; placeholder: string }[] = [
-  { id: "pid", label: "Pid", placeholder: "4242" },
-  { id: "package", label: "Package", placeholder: "com.example.target" },
-  { id: "name", label: "Name", placeholder: "com.example.target" }
+const KINDS: readonly { id: SessionTargetKind; labelKey: MessageKey; placeholder: string }[] = [
+  { id: "pid", labelKey: "target.kind.pid", placeholder: "4242" },
+  { id: "package", labelKey: "target.kind.package", placeholder: "com.example.target" },
+  { id: "name", labelKey: "target.kind.name", placeholder: "com.example.target" }
 ];
 
 const open = ref(false);
 const query = ref("");
 
 const kind = computed(() => runTargetKind.value);
+const kindLabel = computed(
+  () => t(KINDS.find((entry) => entry.id === kind.value)?.labelKey ?? "target.kind.package")
+);
+const displayLabel = computed(() =>
+  runTargetValue.value.trim() === "" ? t("target.selectPlaceholder") : runTargetValue.value
+);
 const placeholder = computed(
-  () => KINDS.find((entry) => entry.id === kind.value)?.placeholder ?? "Target"
+  () => KINDS.find((entry) => entry.id === kind.value)?.placeholder ?? "com.example.target"
 );
 
 const appSuggestions = computed(() => filterApps(deviceAppsState.value, query.value).rows.slice(0, 8));
@@ -124,16 +130,16 @@ watch(kind, (next) => {
       type="button"
       class="flex w-full min-w-0 items-center gap-2 rounded-md border border-border bg-surface px-2 py-1.5 text-left text-[12px] transition-colors duration-150 hover:bg-surface-hover"
       :aria-expanded="open"
-      :title="`Target: ${runTargetLabel} (${kind})`"
-      aria-label="Choose injection target"
+      :title="`${displayLabel} (${kindLabel})`"
+      :aria-label="t('target.chooseAria')"
       @click="toggle"
     >
       <Target :size="14" :stroke-width="1.5" class="shrink-0 text-text-muted" />
       <span class="min-w-0 flex-1 truncate" :class="runTargetValue === '' ? 'text-text-muted' : ''">
-        {{ runTargetLabel }}
+        {{ displayLabel }}
       </span>
       <span class="shrink-0 rounded border border-border px-1 font-mono text-[9.5px] uppercase">
-        {{ kind }}
+        {{ kindLabel }}
       </span>
       <ChevronDown
         :size="13"
@@ -163,7 +169,7 @@ watch(kind, (next) => {
           :aria-pressed="kind === entry.id"
           @click="switchKind(entry.id)"
         >
-          {{ entry.label }}
+          {{ t(entry.labelKey) }}
         </button>
       </div>
 
@@ -173,7 +179,7 @@ watch(kind, (next) => {
           :value="runTargetValue"
           type="text"
           :placeholder="placeholder"
-          aria-label="Target value"
+          :aria-label="t('target.valueAria')"
           class="w-full min-w-0 bg-surface font-mono text-[11.5px] text-text outline-none placeholder:text-text-muted"
           @input="onInput"
           @keydown.enter.prevent="commit"
@@ -187,18 +193,18 @@ watch(kind, (next) => {
       </label>
 
       <p v-if="!canPick" class="px-1 py-2 text-[11px] text-text-muted">
-        Select an authorized device to browse targets, or type one above.
+        {{ t("target.pickerUnauthorized") }}
       </p>
 
       <template v-else>
         <p class="mt-1.5 px-1 font-mono text-[9.5px] tracking-[0.08em] text-text-muted uppercase">
-          {{ kind === "package" ? "Installed apps" : "Running processes" }}
+          {{ kind === "package" ? t("target.pickerAppsHeading") : t("target.pickerProcessesHeading") }}
         </p>
         <p v-if="kind === 'package' && appSuggestions.length === 0" class="px-1 py-1.5 text-[11px] text-text-muted">
-          Nothing to suggest — refresh, or type the value above.
+          {{ t("target.pickerEmpty") }}
         </p>
         <p v-else-if="kind !== 'package' && processSuggestions.length === 0" class="px-1 py-1.5 text-[11px] text-text-muted">
-          Nothing to suggest — refresh, or type the value above.
+          {{ t("target.pickerEmpty") }}
         </p>
         <ul v-else class="mt-0.5 max-h-56 overflow-y-auto">
           <template v-if="kind === 'package'">

@@ -123,7 +123,8 @@ const transport = {
   order: [] as string[],
   startFails: false,
   profiles: [] as Profile[],
-  removedProfiles: [] as string[]
+  removedProfiles: [] as string[],
+  serverStatus: SERVER as ServerStatus
 };
 
 mock.module("../ipc/client.ts", {
@@ -204,8 +205,8 @@ mock.module("../ipc/client.ts", {
     ],
     deviceApps: async () => [],
     deviceProcesses: async () => [],
-    serverStatus: async () => SERVER,
-    serverStart: async () => SERVER,
+    serverStatus: async () => transport.serverStatus,
+    serverStart: async () => transport.serverStatus,
     serverStop: async () => ({ wasRunning: true, detail: "" }),
 
     preflightRun: async (request: PreflightRequest) => {
@@ -292,6 +293,7 @@ beforeEach(async () => {
   transport.startFails = false;
   transport.profiles = [];
   transport.removedProfiles = [];
+  transport.serverStatus = SERVER;
 
   // The profile store is a module singleton; emptying it also clears its
   // "last run" pointer, so no test inherits another one's records.
@@ -956,5 +958,54 @@ describe("profiles", () => {
     assert.equal(outcome.status, "unavailable");
     assert.equal(transport.starts.length, 0);
     assert.match(workbench.workbenchLines.value.at(-1)?.message ?? "", /No run profile/);
+  });
+});
+
+describe("frida-server connection guard", () => {
+  it("blocks injection and surfaces an actionable guard when frida-server is stopped", async () => {
+    transport.serverStatus = {
+      state: "stopped",
+      pid: null,
+      path: null,
+      serverVersion: null,
+      cliVersion: "17.2.17",
+      versionMatch: false,
+      error: "frida-server is not running on the device"
+    };
+    await device.refreshServerStatus();
+
+    assert.equal(run.runFridaReady.value, false);
+    const outcome = await run.inject();
+
+    assert.equal(outcome.status, "unavailable");
+    assert.equal(transport.starts.length, 0);
+    assert.equal(run.runGuard.value?.kind, "server-stopped");
+
+    // Once the server is running and matches, the guard clears automatically.
+    transport.serverStatus = SERVER;
+    await device.refreshServerStatus();
+    assert.equal(run.runFridaReady.value, true);
+    assert.equal(run.runGuard.value, null);
+  });
+
+  it("blocks injection when frida-server version mismatches the desktop CLI", async () => {
+    transport.serverStatus = {
+      state: "mismatch",
+      pid: "99",
+      path: "/data/local/tmp/frida-server",
+      serverVersion: "17.16.4",
+      cliVersion: "16.5.5",
+      versionMatch: false,
+      error: "The desktop CLI is 16.5.5 but the device server is 17.16.4"
+    };
+    await device.refreshServerStatus();
+
+    const outcome = await run.inject();
+
+    assert.equal(outcome.status, "unavailable");
+    assert.equal(transport.starts.length, 0);
+    assert.equal(run.runGuard.value?.kind, "server-mismatch");
+    assert.equal(run.runGuard.value?.serverVersion, "17.16.4");
+    assert.equal(run.runGuard.value?.cliVersion, "16.5.5");
   });
 });

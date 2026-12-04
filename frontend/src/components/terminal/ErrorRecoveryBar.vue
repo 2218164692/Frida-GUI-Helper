@@ -15,6 +15,7 @@
 import { computed, ref, watch } from "vue";
 import { CircleAlert, Loader2, X } from "@lucide/vue";
 import type { DiagnosticFinding } from "../../ipc/types";
+import { t } from "../../stores/locale";
 import {
   clearRecoveryOutcome,
   recoveryMessage,
@@ -59,7 +60,7 @@ function dismiss(): void {
     v-if="visible && finding !== null"
     class="flex shrink-0 items-start gap-2 border-t border-border bg-warning-surface px-2 py-1.5"
     aria-live="polite"
-    aria-label="Error recovery"
+    :aria-label="t('recovery.aria')"
   >
     <CircleAlert :size="14" :stroke-width="1.5" class="mt-0.5 shrink-0 text-warning" />
 
@@ -84,7 +85,7 @@ function dismiss(): void {
       type="button"
       class="flex shrink-0 items-center gap-1.5 rounded border border-border bg-surface-raised px-2 py-1 text-[10.5px] text-text transition-colors duration-150 hover:bg-surface-active disabled:text-text-disabled"
       :disabled="pending"
-      :title="finding.recoverable ? finding.action : 'This failure usually needs manual review'"
+      :title="finding.recoverable ? finding.action : t('recovery.manualReview')"
       @click="recover"
     >
       <Loader2 v-if="pending" :size="12" :stroke-width="1.5" class="animate-spin" />
@@ -94,8 +95,8 @@ function dismiss(): void {
     <button
       type="button"
       class="shrink-0 rounded p-0.5 text-text-muted transition-colors duration-150 hover:text-text"
-      aria-label="Dismiss the recovery bar"
-      title="Dismiss"
+      :aria-label="t('recovery.dismissAria')"
+      :title="t('common.dismiss')"
       @click="dismiss"
     >
       <X :size="12" :stroke-width="1.5" />
