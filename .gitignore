@@ -23,6 +23,8 @@ frontend/package.json.md5
 
 # Rust / Tauri build outputs
 src-tauri/target/
+result
+result-*
 src-tauri/gen/
 target/
 *.pdb
