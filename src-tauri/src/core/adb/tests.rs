@@ -1210,6 +1210,49 @@ async fn a_server_binary_discovered_in_a_directory_is_used() {
 }
 
 #[tokio::test]
+async fn server_start_picks_matching_sibling_binary_when_default_path_mismatches() {
+    let harness = Harness::new();
+    let sibling = "/data/local/tmp/frida-server-16";
+    harness
+        .executor()
+        .replies("pidof frida-server", [Reply::silent(), Reply::ok("7777")])
+        .reply("ps -A | grep", Reply::ok(""))
+        .reply(
+            "if [ -f '/data/local/tmp/frida-server' ]; then printf",
+            Reply::ok(DEFAULT_SERVER_PATH),
+        )
+        .reply(
+            "for f in '/data/local/tmp'/frida-server*",
+            Reply::ok(format!(
+                "{DEFAULT_SERVER_PATH}\n{sibling}\n/data/local/tmp/frida-server.log\n"
+            )),
+        )
+        .reply("shell chmod 755", Reply::ok(""))
+        .reply(
+            format!("shell {DEFAULT_SERVER_PATH} --version"),
+            Reply::ok("17.99.0\n"),
+        )
+        .reply(
+            format!("shell {sibling} --version"),
+            Reply::ok(FRIDA_VERSION),
+        )
+        .reply("readlink /proc/7777/exe", Reply::ok(format!("{sibling}\n")))
+        .reply("su -c 'rm -f", Reply::ok(""));
+
+    let status = harness
+        .adb()
+        .server_start(ServerStartRequest::new(SERIAL))
+        .await
+        .expect("matching sibling binary starts cleanly");
+
+    assert_eq!(status.state, ServerState::Running);
+    assert_eq!(status.path.as_deref(), Some(sibling));
+    assert_eq!(status.server_version.as_deref(), Some(FRIDA_VERSION));
+    assert!(status.version_match);
+    assert!(harness.executor().saw(sibling));
+}
+
+#[tokio::test]
 async fn the_version_rule_is_exact_and_shared_with_the_caller() {
     assert!(versions_match("17.16.4", "17.16.4"));
     assert!(versions_match("v17.16.4", "17.16.4"));
@@ -1222,3 +1265,426 @@ const _: fn() = || {
     fn assert_send_sync<T: Send + Sync>() {}
     assert_send_sync::<Adb>();
 };
+
+#[tokio::test]
+async fn a_stopped_device_still_reports_the_server_binary_it_carries() {
+    let harness = Harness::new();
+    harness
+        .executor()
+        .reply("pidof frida-server", Reply::silent())
+        .reply("ps -A | grep", Reply::ok(""))
+        // The device carries a versioned binary, not the default path.
+        .reply(
+            "if [ -f '/data/local/tmp/frida-server' ]; then printf",
+            Reply::fail("not found"),
+        )
+        .reply(
+            "for f in '/data/local/tmp'/frida-server*;",
+            Reply::ok("/data/local/tmp/frida-server-16\n"),
+        )
+        .reply("--version", Reply::ok(FRIDA_VERSION));
+
+    let status = harness
+        .adb()
+        .server_status(SERIAL, None)
+        .await
+        .expect("the status is read");
+
+    assert_eq!(status.state, ServerState::Stopped);
+    assert_eq!(status.pid, None);
+    assert_eq!(
+        status.path.as_deref(),
+        Some("/data/local/tmp/frida-server-16"),
+        "a stopped server must still say which binary the device has"
+    );
+    assert_eq!(
+        status.server_version, None,
+        "nothing runs, so nothing answered"
+    );
+}
+
+#[tokio::test]
+async fn a_start_without_a_remote_path_does_not_pin_the_default_one() {
+    let harness = Harness::new();
+    harness
+        .executor()
+        .replies("pidof frida-server", [Reply::silent(), Reply::ok("900")])
+        .reply("ps -A | grep", Reply::ok(""))
+        // The default path is absent; only the versioned sibling exists.
+        .reply(
+            "if [ -f '/data/local/tmp/frida-server' ]; then printf",
+            Reply::fail("absent"),
+        )
+        .reply(
+            "for f in '/data/local/tmp'/frida-server*;",
+            Reply::ok("/data/local/tmp/frida-server-17\n"),
+        )
+        .reply(
+            "if [ -f '/data/local/tmp/frida-server-17' ]; then printf",
+            Reply::ok("/data/local/tmp/frida-server-17"),
+        )
+        .reply("shell chmod 755", Reply::ok(""))
+        .reply("--version", Reply::ok(FRIDA_VERSION))
+        .reply("su -c 'rm -f", Reply::ok(""));
+
+    let status = harness
+        .adb()
+        .server_start(ServerStartRequest::new(SERIAL).with_expected_version(FRIDA_VERSION))
+        .await
+        .expect("the versioned on-device binary is reused");
+
+    assert_eq!(status.state, ServerState::Running);
+    assert!(status.version_match);
+    let calls = harness.executor().calls();
+    assert!(
+        calls
+            .iter()
+            .any(|call| call.contains("/data/local/tmp/frida-server-17 --version")),
+        "the versioned sibling must be verified: {calls:?}"
+    );
+    assert!(
+        !calls.iter().any(|call| call.contains("push")),
+        "no push is needed when the device already carries a matching binary"
+    );
+}
+
+#[tokio::test]
+async fn a_start_that_names_a_remote_path_still_honours_it() {
+    let harness = Harness::new();
+    let local = local_artifact(&harness);
+    harness
+        .executor()
+        .replies("pidof frida-server", [Reply::silent(), Reply::ok("901")])
+        .reply("ps -A | grep", Reply::ok(""))
+        .reply(
+            "if [ -d '/data/local/tmp/custom-server' ]; then printf",
+            Reply::ok("missing"),
+        )
+        .reply("push", Reply::ok("1 file pushed"))
+        .reply("shell chmod 755", Reply::ok(""))
+        .reply("--version", Reply::ok(FRIDA_VERSION))
+        .reply("su -c 'rm -f", Reply::ok(""));
+
+    harness
+        .adb()
+        .server_start(
+            ServerStartRequest::new(SERIAL)
+                .with_local_path(&local)
+                .with_remote_path("/data/local/tmp/custom-server"),
+        )
+        .await
+        .expect("the named path is used");
+
+    let calls = harness.executor().calls();
+    assert!(
+        calls
+            .iter()
+            .any(|call| call.contains("push") && call.contains("/data/local/tmp/custom-server")),
+        "an explicit remote path is a pin, not a hint: {calls:?}"
+    );
+}
+
+#[test]
+fn a_package_name_is_accepted_only_in_android_grammar() {
+    for valid in [
+        "com.example.app",
+        "a.b",
+        "com.example.app_2",
+        "com.example.a1.b2",
+        "Com.Example.App",
+    ] {
+        assert!(
+            super::is_safe_package_name(valid),
+            "{valid} must be accepted"
+        );
+    }
+
+    for invalid in [
+        "",
+        "   ",
+        "com",
+        ".com.example",
+        "com..example",
+        "com.example.",
+        "1com.example",
+        "com.example; reboot",
+        "com/example",
+        "com.example/../../data",
+        "$(id)",
+        "com.例子.app",
+        "com.example app",
+    ] {
+        assert!(
+            !super::is_safe_package_name(invalid),
+            "{invalid:?} must be refused"
+        );
+    }
+}
+
+#[test]
+fn a_packer_is_detected_from_its_library_name() {
+    let entries = vec![
+        "lib/arm64-v8a/libjiagu.so".to_owned(),
+        "classes.dex".to_owned(),
+        "assets/ijiami.dat".to_owned(),
+    ];
+
+    let detected = super::detect_protections_from_entries(&entries);
+
+    assert_eq!(detected.len(), 2, "{detected:?}");
+    assert_eq!(detected[0].vendor, "360 Jiagu");
+    assert_eq!(detected[0].category, "packer");
+    assert_eq!(detected[0].risk_level, "high");
+    assert_eq!(detected[0].indicators, ["lib/arm64-v8a/libjiagu.so"]);
+    assert!(!detected[0].hook_advice.is_empty());
+    assert_eq!(detected[1].vendor, "iJiami");
+}
+
+#[test]
+fn every_known_packer_and_anti_debug_library_is_recognised() {
+    let cases = [
+        ("libshella-1.0.so", "Tencent Legu"),
+        ("libshellx.so", "Tencent Legu"),
+        ("mix.dex", "Tencent Legu"),
+        ("libsecexe.so", "Bangcle SecShell"),
+        ("libDexHelper.so", "Bangcle SecShell"),
+        ("secData0.jar", "Bangcle SecShell"),
+        ("libexecmain.so", "iJiami"),
+        ("libbaiduprotect.so", "Baidu Protect"),
+        ("libnesec.so", "NetEase Yidun"),
+        ("libx3g.so", "Dingxiang Naga"),
+        ("libddog.so", "Dingxiang Naga"),
+        ("libkwscmm.so", "KiwiSec PayEgis"),
+        ("libegis.so", "KiwiSec PayEgis"),
+        ("/data/data/com.example.app/.jiagu", "360 Jiagu"),
+    ];
+
+    for (entry, vendor) in cases {
+        let detected = super::detect_protections_from_entries(&[entry.to_owned()]);
+
+        assert_eq!(detected.len(), 1, "{entry} must match exactly one product");
+        assert_eq!(detected[0].vendor, vendor, "{entry}");
+        assert!(
+            !detected[0].indicators.is_empty(),
+            "{entry} must name its evidence"
+        );
+    }
+}
+
+#[test]
+fn a_clean_apk_detects_nothing() {
+    let entries = vec![
+        "classes.dex".to_owned(),
+        "lib/arm64-v8a/libc++_shared.so".to_owned(),
+        "resources.arsc".to_owned(),
+        String::new(),
+    ];
+
+    assert!(super::detect_protections_from_entries(&entries).is_empty());
+    assert!(super::detect_protections_from_entries(&[]).is_empty());
+}
+
+#[test]
+fn a_detection_quotes_a_bounded_number_of_indicators() {
+    let entries: Vec<String> = (0..50)
+        .map(|index| format!("lib/arm64-v8a/libjiagu_{index}.so"))
+        .collect();
+
+    let detected = super::detect_protections_from_entries(&entries);
+
+    assert_eq!(detected.len(), 1);
+    assert_eq!(
+        detected[0].indicators.len(),
+        super::MAX_INDICATORS,
+        "a hundred matching entries must not become a hundred indicators"
+    );
+}
+
+#[tokio::test]
+async fn the_apk_protection_report_names_the_packers_it_found() {
+    let harness = Harness::new();
+    harness
+        .executor()
+        .reply(
+            "shell pm path",
+            Reply::ok("package:/data/app/~~a==/com.example.app-1==/base.apk\n"),
+        )
+        .reply(
+            "unzip -l '/data/app/~~a==/com.example.app-1==/base.apk'",
+            Reply::ok(
+                "Archive: base.apk\n\
+                 lib/arm64-v8a/libjiagu.so\n\
+                 classes.dex\n",
+            ),
+        )
+        .reply("ls -1R", Reply::fail("denied"));
+
+    let report = harness
+        .adb()
+        .inspect_apk_protections(SERIAL, "com.example.app")
+        .await
+        .expect("the report is produced");
+
+    assert_eq!(report.package, "com.example.app");
+    assert_eq!(
+        report.apk_paths,
+        ["/data/app/~~a==/com.example.app-1==/base.apk"]
+    );
+    assert_eq!(report.protections.len(), 1);
+    assert_eq!(report.protections[0].vendor, "360 Jiagu");
+    assert!(
+        !report.safe_to_hook_app_classes,
+        "a packer hides the app's own classes"
+    );
+    assert!(report.summary.contains("360 Jiagu"), "{}", report.summary);
+}
+
+#[tokio::test]
+async fn an_apk_without_a_packer_is_safe_to_hook() {
+    let harness = Harness::new();
+    harness
+        .executor()
+        .reply(
+            "shell pm path",
+            Reply::ok("package:/data/app/~~b==/com.example.app-2==/base.apk\n"),
+        )
+        .reply(
+            "unzip -l",
+            Reply::ok("classes.dex\nlib/arm64-v8a/libnative.so\n"),
+        )
+        .reply("ls -1R", Reply::fail("not found"));
+
+    let report = harness
+        .adb()
+        .inspect_apk_protections(SERIAL, "com.example.app")
+        .await
+        .expect("the report is produced");
+
+    assert!(report.protections.is_empty());
+    assert!(report.safe_to_hook_app_classes);
+    assert!(
+        report.summary.contains("No known packer"),
+        "{}",
+        report.summary
+    );
+}
+
+#[tokio::test]
+async fn an_unsafe_package_never_reaches_a_device_path() {
+    let harness = Harness::new();
+
+    let error = harness
+        .adb()
+        .inspect_apk_protections(SERIAL, "com.example; reboot")
+        .await
+        .expect_err("the name is not a package");
+
+    assert_eq!(error.code, ErrorCode::ParamsInvalid);
+    assert!(
+        harness.executor().calls().is_empty(),
+        "nothing may be sent for a refused name: {:?}",
+        harness.executor().calls()
+    );
+
+    let blank = harness
+        .adb()
+        .inspect_apk_protections("  ", "com.example.app")
+        .await
+        .expect_err("a serial is required");
+    assert_eq!(blank.code, ErrorCode::DeviceNotFound);
+}
+
+#[tokio::test]
+async fn crash_evidence_collects_every_source_it_can_read() {
+    let harness = Harness::new();
+    harness
+        .executor()
+        .reply(
+            "shell logcat -d -b crash",
+            Reply::ok("FATAL EXCEPTION: main\n  at com.example.app.Main.run(Main.java:7)\n"),
+        )
+        .reply("shell logcat -d -t 120", Reply::ok("DEBUG: signal 11\n"))
+        .reply(
+            "dumpsys dropbox",
+            Reply::ok("data_app_native_crash\nProcess: com.example.app\n"),
+        )
+        // Reads are matched before the listing that names the file: the fake
+        // answers the first rule whose needle appears anywhere in the command.
+        .reply("gzip -dc", Reply::ok("line one\nline two\n"))
+        .reply("head -n 80", Reply::fail("no such file"))
+        .reply("tombstones", Reply::fail("no such directory"))
+        .reply("crashsdk/logs", Reply::ok("latest.log.gz\nolder.log\n"));
+
+    let evidence = harness
+        .adb()
+        .collect_crash_evidence(SERIAL, Some("com.example.app"))
+        .await
+        .expect("collection is best-effort");
+
+    assert_eq!(evidence.serial, SERIAL);
+    assert_eq!(evidence.package.as_deref(), Some("com.example.app"));
+    assert_eq!(
+        evidence.crash_logcat,
+        [
+            "FATAL EXCEPTION: main",
+            "  at com.example.app.Main.run(Main.java:7)"
+        ]
+    );
+    assert_eq!(evidence.runtime_logcat, ["DEBUG: signal 11"]);
+    assert_eq!(evidence.dropbox.len(), 2);
+    assert_eq!(evidence.app_crash_logs.len(), 1);
+    assert_eq!(
+        evidence.app_crash_logs[0].path,
+        "/data/data/com.example.app/crashsdk/logs/latest.log.gz"
+    );
+    assert_eq!(evidence.app_crash_logs[0].lines, ["line one", "line two"]);
+    assert!(!evidence.is_empty());
+    assert!(
+        evidence.summary.starts_with("Collected"),
+        "{}",
+        evidence.summary
+    );
+    assert!(!evidence.collected_at.is_empty());
+}
+
+#[tokio::test]
+async fn crash_evidence_survives_a_device_that_answers_nothing() {
+    let harness = Harness::new();
+
+    let evidence = harness
+        .adb()
+        .collect_crash_evidence(SERIAL, None)
+        .await
+        .expect("an empty collection is not an error");
+
+    assert!(evidence.is_empty());
+    assert!(
+        evidence.summary.contains("No crash evidence"),
+        "{}",
+        evidence.summary
+    );
+    assert!(evidence.app_crash_logs.is_empty());
+}
+
+#[tokio::test]
+async fn crash_evidence_never_names_an_unsafe_app_directory() {
+    let harness = Harness::new();
+    harness.executor().reply("shell", Reply::ok(""));
+
+    let evidence = harness
+        .adb()
+        .collect_crash_evidence(SERIAL, Some("../etc"))
+        .await
+        .expect("the collection skips the app-private source");
+
+    assert!(evidence.app_crash_logs.is_empty());
+    assert!(
+        harness
+            .executor()
+            .calls()
+            .iter()
+            .all(|call| !call.contains("etc")),
+        "an unsafe package must not be interpolated into a path: {:?}",
+        harness.executor().calls()
+    );
+}

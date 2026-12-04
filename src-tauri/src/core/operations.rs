@@ -771,7 +771,12 @@ impl Operations {
         } else {
             format!("{name} {}", args.join(" "))
         };
-        let spec = CommandSpec::new(program, args, CLI_TIMEOUT);
+        // Both Frida CLIs are Python console scripts: without an explicit UTF-8
+        // environment, a Chinese app name fails to print on a Windows cp936
+        // console and the operation reports an empty result instead.
+        let spec = CommandSpec::new(program, args, CLI_TIMEOUT)
+            .with_env("PYTHONIOENCODING", "utf-8")
+            .with_env("PYTHONUTF8", "1");
 
         let output = match self.executor.execute(spec).await {
             Ok(output) => output,

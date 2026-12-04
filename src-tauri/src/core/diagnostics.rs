@@ -42,9 +42,14 @@ pub use redact::{
 };
 
 /// Default number of retained application log lines.
-pub const DEFAULT_MAX_ENTRIES: usize = 2_000;
-/// Default byte budget of the application log.
-pub const DEFAULT_MAX_BYTES: usize = 1_024 * 1_024;
+///
+/// Four thousand, not two: a failed injection mirrors up to fifty session lines
+/// per session into this ring, so a workbench with a dozen sessions would
+/// otherwise evict the application's own history to make room for them.
+pub const DEFAULT_MAX_ENTRIES: usize = 4_000;
+/// Default byte budget of the application log: two mebibytes, matching the line
+/// budget the same way the session ring matches its own.
+pub const DEFAULT_MAX_BYTES: usize = 2 * 1_024 * 1_024;
 
 /// Budgets of the application log.
 ///

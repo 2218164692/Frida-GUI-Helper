@@ -27,9 +27,13 @@ use super::SessionId;
 /// Prefix of the per-process directory that holds this instance's scripts.
 const PROCESS_PREFIX: &str = "process-";
 
-/// Prefix and suffix a file must have before pruning may delete it.
+/// Prefix and suffixes a file must have before pruning may delete it.
+///
+/// The bridge runner and its configuration are materialised beside the hook so a
+/// single cleanup removes a whole session: a `.py` or `.json` left behind is the
+/// same privacy problem as a `.js` left behind.
 const HOOK_PREFIX: &str = "hook-";
-const HOOK_SUFFIX: &str = ".js";
+const HOOK_SUFFIXES: [&str; 3] = [".js", ".py", ".json"];
 
 /// How long an orphaned hook script survives a crashed run.
 pub const STALE_AFTER: Duration = Duration::from_secs(7 * 24 * 60 * 60);
@@ -54,15 +58,26 @@ impl TempScript {
         id: &SessionId,
         source: &str,
     ) -> Result<Self, AppError> {
+        Self::write_as(platform, id, "js", source)
+    }
+
+    /// Writes a file beside the hook, named `<prefix><id>.<suffix>`.
+    ///
+    /// One suffix per role keeps the files distinguishable on disk, and
+    /// `create_new` still refuses a name this process did not choose: two
+    /// sessions never share a file, whatever their ids look like.
+    pub(super) fn write_as(
+        platform: &dyn Platform,
+        id: &SessionId,
+        suffix: &str,
+        source: &str,
+    ) -> Result<Self, AppError> {
         let directory = process_dir(platform)?;
 
         fs::create_dir_all(&directory)
             .map_err(|error| failed("create the script directory", &error))?;
 
-        let path = directory.join(format!(
-            "{HOOK_PREFIX}{}{HOOK_SUFFIX}",
-            file_stem(id.as_str())
-        ));
+        let path = directory.join(format!("{HOOK_PREFIX}{}.{suffix}", file_stem(id.as_str())));
 
         // `create_new` refuses an existing file: a name this process did not
         // choose is never overwritten, whatever left it there.
@@ -194,7 +209,9 @@ fn prune_hooks_in(directory: &Path, cutoff: SystemTime) -> usize {
             continue;
         };
 
-        if !name.starts_with(HOOK_PREFIX) || !name.ends_with(HOOK_SUFFIX) {
+        if !name.starts_with(HOOK_PREFIX)
+            || !HOOK_SUFFIXES.iter().any(|suffix| name.ends_with(suffix))
+        {
             continue;
         }
 

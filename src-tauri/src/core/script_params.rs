@@ -827,6 +827,131 @@ fn find_bytes(haystack: &[u8], from: usize, needle: &[u8]) -> Option<usize> {
         .map(|offset| from + offset)
 }
 
+/// Reads a form's text inputs into typed parameter values.
+///
+/// The webview submits strings, and `@frida-gui` declares types; this is the one
+/// place the two meet. Rules, in the order they apply:
+///
+/// - an undeclared name is [`ErrorCode::ParamsInvalid`], exactly as
+///   [`prepare`] would report it, so a stale form cannot silently inject only
+///   part of what it showed;
+/// - an empty or blank input is **omitted**, which lets the declared default, or
+///   the missing-required error, decide — a cleared text field means "untouched",
+///   and a caller that wants a literal empty string passes it in
+///   [`ParamValues`] directly;
+/// - `number` must parse to a finite JSON number, `boolean` accepts
+///   `true`/`false`/`1`/`0`/`yes`/`no`/`on`/`off`, and `select` must be one of the
+///   declared options.
+///
+/// # Errors
+///
+/// [`ErrorCode::ParamsInvalid`] for an undeclared name or a text that does not fit
+/// its parameter's declared type.
+pub fn coerce_string_values(
+    metadata: &Metadata,
+    raw: &BTreeMap<String, String>,
+) -> Result<ParamValues, AppError> {
+    let declared: BTreeMap<&str, &Parameter> = metadata
+        .parameters
+        .iter()
+        .map(|parameter| (parameter.name.as_str(), parameter))
+        .collect();
+
+    let unknown: Vec<&str> = raw
+        .keys()
+        .map(String::as_str)
+        .filter(|name| !declared.contains_key(name))
+        .collect();
+
+    if !unknown.is_empty() {
+        return Err(params_invalid(format!(
+            "Undeclared script parameters were supplied: {}",
+            unknown.join(", ")
+        )));
+    }
+
+    let mut values = ParamValues::new();
+
+    for (name, text) in raw {
+        let Some(parameter) = declared.get(name.as_str()) else {
+            continue;
+        };
+        let text = text.trim();
+
+        if text.is_empty() {
+            continue;
+        }
+
+        values.insert(name.clone(), coerce_value(parameter, text)?);
+    }
+
+    Ok(values)
+}
+
+/// Converts one non-empty input text onto its parameter's declared type.
+fn coerce_value(parameter: &Parameter, text: &str) -> Result<Value, AppError> {
+    match parameter.kind {
+        ParameterType::String => Ok(Value::from(text)),
+        ParameterType::Select => {
+            if parameter.options.iter().any(|option| option == text) {
+                Ok(Value::from(text))
+            } else {
+                Err(invalid_value(
+                    parameter,
+                    format!("{text:?} is not one of: {}", parameter.options.join(", ")),
+                ))
+            }
+        }
+        ParameterType::Number => {
+            let number: f64 = text
+                .parse()
+                .map_err(|_| invalid_value(parameter, format!("{text:?} is not a number")))?;
+
+            serde_json::Number::from_f64(number)
+                .map(Value::Number)
+                .ok_or_else(|| invalid_value(parameter, format!("{text:?} is not finite")))
+        }
+        ParameterType::Boolean => match text.to_ascii_lowercase().as_str() {
+            "true" | "1" | "yes" | "on" => Ok(Value::Bool(true)),
+            "false" | "0" | "no" | "off" => Ok(Value::Bool(false)),
+            _ => Err(invalid_value(
+                parameter,
+                format!("{text:?} is not true or false"),
+            )),
+        },
+    }
+}
+
+/// The error one uncoercible input produces.
+fn invalid_value(parameter: &Parameter, reason: String) -> AppError {
+    params_invalid(format!(
+        "Invalid value for script parameter {}: {reason}",
+        parameter.name
+    ))
+}
+
+/// Checks `values` against the schema `source` declares, without rendering.
+///
+/// A restart form uses this to report a bad value before the previous session is
+/// torn down: rendering is cheap, but stopping a working injection to discover a
+/// typo is not.
+///
+/// # Errors
+///
+/// Whatever [`parse`] reports, plus [`ErrorCode::ParamsInvalid`] for an unknown
+/// name, a missing required parameter, or a value of the wrong type. A script
+/// without metadata is not an error: it yields `Ok(None)` and ignores `values`,
+/// exactly as [`prepare`] does.
+pub fn validate_values(source: &str, values: &ParamValues) -> Result<Option<Metadata>, AppError> {
+    let Some(metadata) = parse(source)? else {
+        return Ok(None);
+    };
+
+    resolve_values(&metadata, values)?;
+
+    Ok(Some(metadata))
+}
+
 fn script_invalid(message: impl Into<String>) -> AppError {
     AppError::new(ErrorCode::ScriptInvalid, message)
 }
@@ -1324,6 +1449,188 @@ const omitted = {{omitted}};"#;
         assert!(
             package.get("default").is_none(),
             "an omitted default must not serialise as null"
+        );
+    }
+}
+
+#[cfg(test)]
+mod coercion_tests {
+    use super::*;
+
+    /// A schema with one parameter of each type.
+    const FORM: &str = r#"/*
+ * @frida-gui
+ * {
+ *   "parameters": [
+ *     {"name":"pkg","type":"string","required":true},
+ *     {"name":"count","type":"number","default":3},
+ *     {"name":"verbose","type":"boolean","default":false},
+ *     {"name":"module","type":"select","default":"liba.so","options":["liba.so","libb.so"]},
+ *     {"name":"optional","type":"string"}
+ *   ]
+ * }
+ */
+attach({{pkg}});"#;
+
+    fn schema() -> Metadata {
+        parse(FORM)
+            .expect("the schema parses")
+            .expect("it is declared")
+    }
+
+    #[test]
+    fn form_text_is_coerced_onto_the_declared_types() {
+        let raw = BTreeMap::from([
+            ("pkg".to_owned(), " com.example.app ".to_owned()),
+            ("count".to_owned(), " 12 ".to_owned()),
+            ("verbose".to_owned(), "TRUE".to_owned()),
+            ("module".to_owned(), "libb.so".to_owned()),
+        ]);
+
+        let values = coerce_string_values(&schema(), &raw).expect("every input fits");
+
+        assert_eq!(values["pkg"], serde_json::json!("com.example.app"));
+        assert_eq!(
+            values["count"].as_f64(),
+            Some(12.0),
+            "a form number becomes a JSON number"
+        );
+        assert_eq!(values["verbose"], serde_json::json!(true));
+        assert_eq!(values["module"], serde_json::json!("libb.so"));
+        assert_eq!(values.len(), 4, "an unused optional is omitted: {values:?}");
+
+        // The coerced values are exactly what `prepare` accepts.
+        let prepared = prepare(FORM, &values).expect("the coerced values render");
+        assert!(prepared.source.contains("attach(\"com.example.app\");"));
+    }
+
+    #[test]
+    fn every_boolean_spelling_and_number_form_is_accepted() {
+        for (text, expected) in [
+            ("true", true),
+            ("1", true),
+            ("yes", true),
+            ("on", true),
+            ("false", false),
+            ("0", false),
+            ("no", false),
+            ("off", false),
+            ("FALSE", false),
+        ] {
+            let raw = BTreeMap::from([
+                ("pkg".to_owned(), "com.example.app".to_owned()),
+                ("verbose".to_owned(), text.to_owned()),
+            ]);
+            let values = coerce_string_values(&schema(), &raw).expect("a boolean");
+
+            assert_eq!(values["verbose"], serde_json::json!(expected), "{text}");
+        }
+
+        for (text, expected) in [("3", 3.0), ("-2.5", -2.5), ("0", 0.0)] {
+            let raw = BTreeMap::from([
+                ("pkg".to_owned(), "com.example.app".to_owned()),
+                ("count".to_owned(), text.to_owned()),
+            ]);
+            let values = coerce_string_values(&schema(), &raw).expect("a number");
+
+            assert_eq!(values["count"].as_f64(), Some(expected), "{text}");
+        }
+    }
+
+    #[test]
+    fn a_blank_input_is_omitted_so_the_default_or_the_required_error_decides() {
+        let raw = BTreeMap::from([
+            ("pkg".to_owned(), "com.example.app".to_owned()),
+            ("count".to_owned(), "   ".to_owned()),
+            ("optional".to_owned(), String::new()),
+        ]);
+
+        let values = coerce_string_values(&schema(), &raw).expect("blanks are omitted");
+
+        assert_eq!(values.len(), 1, "{values:?}");
+        assert!(values.contains_key("pkg"));
+
+        let prepared = prepare(FORM, &values).expect("the default fills the blank");
+        assert!(prepared.source.contains("const count = 3;") || prepared.source.contains("3"));
+    }
+
+    #[test]
+    fn a_text_that_does_not_fit_its_type_is_params_invalid() {
+        for (name, text) in [
+            ("count", "many"),
+            ("count", "NaN"),
+            ("count", "inf"),
+            ("verbose", "maybe"),
+            ("module", "libc.so"),
+        ] {
+            let raw = BTreeMap::from([
+                ("pkg".to_owned(), "com.example.app".to_owned()),
+                (name.to_owned(), text.to_owned()),
+            ]);
+
+            let error = coerce_string_values(&schema(), &raw)
+                .expect_err("the text does not fit the declared type");
+
+            assert_eq!(error.code, ErrorCode::ParamsInvalid, "{name}={text}");
+            assert!(
+                error.message.contains(name),
+                "the error names the parameter: {}",
+                error.message
+            );
+        }
+    }
+
+    #[test]
+    fn an_undeclared_input_is_refused_rather_than_ignored() {
+        let raw = BTreeMap::from([
+            ("pkg".to_owned(), "com.example.app".to_owned()),
+            ("stale".to_owned(), "1".to_owned()),
+        ]);
+
+        let error = coerce_string_values(&schema(), &raw).expect_err("stale field");
+
+        assert_eq!(error.code, ErrorCode::ParamsInvalid);
+        assert!(error.message.contains("stale"), "{}", error.message);
+    }
+
+    #[test]
+    fn validate_values_accepts_what_prepare_accepts_and_refuses_the_rest() {
+        let values = ParamValues::from([("pkg".to_owned(), serde_json::json!("com.example.app"))]);
+
+        let metadata = validate_values(FORM, &values)
+            .expect("the values are valid")
+            .expect("the schema is declared");
+        assert_eq!(metadata.parameters.len(), 5);
+
+        let missing = validate_values(FORM, &ParamValues::new())
+            .expect_err("a required parameter is missing");
+        assert_eq!(missing.code, ErrorCode::ParamsInvalid);
+
+        let unknown = validate_values(
+            FORM,
+            &ParamValues::from([("nope".to_owned(), serde_json::json!(1))]),
+        )
+        .expect_err("an undeclared name is refused");
+        assert_eq!(unknown.code, ErrorCode::ParamsInvalid);
+
+        let wrong_type = validate_values(
+            FORM,
+            &ParamValues::from([
+                ("pkg".to_owned(), serde_json::json!("com.example.app")),
+                ("count".to_owned(), serde_json::json!("three")),
+            ]),
+        )
+        .expect_err("a string is not a number");
+        assert_eq!(wrong_type.code, ErrorCode::ParamsInvalid);
+    }
+
+    #[test]
+    fn validate_values_ignores_a_legacy_script_without_metadata() {
+        let values = ParamValues::from([("pkg".to_owned(), serde_json::json!("x"))]);
+
+        assert_eq!(
+            validate_values("console.log('legacy');", &values).expect("no schema to check"),
+            None
         );
     }
 }

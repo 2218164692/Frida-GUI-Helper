@@ -25,6 +25,7 @@ use std::path::{Path, PathBuf};
 use std::sync::Arc;
 use std::time::Duration;
 
+use chrono::{SecondsFormat, Utc};
 use serde::Serialize;
 
 use crate::core::toolchain::{Tool, Toolchain};
@@ -45,6 +46,21 @@ pub const DEFAULT_SERVER_PATH: &str = "/data/local/tmp/frida-server";
 
 /// Remote file the launched server writes its output to.
 pub const SERVER_LOG_PATH: &str = "/data/local/tmp/frida-server.log";
+
+/// Lines of the crash buffer one evidence read keeps.
+pub const MAX_CRASH_LOG_LINES: usize = 80;
+
+/// Lines of the runtime crash buffer one evidence read keeps.
+pub const MAX_RUNTIME_LOG_LINES: usize = 120;
+
+/// Lines of the dropbox report one evidence read keeps.
+pub const MAX_DROPBOX_LINES: usize = 60;
+
+/// Lines one app crash log file may contribute.
+pub const MAX_APP_CRASH_LINES: usize = 80;
+
+/// App crash files one evidence read inspects, newest first.
+pub const MAX_APP_CRASH_FILES: usize = 2;
 
 /// Lines of [`SERVER_LOG_PATH`] one read may ask for.
 ///
@@ -287,6 +303,98 @@ pub struct ServerStop {
     pub was_running: bool,
     /// One line describing what happened, safe to log.
     pub detail: String,
+}
+
+/// One crash artifact the device can still hand over after a failure.
+///
+/// Collected after the crash, never before: a native crash leaves the target
+/// process gone, and the only remaining witnesses are the device buffers and the
+/// app's own crash directory.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize)]
+#[serde(rename_all = "camelCase")]
+pub struct CrashEvidence {
+    /// Device the evidence came from.
+    pub serial: String,
+    /// Package the evidence is about, when the caller named one.
+    pub package: Option<String>,
+    /// RFC 3339 timestamp of the collection.
+    pub collected_at: String,
+    /// Lines of `logcat -b crash`, tail first.
+    pub crash_logcat: Vec<String>,
+    /// Lines of the `AndroidRuntime` / `DEBUG` / `libc` runtime buffer.
+    pub runtime_logcat: Vec<String>,
+    /// Lines of the system dropbox crash report, when the device allows it.
+    pub dropbox: Vec<String>,
+    /// Files the app itself wrote under its private directory.
+    pub app_crash_logs: Vec<AppCrashFile>,
+    /// One sentence describing what was found.
+    pub summary: String,
+}
+
+impl CrashEvidence {
+    /// Whether any source produced a line.
+    #[must_use]
+    pub fn is_empty(&self) -> bool {
+        self.crash_logcat.is_empty()
+            && self.runtime_logcat.is_empty()
+            && self.dropbox.is_empty()
+            && self.app_crash_logs.is_empty()
+    }
+}
+
+/// One crash log file read out of an app's private directory.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize)]
+#[serde(rename_all = "camelCase")]
+pub struct AppCrashFile {
+    /// Device path the lines came from.
+    pub path: String,
+    /// The first [`MAX_APP_CRASH_LINES`] lines of the file.
+    pub lines: Vec<String>,
+}
+
+/// One packer or anti-analysis product found in an installed APK.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize)]
+#[serde(rename_all = "camelCase")]
+pub struct DetectedProtection {
+    /// Product name, e.g. `360 Jiagu`.
+    pub vendor: String,
+    /// What it does: `packer`, `dex-protector`, `anti-debug`, or `anti-tamper`.
+    pub category: String,
+    /// The APK entries that matched, in detection order, at most a handful.
+    pub indicators: Vec<String>,
+    /// `low`, `medium`, or `high`: how likely a naive hook fails.
+    pub risk_level: String,
+    /// What actually works against this product.
+    pub hook_advice: String,
+}
+
+/// The packer and anti-debug survey of one installed APK.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize)]
+#[serde(rename_all = "camelCase")]
+pub struct ApkProtectionReport {
+    /// Device the APK was inspected on.
+    pub serial: String,
+    /// Package that was inspected.
+    pub package: String,
+    /// Every APK path `pm path` reported.
+    pub apk_paths: Vec<String>,
+    /// Products the entry list matched.
+    pub protections: Vec<DetectedProtection>,
+    /// Whether hooking the app's own Java classes can work as written.
+    ///
+    /// `false` for a packer: its classes are decrypted at run time, so
+    /// `Java.use("com.example.Secret")` fails until the real loader has run.
+    pub safe_to_hook_app_classes: bool,
+    /// One sentence for the pre-flight advisory.
+    pub summary: String,
+}
+
+impl ApkProtectionReport {
+    /// Whether anything was detected.
+    #[must_use]
+    pub fn is_clean(&self) -> bool {
+        self.protections.is_empty()
+    }
 }
 
 /// Deadlines and settle delays the transport uses.
@@ -723,13 +831,18 @@ impl Adb {
         };
 
         if pids.is_empty() {
+            // Nothing is running, but "which server does this device have?" is
+            // still answerable — and it is the answer the report needs, because a
+            // device carrying `/data/local/tmp/frida-server-16` used to be
+            // described as having no binary at all.
+            status.path = self.stopped_server_path(serial, remote_path).await;
             return Ok(status);
         }
 
         status.state = ServerState::Running;
         status.pid = Some(pids.join(" "));
 
-        let inspected = self.inspect_server(serial, remote_path).await;
+        let inspected = self.inspect_server(serial, remote_path, &pids).await;
         status.path = inspected.path.clone();
 
         match inspected.version {
@@ -785,6 +898,19 @@ impl Adb {
     ) -> Result<ServerStatus, AppError> {
         let serial = require_serial(&request.serial)?.to_owned();
         let remote = parse::normalize_remote_path(request.remote_path.as_deref())?;
+
+        // A default path is a fallback, not a pin. When the caller named neither
+        // a local artifact nor a remote path, the device's own
+        // `frida-server-<version>` must be found even though the default path
+        // does not exist — which is the difference between "restart the server
+        // you already have" and "no server binary was found".
+        let pinned = request.local_path.is_some()
+            || request
+                .remote_path
+                .as_deref()
+                .is_some_and(|path| !path.trim().is_empty());
+        let preferred: Option<&str> = pinned.then_some(remote.as_str());
+
         let expected = match request.expected_version.as_deref() {
             Some(version) if !version.trim().is_empty() => parse::normalize_version(version),
             _ => self.cli_version().unwrap_or_default(),
@@ -795,7 +921,7 @@ impl Adb {
                 // A running process is only trustworthy once its own version has
                 // been read: "something called frida-server is running" is not
                 // the same claim as "the device runs the CLI version".
-                let running = self.server_status(&serial, Some(&remote)).await?;
+                let running = self.server_status(&serial, preferred).await?;
 
                 // The caller's expectation decides, not the CLI: a caller may
                 // pin a version the desktop CLI does not match (an older device
@@ -825,16 +951,21 @@ impl Adb {
             tokio::time::sleep(self.timing.poll_interval).await;
         }
 
-        let installed = match request.local_path.as_deref() {
+        let (installed, version) = match request.local_path.as_deref() {
             Some(local) => {
-                self.push_as(&serial, local, &remote, FRIDA_SERVER_NAME)
+                let target = self
+                    .push_as(&serial, local, &remote, FRIDA_SERVER_NAME)
+                    .await?;
+                self.ensure_executable(&serial, &target).await?;
+                let version = self.verify_server_binary(&serial, &target).await?;
+                (target, version)
+            }
+            None => {
+                self.select_and_verify_on_device_server(&serial, preferred, &expected)
                     .await?
             }
-            None => self.find_server_binary(&serial, Some(&remote)).await?,
         };
 
-        self.ensure_executable(&serial, &installed).await?;
-        let version = self.verify_server_binary(&serial, &installed).await?;
         parse::require_version(&version, &expected, &installed)?;
 
         self.log(
@@ -1003,6 +1134,272 @@ impl Adb {
         .await
     }
 
+    /// Collects the crash artifacts the device still has, best-effort per source.
+    ///
+    /// Nothing here can fail the call: a target that crashed is exactly when a
+    /// buffer, a dropbox entry, or an app crash file may also be missing, and a
+    /// caller that loses the two sources it *could* read because a third was
+    /// denied has lost the diagnosis entirely. An empty
+    /// [`CrashEvidence::is_empty`] result is the honest answer.
+    ///
+    /// # Errors
+    ///
+    /// [`ErrorCode::DeviceNotFound`] for an empty serial, and nothing else.
+    pub async fn collect_crash_evidence(
+        &self,
+        serial: &str,
+        package: Option<&str>,
+    ) -> Result<CrashEvidence, AppError> {
+        let serial = require_serial(serial)?;
+        let package = package
+            .map(str::trim)
+            .filter(|package| !package.is_empty())
+            .map(str::to_owned);
+
+        let crash_logcat = self
+            .logcat_lines(serial, &["-b", "crash", "-t", "80"], MAX_CRASH_LOG_LINES)
+            .await;
+        let runtime_logcat = self
+            .logcat_lines(
+                serial,
+                &["-t", "120", "-s", "AndroidRuntime", "DEBUG", "libc"],
+                MAX_RUNTIME_LOG_LINES,
+            )
+            .await;
+        let dropbox = self.dropbox_crash_lines(serial).await;
+
+        let app_crash_logs = match package.as_deref() {
+            Some(package) if is_safe_package_name(package) => {
+                self.app_crash_logs(serial, package).await
+            }
+            // An unsafe name is never interpolated into a device path: the
+            // allowlist is what keeps a caller's package from naming `..` or a
+            // second shell command.
+            _ => Vec::new(),
+        };
+
+        let evidence = CrashEvidence {
+            serial: serial.to_owned(),
+            package,
+            collected_at: Utc::now().to_rfc3339_opts(SecondsFormat::Secs, true),
+            crash_logcat,
+            runtime_logcat,
+            dropbox,
+            app_crash_logs,
+            summary: String::new(),
+        };
+
+        let summary = summarise_evidence(&evidence);
+
+        Ok(CrashEvidence {
+            summary,
+            ..evidence
+        })
+    }
+
+    /// Inspects an installed APK for known packers and anti-analysis libraries.
+    ///
+    /// Read-only: `pm path`, `unzip -l`, `ls`. The report is advisory, so a
+    /// device that denies a listing produces a clean report rather than an error;
+    /// the only error is a package name that is not a package name.
+    ///
+    /// # Errors
+    ///
+    /// [`ErrorCode::DeviceNotFound`] for an empty serial, and
+    /// [`ErrorCode::ParamsInvalid`] for a name that is not an Android package.
+    pub async fn inspect_apk_protections(
+        &self,
+        serial: &str,
+        package: &str,
+    ) -> Result<ApkProtectionReport, AppError> {
+        let serial = require_serial(serial)?;
+        let package = package.trim();
+
+        if !is_safe_package_name(package) {
+            return Err(AppError::new(
+                ErrorCode::ParamsInvalid,
+                "The package name is not a valid Android package",
+            )
+            .with_detail(format!(
+                "{package:?} is not a dotted identifier, so it is never used in a device path"
+            )));
+        }
+
+        let apk_paths = self.apk_paths(serial, package).await;
+        let entries = self.apk_entries(serial, package, &apk_paths).await;
+        let protections = detect_protections_from_entries(&entries);
+        let safe_to_hook_app_classes = !protections
+            .iter()
+            .any(|protection| matches!(protection.category.as_str(), "packer" | "dex-protector"));
+
+        let report = ApkProtectionReport {
+            serial: serial.to_owned(),
+            package: package.to_owned(),
+            apk_paths,
+            protections,
+            safe_to_hook_app_classes,
+            summary: String::new(),
+        };
+
+        let summary = summarise_protections(&report);
+
+        Ok(ApkProtectionReport { summary, ..report })
+    }
+
+    /// The APK paths `pm path` reports for one package.
+    async fn apk_paths(&self, serial: &str, package: &str) -> Vec<String> {
+        let output = match self
+            .shell_argv(
+                serial,
+                vec!["pm".to_owned(), "path".to_owned(), package.to_owned()],
+                false,
+            )
+            .await
+        {
+            Ok(output) => output,
+            Err(_) => return Vec::new(),
+        };
+
+        output
+            .stdout
+            .lines()
+            .filter_map(|line| line.trim().strip_prefix("package:"))
+            .map(str::trim)
+            .filter(|path| is_safe_apk_path(path))
+            .map(str::to_owned)
+            .collect()
+    }
+
+    /// Every entry name the installed APKs and their native directories expose.
+    async fn apk_entries(&self, serial: &str, package: &str, apk_paths: &[String]) -> Vec<String> {
+        let mut entries: Vec<String> = Vec::new();
+
+        for apk in apk_paths {
+            let quoted = parse::shell_quote(apk);
+            if let Ok(output) = self
+                .shell_command_quiet(serial, &format!("unzip -l {quoted}"))
+                .await
+            {
+                entries.extend(
+                    output
+                        .stdout
+                        .lines()
+                        .map(str::trim)
+                        .filter(|line| !line.is_empty())
+                        .map(str::to_owned),
+                );
+            }
+        }
+
+        for directory in protection_directories(package, apk_paths) {
+            let quoted = parse::shell_quote(&directory);
+            let listing = format!("ls -1R {quoted} 2>/dev/null");
+
+            let output = match self.root_shell(serial, &listing).await {
+                Ok(output) => output,
+                Err(_) => continue,
+            };
+
+            entries.extend(
+                output
+                    .stdout
+                    .lines()
+                    .map(str::trim)
+                    .filter(|line| !line.is_empty())
+                    .map(str::to_owned),
+            );
+        }
+
+        entries
+    }
+
+    /// The tail of one `logcat` buffer, as lines.
+    async fn logcat_lines(&self, serial: &str, args: &[&str], limit: usize) -> Vec<String> {
+        let mut argv: Vec<String> = Vec::with_capacity(args.len() + 2);
+        argv.push("logcat".to_owned());
+        argv.push("-d".to_owned());
+        argv.extend(args.iter().map(|argument| (*argument).to_owned()));
+
+        match self.shell_argv(serial, argv, false).await {
+            Ok(output) => tail_lines(&output.stdout, limit),
+            Err(_) => Vec::new(),
+        }
+    }
+
+    /// The tail of the system dropbox native/app crash report.
+    async fn dropbox_crash_lines(&self, serial: &str) -> Vec<String> {
+        let command = "dumpsys dropbox --print data_app_native_crash data_app_crash";
+
+        match self.root_shell(serial, command).await {
+            Ok(output) => tail_lines(&output.stdout, MAX_DROPBOX_LINES),
+            Err(_) => Vec::new(),
+        }
+    }
+
+    /// The newest crash files an app wrote into its own private directory.
+    async fn app_crash_logs(&self, serial: &str, package: &str) -> Vec<AppCrashFile> {
+        let mut files: Vec<AppCrashFile> = Vec::new();
+
+        for directory in app_crash_directories(package) {
+            if files.len() >= MAX_APP_CRASH_FILES {
+                break;
+            }
+
+            let quoted = parse::shell_quote(&directory);
+            let listing = format!("ls -t {quoted} 2>/dev/null | head -n {MAX_APP_CRASH_FILES}");
+            let Ok(output) = self.root_shell(serial, &listing).await else {
+                continue;
+            };
+
+            for name in output
+                .stdout
+                .lines()
+                .map(str::trim)
+                .filter(|name| !name.is_empty())
+            {
+                if files.len() >= MAX_APP_CRASH_FILES {
+                    break;
+                }
+                if !is_safe_file_name(name) {
+                    continue;
+                }
+
+                let path = format!("{directory}/{name}");
+                let quoted_path = parse::shell_quote(&path);
+                let reader = if name.ends_with(".gz") {
+                    format!("gzip -dc {quoted_path} 2>/dev/null | head -n {MAX_APP_CRASH_LINES}")
+                } else {
+                    format!("head -n {MAX_APP_CRASH_LINES} {quoted_path} 2>/dev/null")
+                };
+
+                let Ok(read) = self.root_shell(serial, &reader).await else {
+                    continue;
+                };
+                let lines = first_lines(&read.stdout, MAX_APP_CRASH_LINES);
+                if lines.is_empty() {
+                    continue;
+                }
+
+                files.push(AppCrashFile { path, lines });
+            }
+        }
+
+        files
+    }
+
+    /// Runs one command through `su -c` and falls back to the plain shell.
+    async fn root_shell(&self, serial: &str, command: &str) -> Result<ShellOutput, AppError> {
+        let root = format!("su -c {}", parse::shell_quote(command));
+
+        if let Ok(output) = self.shell_command_quiet(serial, &root).await {
+            if !output.trimmed().is_empty() || output.exit_code == Some(0) {
+                return Ok(output);
+            }
+        }
+
+        self.shell_command_quiet(serial, command).await
+    }
+
     /// Locates an executable `frida-server` on the device.
     ///
     /// `preferred` is tried first, then [`DEFAULT_SERVER_PATH`]. Each
@@ -1033,6 +1430,190 @@ impl Adb {
             format!("No frida-server binary was found on {serial}"),
         )
         .with_detail(format!("checked {}", candidates.join(", "))))
+    }
+
+    /// Locates an on-device `frida-server` binary whose `--version` matches
+    /// `expected_version` without modifying the device.
+    ///
+    /// Checks the primary candidate first, then scans sibling `frida-server*`
+    /// binaries in the same directory (such as `/data/local/tmp/frida-server-16`)
+    /// so a phone carrying multiple Frida builds still pairs automatically with
+    /// the desktop CLI.
+    pub async fn find_matching_server_binary(
+        &self,
+        serial: &str,
+        preferred: Option<&str>,
+        expected_version: &str,
+    ) -> Option<(String, String)> {
+        let serial = require_serial(serial).ok()?;
+        let expected = parse::normalize_version(expected_version);
+        if expected.is_empty() {
+            return None;
+        }
+
+        let mut checked = Vec::new();
+
+        if let Ok(primary) = self.find_server_binary(serial, preferred).await {
+            if let Ok(version) = self.verify_server_binary(serial, &primary).await {
+                if versions_match(&version, &expected) {
+                    return Some((primary, version));
+                }
+            }
+            checked.push(primary);
+        }
+
+        for candidate in self.list_sibling_servers(serial, preferred).await {
+            if checked.contains(&candidate) {
+                continue;
+            }
+            checked.push(candidate.clone());
+            if let Ok(version) = self.verify_server_binary(serial, &candidate).await {
+                if versions_match(&version, &expected) {
+                    return Some((candidate, version));
+                }
+            }
+        }
+
+        None
+    }
+
+    /// Picks and verifies the best on-device binary to start: primary when it
+    /// matches (or no version is pinned), otherwise any sibling `frida-server*`
+    /// binary matching `expected`.
+    async fn select_and_verify_on_device_server(
+        &self,
+        serial: &str,
+        preferred: Option<&str>,
+        expected: &str,
+    ) -> Result<(String, String), AppError> {
+        let primary = self.find_server_binary(serial, preferred).await;
+
+        let primary_result = match primary {
+            Ok(path) => {
+                self.ensure_executable(serial, &path).await?;
+                let version = self.verify_server_binary(serial, &path).await?;
+                if expected.trim().is_empty() || versions_match(&version, expected) {
+                    return Ok((path, version));
+                }
+                Ok((path, version))
+            }
+            Err(error) => Err(error),
+        };
+
+        if !expected.trim().is_empty() {
+            let skip = primary_result.as_ref().ok().map(|(path, _)| path.as_str());
+            for candidate in self.list_sibling_servers(serial, preferred).await {
+                if skip == Some(candidate.as_str()) {
+                    continue;
+                }
+                if self.ensure_executable(serial, &candidate).await.is_err() {
+                    continue;
+                }
+                if let Ok(version) = self.verify_server_binary(serial, &candidate).await {
+                    if versions_match(&version, expected) {
+                        return Ok((candidate, version));
+                    }
+                }
+            }
+        }
+
+        primary_result
+    }
+
+    /// The on-device binary a stopped device still carries.
+    ///
+    /// The version-matching search runs first, so a phone holding both
+    /// `frida-server-16` and a stale default reports the one that pairs with the
+    /// desktop CLI. It is read-only: no `chmod`, no `--version` write, no launch.
+    async fn stopped_server_path(&self, serial: &str, preferred: Option<&str>) -> Option<String> {
+        if let Some(cli) = self.cli_version() {
+            if let Some((path, _)) = self
+                .find_matching_server_binary(serial, preferred, &cli)
+                .await
+            {
+                return Some(path);
+            }
+        }
+
+        self.find_server_binary(serial, preferred).await.ok()
+    }
+
+    /// Lists sibling `frida-server*` files in the parent directory of
+    /// `preferred` and [`DEFAULT_SERVER_PATH`], skipping non-binary companions.
+    async fn list_sibling_servers(&self, serial: &str, preferred: Option<&str>) -> Vec<String> {
+        let mut dirs = Vec::new();
+        for raw in preferred
+            .into_iter()
+            .chain(std::iter::once(DEFAULT_SERVER_PATH))
+        {
+            let Ok(normalized) = parse::normalize_remote_path(Some(raw)) else {
+                continue;
+            };
+            let dir = if normalized.ends_with('/') {
+                normalized.trim_end_matches('/').to_owned()
+            } else {
+                normalized
+                    .rsplit_once('/')
+                    .map(|(parent, _)| if parent.is_empty() { "/" } else { parent })
+                    .unwrap_or("/data/local/tmp")
+                    .to_owned()
+            };
+            if !dir.is_empty() && !dirs.contains(&dir) {
+                dirs.push(dir);
+            }
+        }
+
+        let mut found = Vec::new();
+        for dir in dirs {
+            let quoted = parse::shell_quote(&dir);
+            let command = format!(
+                "for f in {quoted}/{FRIDA_SERVER_NAME}*; do \
+                 if [ -f \"$f\" ]; then printf '%s\\n' \"$f\"; fi; done"
+            );
+            let Ok(output) = self.shell_command_quiet(serial, &command).await else {
+                continue;
+            };
+            for line in output.stdout.lines() {
+                let candidate = line.trim();
+                if candidate.is_empty()
+                    || !parse::is_safe_remote_path(candidate)
+                    || is_companion_file(candidate)
+                {
+                    continue;
+                }
+                if !found.iter().any(|existing| existing == candidate) {
+                    found.push(candidate.to_owned());
+                }
+            }
+        }
+
+        found
+    }
+
+    /// Resolves the executable backing a running `frida-server` PID when root
+    /// or shell permissions allow reading `/proc/<pid>/exe`.
+    async fn running_server_exe(&self, serial: &str, pid: &str) -> Option<String> {
+        let pid = pid.trim();
+        if pid.is_empty() || !pid.chars().all(|c| c.is_ascii_digit()) {
+            return None;
+        }
+
+        let target = format!("/proc/{pid}/exe");
+        let readlink = format!("readlink {target}");
+        let strategies = [format!("su -c {}", parse::shell_quote(&readlink)), readlink];
+
+        for command in strategies {
+            let Ok(output) = self.shell_command_quiet(serial, &command).await else {
+                continue;
+            };
+            let path = parse::first_non_empty_line(&output.stdout);
+            let cleaned = path.strip_suffix(" (deleted)").unwrap_or(&path).trim();
+            if !cleaned.is_empty() && parse::is_safe_remote_path(cleaned) {
+                return Some(cleaned.to_owned());
+            }
+        }
+
+        None
     }
 
     /// Runs one `adb shell` command, keeping the exit-code detail.
@@ -1232,7 +1813,23 @@ impl Adb {
     }
 
     /// Locates and reads the version of the on-device binary, never changing it.
-    async fn inspect_server(&self, serial: &str, preferred: Option<&str>) -> Inspected {
+    async fn inspect_server(
+        &self,
+        serial: &str,
+        preferred: Option<&str>,
+        pids: &[String],
+    ) -> Inspected {
+        if let Some(pid) = pids.first() {
+            if let Some(exe) = self.running_server_exe(serial, pid).await {
+                if let Ok(version) = self.verify_server_binary(serial, &exe).await {
+                    return Inspected {
+                        path: Some(exe),
+                        version: Some(version),
+                    };
+                }
+            }
+        }
+
         let path = match self.find_server_binary(serial, preferred).await {
             Ok(path) => path,
             Err(_) => {
@@ -1456,8 +2053,332 @@ enum PathKind {
 /// on what "matching" means: identical after trimming whitespace and the
 /// cosmetic leading `v`, and never true when either side is empty.
 #[must_use]
+/// The package names a device path may be built from.
+///
+/// A package name reaches `pm path`, `unzip -l`, and a `/data/data/<pkg>` path, so
+/// it is checked against Android's own grammar — a leading letter, then dotted
+/// identifier segments — before anything is composed. That single allowlist is
+/// what makes `..`, `;`, and a second shell command unrepresentable.
+pub(crate) fn is_safe_package_name(name: &str) -> bool {
+    let name = name.trim();
+
+    if name.is_empty() || name.len() > 255 {
+        return false;
+    }
+
+    let mut segments = name.split('.');
+    let Some(first) = segments.next() else {
+        return false;
+    };
+
+    let mut valid = first
+        .chars()
+        .next()
+        .is_some_and(|character| character.is_ascii_alphabetic())
+        && first
+            .chars()
+            .all(|character| character.is_ascii_alphanumeric() || character == '_');
+
+    let mut rest = 0;
+
+    for segment in segments {
+        rest += 1;
+        valid = valid
+            && !segment.is_empty()
+            && segment
+                .chars()
+                .all(|character| character.is_ascii_alphanumeric() || character == '_');
+    }
+
+    valid && rest >= 1
+}
+
+/// Whether a device path `pm path` reported may be used as an APK path.
+///
+/// Broader than [`parse::is_safe_remote_path`] on purpose: an Android 11+ install
+/// path is `/data/app/~~XyZ==/com.example.app-1==/base.apk`, and `~` and `=` are
+/// ordinary characters there. Neither can end a quoted shell word, and the path
+/// is always quoted, so the rule is "absolute, no whitespace, no quote, no `..`".
+pub(crate) fn is_safe_apk_path(path: &str) -> bool {
+    let path = path.trim();
+
+    path.starts_with('/')
+        && path.len() <= 512
+        && !path.contains("..")
+        && path.chars().all(|character| {
+            character.is_ascii_alphanumeric()
+                || matches!(character, '/' | '.' | '_' | '-' | '~' | '=' | '+')
+        })
+}
+
+/// The file names a device directory listing may name.
+///
+/// A listing result is used to build one more device path, so it is held to the
+/// same rule: no separator, no `..`, nothing a shell would expand.
+fn is_safe_file_name(name: &str) -> bool {
+    !name.is_empty()
+        && name.len() <= 128
+        && name != "."
+        && name != ".."
+        && name.chars().all(|character| {
+            character.is_ascii_alphanumeric() || matches!(character, '_' | '-' | '.')
+        })
+}
+
+/// The directories a packer hides its native libraries in.
+///
+/// `lib` beside every installed APK covers the normal split layout, and
+/// `/data/data/<pkg>/.jiagu` is the directory 360 Jiagu unpacks into.
+fn protection_directories(package: &str, apk_paths: &[String]) -> Vec<String> {
+    let mut directories: Vec<String> = Vec::new();
+
+    for apk in apk_paths {
+        let Some(parent) = apk.rsplit_once('/').map(|(directory, _)| directory) else {
+            continue;
+        };
+        if parent.is_empty() {
+            continue;
+        }
+
+        let directory = format!("{parent}/lib");
+        if !directories.contains(&directory) {
+            directories.push(directory);
+        }
+    }
+
+    let jiagu = format!("/data/data/{package}/.jiagu");
+    if !directories.contains(&jiagu) {
+        directories.push(jiagu);
+    }
+
+    directories
+}
+
+/// The private directories an app writes its own crash logs into.
+fn app_crash_directories(package: &str) -> Vec<String> {
+    vec![
+        format!("/data/data/{package}/crashsdk/logs"),
+        format!("/data/data/{package}/files/tombstones"),
+    ]
+}
+
+/// The last `limit` non-empty lines of `text`.
+fn tail_lines(text: &str, limit: usize) -> Vec<String> {
+    let mut lines: Vec<String> = text
+        .lines()
+        .map(str::trim_end)
+        .filter(|line| !line.trim().is_empty())
+        .map(str::to_owned)
+        .collect();
+
+    if lines.len() > limit {
+        lines.drain(..lines.len() - limit);
+    }
+
+    lines
+}
+
+/// The first `limit` non-empty lines of `text`.
+fn first_lines(text: &str, limit: usize) -> Vec<String> {
+    text.lines()
+        .map(str::trim_end)
+        .filter(|line| !line.trim().is_empty())
+        .take(limit)
+        .map(str::to_owned)
+        .collect()
+}
+
+/// One sentence describing what a crash collection found.
+fn summarise_evidence(evidence: &CrashEvidence) -> String {
+    if evidence.is_empty() {
+        return "No crash evidence was readable on the device".to_owned();
+    }
+
+    let mut parts: Vec<String> = Vec::new();
+    if !evidence.crash_logcat.is_empty() {
+        parts.push(format!("{} crash log line(s)", evidence.crash_logcat.len()));
+    }
+    if !evidence.runtime_logcat.is_empty() {
+        parts.push(format!(
+            "{} runtime log line(s)",
+            evidence.runtime_logcat.len()
+        ));
+    }
+    if !evidence.dropbox.is_empty() {
+        parts.push(format!("{} dropbox line(s)", evidence.dropbox.len()));
+    }
+    if !evidence.app_crash_logs.is_empty() {
+        parts.push(format!(
+            "{} app crash file(s)",
+            evidence.app_crash_logs.len()
+        ));
+    }
+
+    format!("Collected {}", parts.join(", "))
+}
+
+/// One sentence describing what a protection survey found.
+fn summarise_protections(report: &ApkProtectionReport) -> String {
+    if report.protections.is_empty() {
+        return "No known packer or anti-debug library was found in the installed APKs".to_owned();
+    }
+
+    let vendors: Vec<&str> = report
+        .protections
+        .iter()
+        .map(|protection| protection.vendor.as_str())
+        .collect();
+
+    let advice = if report.safe_to_hook_app_classes {
+        "app classes can be hooked as written"
+    } else {
+        "app classes are decrypted at run time, so hook after the class loader has run"
+    };
+
+    format!("Detected {}: {advice}", vendors.join(", "))
+}
+
+/// One packer or anti-analysis product and the entries that identify it.
+struct ProtectionRule {
+    /// Product name.
+    vendor: &'static str,
+    /// What the product does to a script.
+    category: &'static str,
+    /// Lower-cased entry fragments that identify the product.
+    markers: &'static [&'static str],
+    /// How likely a naive hook fails.
+    risk_level: &'static str,
+    /// What actually works against it.
+    hook_advice: &'static str,
+}
+
+/// Every product this build knows, in detection order.
+///
+/// The markers are the library and asset names the products ship, not
+/// heuristics: a `.so` called `libjiagu` is 360 Jiagu, and no ordinary app ships
+/// one by accident.
+const PROTECTION_RULES: &[ProtectionRule] = &[
+    ProtectionRule {
+        vendor: "360 Jiagu",
+        category: "packer",
+        markers: &["libjiagu", ".jiagu"],
+        risk_level: "high",
+        hook_advice: "Attach before the app decrypts, then hook Java.enumerateClassLoaders and the native JNI registration; app classes are not statically visible.",
+    },
+    ProtectionRule {
+        vendor: "Tencent Legu",
+        category: "packer",
+        markers: &["libshella", "libshellx", "libtup.so", "mix.dex"],
+        risk_level: "high",
+        hook_advice: "Hook the shell's Application.attachBaseContext and enumerate the decrypted loader; static Java.use of app classes fails.",
+    },
+    ProtectionRule {
+        vendor: "Bangcle SecShell",
+        category: "packer",
+        markers: &["libsecexe", "libsecmain", "libdexhelper", "secdata0.jar"],
+        risk_level: "high",
+        hook_advice: "Hook libsecexe's dex-load entry point and dump classes after loading; the app's own dex is not on disk.",
+    },
+    ProtectionRule {
+        vendor: "iJiami",
+        category: "packer",
+        markers: &["libexec.so", "libexecmain.so", "ijiami"],
+        risk_level: "high",
+        hook_advice: "Hook the iJiami class loader after attachBaseContext and dump the decrypted dex before hooking app classes.",
+    },
+    ProtectionRule {
+        vendor: "Baidu Protect",
+        category: "packer",
+        markers: &["libbaiduprotect"],
+        risk_level: "high",
+        hook_advice: "Hook the Baidu shell's loader and dump the decrypted dex; the shell also installs its own anti-debug checks.",
+    },
+    ProtectionRule {
+        vendor: "NetEase Yidun",
+        category: "anti-tamper",
+        markers: &["libnesec.so"],
+        risk_level: "medium",
+        hook_advice: "Yidun inspects the process and its signature; hook after startup, keep stdout quiet, and avoid replacing its own exports.",
+    },
+    ProtectionRule {
+        vendor: "Dingxiang Naga",
+        category: "anti-debug",
+        markers: &["libx3g.so", "libddog.so", "libfdog.so"],
+        risk_level: "high",
+        hook_advice: "Naga detects ptrace, so spawn with a suspended main thread rather than attach, and hook its detection functions first.",
+    },
+    ProtectionRule {
+        vendor: "KiwiSec PayEgis",
+        category: "anti-tamper",
+        markers: &["libkwscmm.so", "libegis.so"],
+        risk_level: "medium",
+        hook_advice: "PayEgis verifies its own memory; hook its integrity check before installing any other hook.",
+    },
+];
+
+/// How many matching entries one detection quotes.
+const MAX_INDICATORS: usize = 6;
+
+/// Detects the known products in a list of APK or directory entries.
+///
+/// A pure function of its input: no device, no clock, no filesystem, so the
+/// detector is exactly as testable as the entry list a device produced. The match
+/// is a case-insensitive substring, because `libjiagu.so` also appears as
+/// `lib/libjiagu_v7.so` on some builds.
+#[must_use]
+pub fn detect_protections_from_entries(entries: &[String]) -> Vec<DetectedProtection> {
+    let mut detected: Vec<DetectedProtection> = Vec::new();
+
+    for rule in PROTECTION_RULES {
+        let mut indicators: Vec<String> = Vec::new();
+
+        for entry in entries {
+            let lowered = entry.trim().to_ascii_lowercase();
+            if lowered.is_empty() {
+                continue;
+            }
+
+            if rule.markers.iter().any(|marker| lowered.contains(marker)) {
+                let shown = entry.trim();
+
+                if !indicators.iter().any(|existing| existing == shown) {
+                    indicators.push(shown.to_owned());
+                }
+                if indicators.len() >= MAX_INDICATORS {
+                    break;
+                }
+            }
+        }
+
+        if indicators.is_empty() {
+            continue;
+        }
+
+        detected.push(DetectedProtection {
+            vendor: rule.vendor.to_owned(),
+            category: rule.category.to_owned(),
+            indicators,
+            risk_level: rule.risk_level.to_owned(),
+            hook_advice: rule.hook_advice.to_owned(),
+        });
+    }
+
+    detected
+}
+
 pub fn versions_match(actual: &str, expected: &str) -> bool {
     parse::versions_match(actual, expected)
+}
+
+/// Companion extensions that sit beside `frida-server*` binaries and are never
+/// executables themselves.
+fn is_companion_file(path: &str) -> bool {
+    let lower = path.to_ascii_lowercase();
+    [
+        ".log", ".xz", ".gz", ".tar", ".zip", ".txt", ".json", ".js", ".bak", ".sha256", ".md",
+    ]
+    .iter()
+    .any(|ext| lower.ends_with(ext))
 }
 
 /// The name a push log line uses for `local`.

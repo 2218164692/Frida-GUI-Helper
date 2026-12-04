@@ -29,6 +29,12 @@ target/
 *.rlib
 *.rmeta
 
+# Python bytecode. The embedded runner (src-tauri/src/core/frida/bridge.py) is
+# source, but a local `python -m py_compile` or an import leaves a cache dir
+# beside it, and that is a build artifact.
+__pycache__/
+*.pyc
+
 # Native and installer binaries — release assets, never source files
 *.exe
 *.dll

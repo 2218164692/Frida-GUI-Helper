@@ -14,6 +14,7 @@
 
 use std::collections::VecDeque;
 
+use serde_json::Value;
 use tokio::io::{AsyncBufRead, AsyncBufReadExt};
 
 use crate::events::{LogLevel, LogStream};
@@ -115,6 +116,29 @@ fn finish(retained: Vec<u8>, truncated: bool) -> BoundedLine {
     BoundedLine { text, truncated }
 }
 
+/// What one retained line carries beyond its session, sequence, and message.
+///
+/// Grouped rather than passed as six more arguments, so a caller that only logs a
+/// plain line cannot accidentally place a payload on the wrong field.
+#[derive(Debug, Clone, Default, PartialEq)]
+pub(crate) struct LineDetail {
+    /// `log`, `send`, `error`, `meta`, `detached`, or `None` for a plain line.
+    pub event_type: Option<String>,
+    /// The structured `send()` payload, when there is one.
+    pub payload: Option<Value>,
+    /// Binary data carried beside the payload, base64, already bounded.
+    pub data_base64: Option<String>,
+    /// Whether the line is runner chrome rather than script output.
+    pub meta: bool,
+}
+
+impl LineDetail {
+    /// A plain stdout/stderr line, which is the legacy shape.
+    pub(crate) fn plain() -> Self {
+        Self::default()
+    }
+}
+
 /// The bounded history of one session's output.
 #[derive(Debug)]
 pub(crate) struct LogRing {
@@ -141,13 +165,19 @@ impl LogRing {
     ///
     /// The newest line is always kept: a budget smaller than one message must
     /// not hide the line that explains the failure.
-    pub(crate) fn push(
+    /// Appends one line with its structured detail under the next sequence.
+    ///
+    /// The byte budget counts the message only: a payload is bounded by the
+    /// runner (`send()` data is capped at 64 KiB) and would otherwise let one
+    /// event evict every line around it.
+    pub(crate) fn push_line(
         &mut self,
         session_id: &SessionId,
         stream: LogStream,
         level: LogLevel,
         message: String,
         timestamp: String,
+        detail: LineDetail,
     ) -> SessionLogEntry {
         self.next_seq += 1;
         let entry = SessionLogEntry {
@@ -157,6 +187,10 @@ impl LogRing {
             stream,
             level,
             message,
+            event_type: detail.event_type,
+            payload: detail.payload,
+            data_base64: detail.data_base64,
+            meta: detail.meta,
         };
 
         self.bytes += entry.message.len();
@@ -345,12 +379,13 @@ mod tests {
     }
 
     fn entry(ring: &mut LogRing, message: &str) -> SessionLogEntry {
-        ring.push(
+        ring.push_line(
             &SessionId::from("s-1"),
             LogStream::Stdout,
             LogLevel::Info,
             message.to_owned(),
             "2024-01-01T00:00:00.000Z".to_owned(),
+            LineDetail::plain(),
         )
     }
 

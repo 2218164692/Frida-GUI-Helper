@@ -48,6 +48,10 @@ if "%~2"=="fail" goto fail
 if "%~2"=="block" goto block
 if "%~2"=="many" goto many
 if "%~2"=="longline" goto longline
+if "%~2"=="banner" goto banner
+if "%~2"=="connecting" goto connecting
+if "%~2"=="attachfail" goto attachfail
+if "%~2"=="env" goto env
 exit /b 2
 :ok
 >&2 echo helper stderr
@@ -65,6 +69,22 @@ exit /b 0
 :longline
 echo xxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxx
 echo after
+exit /b 0
+:banner
+echo ____
+echo Connected to USB device Pixel
+echo hello from the script
+exit /b 0
+:connecting
+echo Connected to USB device Pixel
+ping -n 60 127.0.0.1 >nul
+exit /b 0
+:attachfail
+echo Failed to attach: unable to find process with pid 4242
+exit /b 0
+:env
+echo enc=%PYTHONIOENCODING%
+echo utf8=%PYTHONUTF8%
 exit /b 0
 "#;
 
@@ -103,6 +123,64 @@ longline)
 esac
 "#;
 
+/// The structured runner a bridge-mode test pairs with its CLI.
+///
+/// It answers the protocol the embedded `bridge.py` speaks — a ready frame, one
+/// `send`, one error log, and one `rpc_result` per stdin command — so the Rust
+/// side is exercised end to end without Frida, a device, or Python. Command ids
+/// are `r1`, `r2`, … in order, which is exactly what the engine generates.
+#[cfg(windows)]
+const BRIDGE_STUB: &str = r#"@echo off
+setlocal enabledelayedexpansion
+if "%~1"=="-c" exit /b 0
+echo __FG_EVENT__:{"type":"ready","pid":4242,"exports":["ping","echo_name"]}
+echo __FG_EVENT__:{"type":"send","payload":{"text":"\u5df2\u6ce8\u5165","n":1},"dataBase64":"AAEC","dataBytes":3,"dataTruncated":false}
+echo __FG_EVENT__:{"type":"log","level":"error","text":"\u811a\u672c\u629b\u51fa\u5f02\u5e38"}
+set "line="
+set /p line=
+if not defined line goto done
+if not "!line:list_exports=!"=="!line!" (
+  echo __FG_EVENT__:{"type":"rpc_result","id":"r1","ok":true,"result":["ping","echo_name"]}
+  goto done
+)
+if not "!line:eval=!"=="!line!" (
+  echo __FG_EVENT__:{"type":"rpc_result","id":"r1","ok":true,"result":42}
+  goto done
+)
+if not "!line:stop=!"=="!line!" goto done
+echo __FG_EVENT__:{"type":"rpc_result","id":"r1","ok":true,"result":{"method":"ping"}}
+:done
+exit /b 0
+"#;
+
+#[cfg(unix)]
+const BRIDGE_STUB: &str = r#"#!/bin/sh
+if [ "$1" = "-c" ]; then exit 0; fi
+emit() { printf '%s\n' "$1"; }
+emit '__FG_EVENT__:{"type":"ready","pid":4242,"exports":["ping","echo_name"]}'
+emit '__FG_EVENT__:{"type":"send","payload":{"text":"已注入","n":1},"dataBase64":"AAEC","dataBytes":3,"dataTruncated":false}'
+emit '__FG_EVENT__:{"type":"log","level":"error","text":"脚本抛出异常"}'
+n=0
+while IFS= read -r line; do
+  n=$((n + 1))
+  case "$line" in
+    *'"cmd":"list_exports"'*)
+      emit "{\"type\":\"rpc_result\",\"id\":\"r$n\",\"ok\":true,\"result\":[\"ping\",\"echo_name\"]}"
+      ;;
+    *'"cmd":"eval"'*)
+      emit "{\"type\":\"rpc_result\",\"id\":\"r$n\",\"ok\":true,\"result\":42}"
+      ;;
+    *'"cmd":"stop"'*)
+      exit 0
+      ;;
+    *'"cmd":"rpc"'*)
+      emit "{\"type\":\"rpc_result\",\"id\":\"r$n\",\"ok\":true,\"result\":{\"method\":\"ping\"}}"
+      ;;
+  esac
+done
+exit 0
+"#;
+
 /// An isolated engine, its fake platform, and its recorded events.
 struct Harness {
     platform: Arc<FakePlatform>,
@@ -119,13 +197,33 @@ impl Harness {
         Self::at(FakePlatform::new(), limits)
     }
 
-    fn at(platform: FakePlatform, limits: Limits) -> Self {
-        let platform = Arc::new(platform);
+    /// An engine whose CLI owns an interpreter that speaks the bridge protocol.
+    fn bridge() -> Self {
+        Self::bridge_with(BRIDGE_STUB)
+    }
 
+    /// A bridge engine whose interpreter emits `stub` instead of the happy path.
+    fn bridge_with(stub: &str) -> Self {
+        let platform = FakePlatform::new();
+        let _ = platform.set_command_script("frida", STUB_CLI);
+        let cli = platform.write_executable("bin", "frida");
+        let _ = platform.set_command_script("python3", stub);
+        let _ = platform.write_executable("bin", "python3");
+
+        Self::from_parts(platform, cli, Limits::default())
+    }
+
+    fn at(platform: FakePlatform, limits: Limits) -> Self {
         // The resolved CLI is a fixture; `Platform::command` routes it to the
         // registered stub, so the file's own contents never run.
         let _ = platform.set_command_script("frida", STUB_CLI);
         let cli = platform.write_executable("bin", "frida");
+
+        Self::from_parts(platform, cli, limits)
+    }
+
+    fn from_parts(platform: FakePlatform, cli: PathBuf, limits: Limits) -> Self {
+        let platform = Arc::new(platform);
 
         let sink = Arc::new(crate::events::RecordingEventSink::new());
         let frida = Frida::with_limits(
@@ -157,8 +255,12 @@ impl Harness {
     }
 
     async fn start(&self, serial: &str) -> SessionInfo {
+        self.start_with(Self::request(serial)).await
+    }
+
+    async fn start_with(&self, request: StartRequest) -> SessionInfo {
         self.frida
-            .start(Self::request(serial))
+            .start(request)
             .await
             .expect("the stub session starts")
     }
@@ -977,6 +1079,8 @@ async fn the_session_dto_omits_absent_optionals_and_uses_the_documented_strings(
             "durationMs",
             "logCount",
             "mode",
+            "pid",
+            "runner",
             "scriptName",
             "serial",
             "sessionId",
@@ -985,11 +1089,22 @@ async fn the_session_dto_omits_absent_optionals_and_uses_the_documented_strings(
             "target",
             "targetKind",
         ],
-        "a running session has no endedAt, exitReason, exitCode, or error"
+        "a running session has no endedAt, exitReason, exitCode, or error, and          omits the optional pid/values/runner it does not have yet"
     );
     assert_eq!(running["state"], json!("running"));
     assert_eq!(running["mode"], json!("attach"));
     assert_eq!(running["targetKind"], json!("pid"));
+    assert_eq!(
+        running["pid"],
+        json!(4242),
+        "a pid target knows its pid before the runner reports one"
+    );
+    assert_eq!(running["runner"], json!("cli"));
+    assert!(
+        running.get("values").is_none(),
+        "an empty parameter map is omitted, not sent as an empty object"
+    );
+    assert!(running.get("lastEventAt").is_none());
 
     let finished = finished(&harness, &started.session_id).await;
     let ended = serde_json::to_value(&finished).expect("the DTO serialises");
@@ -1276,4 +1391,855 @@ async fn a_stop_requested_at_shutdown_is_reported_as_stopped_once_confirmed() {
         Some(ExitReason::Stopped),
         "{confirmed:?}"
     );
+}
+
+/// A bridge stub that fails before the script loads.
+#[cfg(windows)]
+const BRIDGE_ATTACH_FAIL: &str = r#"@echo off
+if "%~1"=="-c" exit /b 0
+echo __FG_EVENT__:{"type":"attach_error","message":"unable to connect to remote frida-server","detail":"Traceback (most recent call last):"}
+exit /b 1
+"#;
+
+#[cfg(unix)]
+const BRIDGE_ATTACH_FAIL: &str = r#"#!/bin/sh
+printf '%s\n' '__FG_EVENT__:{"type":"attach_error","message":"unable to connect to remote frida-server","detail":"Traceback (most recent call last):"}'
+exit 1
+"#;
+
+/// A script with two required parameters, so a merge is observable.
+const TWO_PARAMS: &str = "/* @frida-gui {\"parameters\":[{\"name\":\"pkg\",\"type\":\"string\",\"required\":true},{\"name\":\"needle\",\"type\":\"string\",\"required\":true}]} */\nJava.perform(function () { attach({{pkg}}, {{needle}}); });";
+
+impl Harness {
+    /// A request that names a package, which is what the bridge resolves to a pid.
+    fn package_request(serial: &str) -> StartRequest {
+        StartRequest::new(
+            serial,
+            InjectMode::Attach,
+            TargetKind::Package,
+            "com.example.app",
+            "console.log('bridge');",
+        )
+    }
+
+    /// Retained entries of one type, in sequence order.
+    fn entries_of(&self, id: &SessionId, event_type: &str) -> Vec<super::SessionLogEntry> {
+        self.frida
+            .logs(id, None)
+            .expect("the history is retained")
+            .into_iter()
+            .filter(|entry| entry.event_type.as_deref() == Some(event_type))
+            .collect()
+    }
+
+    /// The `app:log` payloads this session mirrored.
+    fn mirrored(&self, id: &SessionId) -> Vec<Value> {
+        let source = format!("frida:{}", id.as_str());
+
+        self.sink()
+            .events()
+            .into_iter()
+            .filter(|event| event.name() == EventName::AppLog)
+            .map(|event| event.into_body())
+            .filter(|body| body["source"] == json!(source))
+            .collect()
+    }
+}
+
+#[tokio::test]
+async fn a_cli_that_owns_an_interpreter_with_frida_runs_on_the_bridge() {
+    let harness = Harness::bridge();
+    let started = harness.start_with(Harness::package_request("block")).await;
+
+    assert_eq!(
+        started.runner.as_deref(),
+        Some("bridge"),
+        "the structured runner must be preferred: only it can report a pid or an RPC result"
+    );
+
+    harness
+        .frida
+        .stop(&started.session_id)
+        .await
+        .expect("the session stops");
+}
+
+#[tokio::test]
+async fn a_cli_without_a_sibling_interpreter_stays_on_the_cli_runner() {
+    let harness = Harness::new();
+    let started = harness.start("banner").await;
+    finished(&harness, &started.session_id).await;
+
+    assert_eq!(started.runner.as_deref(), Some("cli"));
+
+    let logs = harness
+        .frida
+        .logs(&started.session_id, None)
+        .expect("the history is retained");
+    assert!(
+        logs.iter()
+            .all(|entry| entry.event_type.as_deref() != Some("ready")),
+        "a CLI session has no structured frames: {logs:?}"
+    );
+    assert!(
+        logs.iter()
+            .any(|entry| entry.message == "hello from the script"),
+        "CLI output is still retained verbatim: {logs:?}"
+    );
+}
+
+#[tokio::test]
+async fn an_interpreter_without_the_frida_module_forces_cli_mode() {
+    let platform = FakePlatform::new();
+    let _ = platform.set_command_script("frida", STUB_CLI);
+    let cli = platform.write_executable("bin", "frida");
+    // The interpreter exists, but `import frida` fails, so the bridge must not be
+    // used: a runner that cannot import frida cannot run a session at all.
+    platform.set_probe(
+        "python3",
+        crate::platform::fake::ProbeResponse::Fail {
+            text: "ModuleNotFoundError: No module named 'frida'".to_owned(),
+            code: 1,
+        },
+    );
+    let _ = platform.write_executable("bin", "python3");
+
+    let harness = Harness::from_parts(platform, cli, Limits::default());
+    let started = harness.start("block").await;
+
+    assert_eq!(started.runner.as_deref(), Some("cli"));
+    assert!(
+        harness
+            .platform
+            .command_calls()
+            .iter()
+            .any(|program| program.ends_with("python3.exe") || program.ends_with("python3")),
+        "the probe must have been attempted"
+    );
+
+    harness
+        .frida
+        .stop(&started.session_id)
+        .await
+        .expect("the session stops");
+}
+
+#[tokio::test]
+async fn the_bridge_reports_ready_with_the_target_pid_and_structured_events() {
+    let harness = Harness::bridge();
+    let started = harness.start_with(Harness::package_request("block")).await;
+
+    let ready = harness
+        .frida
+        .wait_ready(&started.session_id, Duration::from_secs(20))
+        .await
+        .expect("the stub runner attaches");
+
+    assert_eq!(
+        ready.pid,
+        Some(4242),
+        "a package target learns its pid from the ready frame"
+    );
+    assert!(
+        harness.info(&started.session_id).last_event_at.is_some(),
+        "a structured event is output, not silence"
+    );
+
+    let ready_entries: Vec<super::SessionLogEntry> = harness
+        .entries_of(&started.session_id, "meta")
+        .into_iter()
+        .filter(|entry| entry.payload.is_some())
+        .collect();
+    assert_eq!(ready_entries.len(), 1);
+    assert!(ready_entries[0].meta, "the ready banner is chrome");
+    assert!(
+        ready_entries[0].message.contains("4242"),
+        "{}",
+        ready_entries[0].message
+    );
+    assert_eq!(
+        ready_entries[0].payload,
+        Some(json!({"pid": 4242, "exports": ["ping", "echo_name"]}))
+    );
+
+    let send_entries = harness.entries_of(&started.session_id, "send");
+    assert_eq!(send_entries.len(), 1);
+    assert_eq!(
+        send_entries[0].payload,
+        Some(json!({"text": "已注入", "n": 1})),
+        "a send() payload is retained structurally and UTF-8 intact"
+    );
+    assert_eq!(send_entries[0].data_base64.as_deref(), Some("AAEC"));
+    assert!(!send_entries[0].meta);
+
+    let errors = harness.entries_of(&started.session_id, "log");
+    assert_eq!(errors.len(), 1);
+    assert_eq!(errors[0].level, crate::events::LogLevel::Error);
+    assert_eq!(errors[0].message, "脚本抛出异常");
+
+    let mirrored = harness.mirrored(&started.session_id);
+    assert_eq!(
+        mirrored.len(),
+        1,
+        "an error-level script line must reach app:log: {mirrored:?}"
+    );
+    assert_eq!(mirrored[0]["message"], json!("脚本抛出异常"));
+
+    harness
+        .frida
+        .stop(&started.session_id)
+        .await
+        .expect("the session stops");
+}
+
+#[tokio::test]
+async fn a_bridge_attach_failure_is_an_actionable_error_with_the_runner_message() {
+    let harness = Harness::bridge_with(BRIDGE_ATTACH_FAIL);
+    let started = harness.start_with(Harness::package_request("block")).await;
+
+    let error = harness
+        .frida
+        .wait_ready(&started.session_id, Duration::from_secs(20))
+        .await
+        .expect_err("the runner reported an attach failure");
+
+    assert_eq!(error.code, ErrorCode::TargetNotFound);
+    assert_eq!(
+        error.detail.as_deref(),
+        Some("unable to connect to remote frida-server"),
+        "the runner's own sentence is what the user needs"
+    );
+    assert!(
+        error.message.contains("com.example.app"),
+        "the error names the target: {}",
+        error.message
+    );
+
+    // The runner exits 1 after reporting, so the cause must survive finalisation:
+    // replacing it with "exited with code 1" would throw away the only useful
+    // sentence in the report.
+    let finished = finished(&harness, &started.session_id).await;
+    assert_eq!(finished.state, SessionState::Failed);
+    assert_eq!(
+        finished.error.as_deref(),
+        Some("unable to connect to remote frida-server"),
+        "the tab explains itself even after the process is gone"
+    );
+
+    let failed = harness.entries_of(&started.session_id, "error");
+    assert_eq!(failed.len(), 1);
+    assert!(
+        failed[0].message.contains("Traceback"),
+        "{}",
+        failed[0].message
+    );
+}
+
+#[tokio::test]
+async fn a_cli_that_prints_a_prompt_becomes_ready() {
+    let harness = Harness::new();
+    let started = harness.start("connecting").await;
+
+    let ready = harness
+        .frida
+        .wait_ready(&started.session_id, Duration::from_secs(20))
+        .await
+        .expect("a connected banner is readiness");
+
+    assert_eq!(ready.state, SessionState::Running);
+    assert_eq!(ready.runner.as_deref(), Some("cli"));
+    assert_eq!(
+        ready.pid,
+        Some(4242),
+        "a pid target knows its pid before the CLI says anything"
+    );
+
+    harness
+        .frida
+        .stop(&started.session_id)
+        .await
+        .expect("the session stops");
+}
+
+#[tokio::test]
+async fn a_quiet_cli_session_is_accepted_after_the_settle_window() {
+    let harness = Harness::new();
+    let started = harness.start("block").await;
+
+    // The stub prints nothing at all. A script with no output is silent, not
+    // broken, so the session is accepted once the settle window passes.
+    let ready = harness
+        .frida
+        .wait_ready(&started.session_id, Duration::from_secs(20))
+        .await
+        .expect("a silent CLI session is running");
+
+    assert_eq!(ready.state, SessionState::Running);
+    assert_eq!(ready.runner.as_deref(), Some("cli"));
+
+    harness
+        .frida
+        .stop(&started.session_id)
+        .await
+        .expect("the session stops");
+}
+
+#[tokio::test]
+async fn a_cli_that_reports_an_attach_failure_before_ready_is_an_error() {
+    let harness = Harness::new();
+    let started = harness.start("attachfail").await;
+
+    let error = harness
+        .frida
+        .wait_ready(&started.session_id, Duration::from_secs(20))
+        .await
+        .expect_err("the CLI printed Failed to attach");
+
+    assert_eq!(error.code, ErrorCode::TargetNotFound);
+    assert!(
+        error
+            .detail
+            .as_deref()
+            .is_some_and(|detail| detail.contains("Failed to attach")),
+        "{:?}",
+        error.detail
+    );
+
+    let mirrored = harness.mirrored(&started.session_id);
+    assert!(
+        mirrored.iter().any(|body| body["message"]
+            == json!("Failed to attach: unable to find process with pid 4242")),
+        "the attach failure must reach app:log: {mirrored:?}"
+    );
+}
+
+#[tokio::test]
+async fn a_cli_session_that_ended_before_attaching_is_session_exited() {
+    let harness = Harness::new();
+    let started = harness.start(COMPLETED).await;
+
+    let error = harness
+        .frida
+        .wait_ready(&started.session_id, Duration::from_secs(20))
+        .await
+        .expect_err("the process exited before a prompt appeared");
+
+    assert_eq!(error.code, ErrorCode::SessionExited);
+    assert!(!error.message.is_empty());
+}
+
+#[tokio::test]
+async fn cli_banner_lines_are_retained_as_meta_and_never_count_as_events() {
+    let harness = Harness::new();
+    let started = harness.start("banner").await;
+    let finished = finished(&harness, &started.session_id).await;
+
+    assert_eq!(finished.exit_reason, Some(ExitReason::Completed));
+
+    let logs = harness
+        .frida
+        .logs(&started.session_id, None)
+        .expect("history");
+
+    let banner: Vec<&super::SessionLogEntry> = logs
+        .iter()
+        .filter(|entry| entry.message == "____" || entry.message.starts_with("Connected to "))
+        .collect();
+    assert_eq!(banner.len(), 2, "{:?}", messages(&logs));
+    assert!(
+        banner.iter().all(|entry| entry.meta),
+        "CLI chrome must be tagged meta"
+    );
+    assert!(banner
+        .iter()
+        .all(|entry| entry.event_type.as_deref() == Some("meta")));
+
+    let output = logs
+        .iter()
+        .find(|entry| entry.message == "hello from the script")
+        .expect("the script line is retained");
+    assert!(!output.meta, "a script line is never chrome");
+    assert_eq!(output.event_type, None);
+
+    assert!(
+        finished.last_event_at.is_some(),
+        "a real line updates lastEventAt; banner lines do not"
+    );
+}
+
+#[tokio::test]
+async fn an_rpc_call_reaches_the_bridge_runner_and_returns_its_value() {
+    let harness = Harness::bridge();
+    let started = harness.start_with(Harness::package_request("block")).await;
+
+    harness
+        .frida
+        .wait_ready(&started.session_id, Duration::from_secs(20))
+        .await
+        .expect("the stub attaches");
+
+    let called = harness
+        .frida
+        .call_rpc(
+            &started.session_id,
+            "ping",
+            vec![json!(1), json!("two")],
+            Duration::from_secs(20),
+        )
+        .await
+        .expect("the export answers");
+
+    assert_eq!(
+        called["method"],
+        json!("ping"),
+        "the structured answer must survive the protocol round trip"
+    );
+}
+
+#[tokio::test]
+async fn eval_in_session_returns_the_runners_value() {
+    let harness = Harness::bridge();
+    let started = harness.start_with(Harness::package_request("block")).await;
+
+    harness
+        .frida
+        .wait_ready(&started.session_id, Duration::from_secs(20))
+        .await
+        .expect("the stub attaches");
+
+    let evaluated = harness
+        .frida
+        .eval_in_session(&started.session_id, "Process.id", Duration::from_secs(20))
+        .await
+        .expect("the eval answers");
+
+    assert_eq!(evaluated, json!(42));
+}
+
+#[tokio::test]
+async fn list_rpc_exports_names_the_script_exports() {
+    let harness = Harness::bridge();
+    let started = harness.start_with(Harness::package_request("block")).await;
+
+    harness
+        .frida
+        .wait_ready(&started.session_id, Duration::from_secs(20))
+        .await
+        .expect("the stub attaches");
+
+    let exports = harness
+        .frida
+        .list_rpc_exports(&started.session_id, Duration::from_secs(20))
+        .await
+        .expect("the export list is readable");
+
+    assert_eq!(exports, ["ping", "echo_name"]);
+}
+
+#[tokio::test]
+async fn rpc_refuses_a_cli_session_and_explains_the_fallback() {
+    let harness = Harness::new();
+    let started = harness.start("block").await;
+
+    for error in [
+        harness
+            .frida
+            .call_rpc(
+                &started.session_id,
+                "ping",
+                Vec::new(),
+                Duration::from_secs(5),
+            )
+            .await
+            .expect_err("the CLI runner has no RPC surface"),
+        harness
+            .frida
+            .eval_in_session(&started.session_id, "1 + 1", Duration::from_secs(5))
+            .await
+            .expect_err("the CLI runner cannot evaluate"),
+        harness
+            .frida
+            .list_rpc_exports(&started.session_id, Duration::from_secs(5))
+            .await
+            .expect_err("the CLI runner has no exports"),
+    ] {
+        assert_eq!(error.code, ErrorCode::Internal);
+        let detail = error.detail.unwrap_or_default();
+        assert!(
+            detail.contains("bridge") && detail.contains("Python"),
+            "the error must explain which runner is active and why: {detail}"
+        );
+    }
+
+    harness
+        .frida
+        .stop(&started.session_id)
+        .await
+        .expect("the session stops");
+}
+
+#[tokio::test]
+async fn an_rpc_call_after_the_session_ended_is_session_exited() {
+    let harness = Harness::bridge();
+    let started = harness.start_with(Harness::package_request("block")).await;
+
+    harness
+        .frida
+        .wait_ready(&started.session_id, Duration::from_secs(20))
+        .await
+        .expect("the stub attaches");
+    harness
+        .frida
+        .stop(&started.session_id)
+        .await
+        .expect("the session stops");
+
+    let error = harness
+        .frida
+        .call_rpc(
+            &started.session_id,
+            "ping",
+            Vec::new(),
+            Duration::from_secs(5),
+        )
+        .await
+        .expect_err("a stopped session cannot answer");
+
+    assert_eq!(error.code, ErrorCode::SessionExited);
+}
+
+#[tokio::test]
+async fn a_restart_override_replaces_the_script_and_merges_values() {
+    let harness = Harness::new();
+
+    let mut request = Harness::request("block");
+    request.script_source = TWO_PARAMS.to_owned();
+    request.values = ParamValues::from([
+        ("pkg".to_owned(), json!("com.example.app")),
+        ("needle".to_owned(), json!("first")),
+    ]);
+    let first = harness.start_with(request).await;
+
+    let second = harness
+        .frida
+        .restart_with_overrides(
+            &first.session_id,
+            super::RestartOverrides {
+                script_name: Some("override.js".to_owned()),
+                script_id: Some("script-7".to_owned()),
+                values: Some(ParamValues::from([("needle".to_owned(), json!("second"))])),
+                merge_values: true,
+                extra_args: Some(vec!["--runtime=v8".to_owned()]),
+                env: Some([("FRIDA_GUI_EXTRA".to_owned(), "1".to_owned())].into()),
+                ..super::RestartOverrides::default()
+            },
+        )
+        .await
+        .expect("the session restarts with the override");
+
+    assert_ne!(second.session_id, first.session_id);
+    assert_eq!(second.script_name, "override.js");
+    assert_eq!(second.script_id.as_deref(), Some("script-7"));
+    assert_eq!(
+        second.values,
+        ParamValues::from([
+            ("pkg".to_owned(), json!("com.example.app")),
+            ("needle".to_owned(), json!("second")),
+        ]),
+        "merge keeps the value the override did not name"
+    );
+
+    assert_eq!(
+        harness.info(&first.session_id).exit_reason,
+        Some(ExitReason::Stopped),
+        "the original session is torn down first"
+    );
+
+    let scripts = harness.hook_scripts();
+    assert_eq!(scripts.len(), 1, "only the new session's script remains");
+    let written = std::fs::read_to_string(&scripts[0]).expect("the script is readable");
+    assert!(
+        written.contains("attach(\"com.example.app\", \"second\")"),
+        "the merged values must be rendered before the CLI sees the script: {written}"
+    );
+
+    harness
+        .frida
+        .stop(&second.session_id)
+        .await
+        .expect("the replacement stops");
+}
+
+#[tokio::test]
+async fn active_for_target_finds_only_the_live_sessions_of_that_target() {
+    let harness = Harness::new();
+    let started = harness.start("block").await;
+
+    let by_target = harness.frida.active_for_target("block", "4242", None);
+    assert_eq!(by_target.len(), 1);
+    assert_eq!(by_target[0].session_id, started.session_id);
+
+    let by_pid = harness.frida.active_for_target("block", "", Some(4242));
+    assert_eq!(by_pid.len(), 1, "a pid alone identifies the target");
+
+    assert!(harness
+        .frida
+        .active_for_target("another-device", "4242", None)
+        .is_empty());
+    assert!(harness
+        .frida
+        .active_for_target("block", "9999", Some(1))
+        .is_empty());
+
+    harness
+        .frida
+        .stop(&started.session_id)
+        .await
+        .expect("the session stops");
+
+    assert!(
+        harness
+            .frida
+            .active_for_target("block", "4242", None)
+            .is_empty(),
+        "a stopped session is not active"
+    );
+}
+
+#[tokio::test]
+async fn crash_evidence_can_be_attached_and_read_back() {
+    let harness = Harness::new();
+    let started = harness.start("block").await;
+
+    assert!(harness.frida.get(&started.session_id).is_some());
+    assert!(
+        harness.frida.get(&SessionId::from("s-missing")).is_none(),
+        "an unknown id is None, not an error"
+    );
+
+    let evidence = json!({"summary": "SIGSEGV in libc.so", "report": "..."});
+    harness
+        .frida
+        .attach_crash_evidence(&started.session_id, evidence.clone());
+
+    let info = harness
+        .frida
+        .get(&started.session_id)
+        .expect("the session is known");
+    assert_eq!(info.crash_evidence, Some(evidence));
+    assert!(
+        harness
+            .updated_events(&started.session_id)
+            .iter()
+            .any(|body| body["crashEvidence"]["summary"] == json!("SIGSEGV in libc.so")),
+        "attaching evidence publishes the session again"
+    );
+
+    // An unknown id is a no-op: losing evidence for a session that was already
+    // pruned must not fail the caller that collected it.
+    harness
+        .frida
+        .attach_crash_evidence(&SessionId::from("s-missing"), json!({"summary": "x"}));
+
+    harness
+        .frida
+        .stop(&started.session_id)
+        .await
+        .expect("the session stops");
+}
+
+#[tokio::test]
+async fn the_bridge_removes_every_materialised_file_when_the_session_ends() {
+    let harness = Harness::bridge();
+    let started = harness.start_with(Harness::package_request("block")).await;
+
+    let files = |harness: &Harness| -> Vec<PathBuf> {
+        let Ok(entries) = std::fs::read_dir(harness.process_dir()) else {
+            return Vec::new();
+        };
+
+        let mut paths: Vec<PathBuf> = entries
+            .flatten()
+            .map(|entry| entry.path())
+            .filter(|path| {
+                path.extension()
+                    .and_then(|extension| extension.to_str())
+                    .is_some_and(|extension| matches!(extension, "js" | "py" | "json"))
+            })
+            .collect();
+        paths.sort();
+
+        paths
+    };
+
+    let during = files(&harness);
+    assert_eq!(
+        during.len(),
+        3,
+        "a bridge session materialises the hook, the runner, and its config: {during:?}"
+    );
+    assert!(during
+        .iter()
+        .any(|path| path.extension() == Some("py".as_ref())));
+    assert!(during
+        .iter()
+        .any(|path| path.extension() == Some("json".as_ref())));
+
+    harness
+        .frida
+        .stop(&started.session_id)
+        .await
+        .expect("the session stops");
+
+    assert!(
+        files(&harness).is_empty(),
+        "every file of a bridge session is removed with it"
+    );
+}
+
+#[tokio::test]
+async fn every_session_process_gets_a_utf8_python_environment() {
+    let harness = Harness::new();
+    let started = harness.start("env").await;
+    finished(&harness, &started.session_id).await;
+
+    let logs = harness
+        .frida
+        .logs(&started.session_id, None)
+        .expect("the history is retained");
+    let lines = messages(&logs);
+
+    assert!(
+        lines.contains(&"enc=utf-8"),
+        "a Windows console defaults to cp936, so the runner must be told UTF-8: {lines:?}"
+    );
+    assert!(
+        lines.contains(&"utf8=1"),
+        "PYTHONUTF8 covers the interpreters that ignore PYTHONIOENCODING: {lines:?}"
+    );
+}
+
+#[tokio::test]
+async fn a_caller_environment_override_is_applied_on_top_of_the_utf8_baseline() {
+    let harness = Harness::new();
+
+    let mut request = Harness::request("env");
+    request.env = [("PYTHONIOENCODING".to_owned(), "cp936".to_owned())].into();
+
+    let started = harness.start_with(request).await;
+    finished(&harness, &started.session_id).await;
+
+    let logs = harness
+        .frida
+        .logs(&started.session_id, None)
+        .expect("the history is retained");
+    let lines = messages(&logs);
+
+    assert!(
+        lines.contains(&"enc=cp936"),
+        "a deliberate override must reach the child, not be lost under the baseline: {lines:?}"
+    );
+    assert!(
+        lines.contains(&"utf8=1"),
+        "an override of one variable must not drop the other: {lines:?}"
+    );
+}
+
+#[tokio::test]
+async fn a_cli_session_that_fails_without_attaching_reports_the_stderr_cause() {
+    let harness = Harness::new();
+    let started = harness.start(FAILED).await;
+
+    let error = harness
+        .frida
+        .wait_ready(&started.session_id, Duration::from_secs(20))
+        .await
+        .expect_err("the CLI exited 7 before attaching");
+
+    assert_eq!(error.code, ErrorCode::TargetNotFound);
+    assert!(
+        error
+            .detail
+            .as_deref()
+            .is_some_and(|detail| detail.contains("helper boom")),
+        "the last stderr line is the cause a user needs: {:?}",
+        error.detail
+    );
+}
+
+#[tokio::test]
+async fn waiting_on_an_unknown_session_is_session_not_found() {
+    let harness = Harness::new();
+
+    let error = harness
+        .frida
+        .wait_ready(&SessionId::from("s-nope"), Duration::from_secs(1))
+        .await
+        .expect_err("the id is unknown");
+
+    assert_eq!(error.code, ErrorCode::SessionNotFound);
+}
+
+#[tokio::test]
+async fn a_cli_only_flag_falls_back_to_the_cli_runner() {
+    let harness = Harness::bridge();
+
+    let mut request = Harness::package_request("block");
+    request.extra_args = vec!["--eternalize".to_owned()];
+
+    let started = harness.start_with(request).await;
+
+    assert_eq!(
+        started.runner.as_deref(),
+        Some("cli"),
+        "a flag only the CLI understands must not be silently dropped"
+    );
+
+    harness
+        .frida
+        .stop(&started.session_id)
+        .await
+        .expect("the session stops");
+}
+
+#[tokio::test]
+async fn a_runtime_flag_is_written_into_the_bridge_config() {
+    let harness = Harness::bridge();
+
+    let mut request = Harness::package_request("block");
+    request.extra_args = vec!["--runtime=v8".to_owned()];
+
+    let started = harness.start_with(request).await;
+    assert_eq!(started.runner.as_deref(), Some("bridge"));
+
+    let mut configs: Vec<PathBuf> = std::fs::read_dir(harness.process_dir())
+        .expect("the process directory exists")
+        .flatten()
+        .map(|entry| entry.path())
+        .filter(|path| {
+            path.extension()
+                .is_some_and(|extension| extension == "json")
+        })
+        .collect();
+    configs.sort();
+    assert_eq!(configs.len(), 1, "{configs:?}");
+
+    let config: Value = serde_json::from_str(
+        &std::fs::read_to_string(&configs[0]).expect("the config is readable"),
+    )
+    .expect("the config is JSON");
+    assert_eq!(config["runtime"], json!("v8"));
+    assert_eq!(config["targetKind"], json!("package"));
+    assert_eq!(config["target"], json!("com.example.app"));
+    assert_eq!(config["mode"], json!("attach"));
+    assert_eq!(config["serial"], json!("block"));
+    assert!(config["scriptPath"]
+        .as_str()
+        .is_some_and(|path| path.ends_with(".js")));
+
+    harness
+        .frida
+        .stop(&started.session_id)
+        .await
+        .expect("the session stops");
 }

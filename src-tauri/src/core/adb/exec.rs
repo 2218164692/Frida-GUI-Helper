@@ -58,6 +58,13 @@ pub struct CommandSpec {
     pub args: Vec<String>,
     /// How long the whole invocation may take.
     pub timeout: Duration,
+    /// Extra environment variables for the child, in the order they were added.
+    ///
+    /// `frida-ps` and `frida-ls-devices` are Python console scripts on Windows,
+    /// and a cp936 console turns a Chinese app name into a `UnicodeEncodeError`
+    /// inside the child. The caller supplies the encoding rather than the runner
+    /// guessing, because the runner also serves `adb`, which is not Python.
+    pub env: Vec<(String, String)>,
 }
 
 impl CommandSpec {
@@ -68,7 +75,15 @@ impl CommandSpec {
             program: program.into(),
             args,
             timeout,
+            env: Vec::new(),
         }
+    }
+
+    /// Adds one environment variable, keeping the order the caller gave.
+    #[must_use]
+    pub fn with_env(mut self, key: impl Into<String>, value: impl Into<String>) -> Self {
+        self.env.push((key.into(), value.into()));
+        self
     }
 
     /// The invocation as one line, without the local executable path.
@@ -242,6 +257,10 @@ fn run(platform: &dyn Platform, spec: &CommandSpec, caps: Caps) -> Result<Comman
         .stdout(Stdio::piped())
         .stderr(Stdio::piped());
 
+    for (key, value) in &spec.env {
+        command.env(key, value);
+    }
+
     let label = spec.label();
 
     let mut child = command.spawn().map_err(|error| {
@@ -393,6 +412,58 @@ mod tests {
     /// The fixture platform as the seam the executor takes.
     fn seam(platform: &Arc<FakePlatform>) -> Arc<dyn Platform> {
         Arc::clone(platform) as Arc<dyn Platform>
+    }
+
+    #[test]
+    fn an_environment_variable_is_carried_by_the_spec_and_never_rendered() {
+        let spec = CommandSpec::new(
+            "/tools/frida-ps",
+            vec!["-D".to_owned()],
+            Duration::from_secs(5),
+        )
+        .with_env("PYTHONIOENCODING", "utf-8")
+        .with_env("PYTHONUTF8", "1");
+
+        assert_eq!(
+            spec.env,
+            [
+                ("PYTHONIOENCODING".to_owned(), "utf-8".to_owned()),
+                ("PYTHONUTF8".to_owned(), "1".to_owned())
+            ],
+            "the order the caller gave is the order the child receives"
+        );
+        assert_eq!(spec.display(), "frida-ps -D");
+        assert!(
+            !spec.display().contains("PYTHONIOENCODING"),
+            "a secret-bearing environment value must never reach a log line"
+        );
+    }
+
+    #[tokio::test]
+    async fn a_child_receives_the_environment_the_spec_asked_for() {
+        let platform = Arc::new(FakePlatform::new());
+        // The fixture echoes one of its own variables, so the assertion is about
+        // what the child saw rather than about what the spec recorded.
+        #[cfg(windows)]
+        let body = "@echo off\r\necho %PYTHONIOENCODING%\r\nexit /b 0\r\n";
+        #[cfg(unix)]
+        let body = "#!/bin/sh\necho \"$PYTHONIOENCODING\"\nexit 0\n";
+        let program = platform.set_command_script("frida-ps", body);
+        let executor = ProcessExecutor::new(seam(&platform));
+
+        let output = executor
+            .execute(
+                CommandSpec::new(program, Vec::new(), Duration::from_secs(10))
+                    .with_env("PYTHONIOENCODING", "utf-8"),
+            )
+            .await
+            .expect("the fixture answers");
+
+        assert_eq!(
+            output.stdout.trim(),
+            "utf-8",
+            "the child must inherit the variable the spec named"
+        );
     }
 
     #[test]

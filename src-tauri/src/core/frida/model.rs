@@ -9,10 +9,12 @@
 //! keyed by it, and a bare `String` makes it possible to file one session's
 //! output under a neighbouring id with a mistyped field that still compiles.
 
+use std::collections::BTreeMap;
 use std::time::{Duration, SystemTime};
 
 use chrono::{SecondsFormat, Utc};
 use serde::{Deserialize, Serialize};
+use serde_json::Value;
 
 use crate::core::script_params::ParamValues;
 use crate::events::{LogLevel, LogStream, SessionState};
@@ -118,6 +120,22 @@ pub struct StartRequest {
     pub script_source: String,
     /// Values for the metadata block's parameters.
     pub values: ParamValues,
+    /// Identity of the workbook script this session came from, when it has one.
+    ///
+    /// The library is a separate store, so this is a display key rather than a
+    /// foreign key: a session whose script was deleted afterwards still starts.
+    pub script_id: Option<String>,
+    /// Extra Frida CLI flags the caller asked for.
+    ///
+    /// In CLI mode they are appended to the argument vector verbatim. A flag
+    /// only the CLI understands also forces CLI mode, because the structured
+    /// runner has no equivalent for it.
+    pub extra_args: Vec<String>,
+    /// Extra environment variables for the spawned process.
+    ///
+    /// Applied on top of the UTF-8 variables the engine always sets, so a caller
+    /// can override them deliberately but never silently loses them.
+    pub env: BTreeMap<String, String>,
 }
 
 impl StartRequest {
@@ -138,6 +156,9 @@ impl StartRequest {
             script_name: String::new(),
             script_source: script_source.into(),
             values: ParamValues::new(),
+            script_id: None,
+            extra_args: Vec::new(),
+            env: BTreeMap::new(),
         }
     }
 }
@@ -147,7 +168,7 @@ impl StartRequest {
 /// Absent optional values are omitted from the wire rather than sent as `null`:
 /// a session that is still running has no `endedAt`, `exitReason`, `exitCode`, or
 /// `error`, and a null would claim otherwise.
-#[derive(Debug, Clone, PartialEq, Eq, Serialize)]
+#[derive(Debug, Clone, PartialEq, Serialize)]
 #[serde(rename_all = "camelCase")]
 pub struct SessionInfo {
     /// Stable identity.
@@ -180,6 +201,34 @@ pub struct SessionInfo {
     /// User-facing explanation for a failure.
     #[serde(skip_serializing_if = "Option::is_none")]
     pub error: Option<String>,
+    /// Target process id, once one is known.
+    ///
+    /// A pid target carries it immediately; a package or name target learns it
+    /// from the runner's `ready` frame, which is what turns "attached to a
+    /// package" into a number the user can correlate with `ps`.
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub pid: Option<u32>,
+    /// The workbook script this session was started from, when it has one.
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub script_id: Option<String>,
+    /// The `@frida-gui` values this session was rendered with.
+    ///
+    /// Kept on the session so a restart can offer the same form, and so a
+    /// diagnostics bundle can reproduce what was injected.
+    #[serde(skip_serializing_if = "BTreeMap::is_empty")]
+    pub values: ParamValues,
+    /// RFC 3339 of the last line that was not CLI chrome.
+    ///
+    /// A session that has not printed anything since it attached is silent, not
+    /// dead; the UI uses this to tell the two apart.
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub last_event_at: Option<String>,
+    /// Which runner owns the process: `bridge` or `cli`.
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub runner: Option<String>,
+    /// Crash evidence the runner collected, or that a caller attached.
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub crash_evidence: Option<Value>,
     /// Lines currently retained for this session.
     pub log_count: usize,
 }
@@ -201,13 +250,28 @@ impl SessionInfo {
             exit_reason: None,
             exit_code: None,
             error: None,
+            pid: target_pid(request),
+            script_id: request.script_id.clone(),
+            values: request.values.clone(),
+            last_event_at: None,
+            runner: None,
+            crash_evidence: None,
             log_count: 0,
         }
     }
 }
 
+/// The pid a request already names, when the target *is* a pid.
+fn target_pid(request: &StartRequest) -> Option<u32> {
+    if request.target_kind != TargetKind::Pid {
+        return None;
+    }
+
+    request.target.trim().parse().ok()
+}
+
 /// One retained line of session output.
-#[derive(Debug, Clone, PartialEq, Eq, Serialize)]
+#[derive(Debug, Clone, PartialEq, Serialize)]
 #[serde(rename_all = "camelCase")]
 pub struct SessionLogEntry {
     /// Owning session.
@@ -222,6 +286,20 @@ pub struct SessionLogEntry {
     pub level: LogLevel,
     /// The text, already truncated and marked.
     pub message: String,
+    /// What produced the entry: `log`, `send`, `error`, `meta`, or `detached`.
+    ///
+    /// `None` for a plain CLI stdout/stderr line, which is the legacy shape.
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub event_type: Option<String>,
+    /// The structured `send()` payload, when the entry came from one.
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub payload: Option<Value>,
+    /// Binary data carried beside the payload, base64, bounded.
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub data_base64: Option<String>,
+    /// Whether the line is runner chrome rather than script output.
+    #[serde(default, skip_serializing_if = "std::ops::Not::not")]
+    pub meta: bool,
 }
 
 /// RFC 3339 in UTC with millisecond precision, as every event field requires.

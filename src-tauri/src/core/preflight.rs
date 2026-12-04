@@ -35,7 +35,8 @@ use chrono::{SecondsFormat, Utc};
 use serde::Serialize;
 
 use crate::core::adb::{
-    versions_match, Adb, ProcessInfo, ServerStartRequest, ServerState, DEFAULT_SERVER_PATH,
+    is_safe_package_name, versions_match, Adb, DetectedProtection, ProcessInfo, ServerStartRequest,
+    ServerState, DEFAULT_SERVER_PATH,
 };
 use crate::core::toolchain::{Abi, ServerRequest, Tool, Toolchain};
 use crate::error::{AppError, ErrorCode, RecoveryAction, RecoveryKind};
@@ -162,6 +163,43 @@ impl PreflightCheck {
     }
 }
 
+/// One advisory that is not a pass/fail check.
+///
+/// The seven checks answer "can this run start". An advisory answers "what will
+/// surprise you once it has": a host without a UTF-8 Python environment, a
+/// device version that differs from the download target, or a packer that hides
+/// the classes the script wants to hook. None of them can fail the gate, because
+/// each one has a workaround the workbench performs for the user.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize)]
+#[serde(rename_all = "camelCase")]
+pub struct PreflightWarning {
+    /// Stable identifier, e.g. `host-encoding`.
+    pub id: String,
+    /// `info`, `warn`, or `error`.
+    pub severity: String,
+    /// What was found, in one line.
+    pub message: String,
+    /// What to do about it.
+    pub suggestion: String,
+}
+
+impl PreflightWarning {
+    /// Builds one advisory.
+    fn new(
+        id: &str,
+        severity: &str,
+        message: impl Into<String>,
+        suggestion: impl Into<String>,
+    ) -> Self {
+        Self {
+            id: id.to_owned(),
+            severity: severity.to_owned(),
+            message: message.into(),
+            suggestion: suggestion.into(),
+        }
+    }
+}
+
 /// How a script meets its target.
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize)]
 #[serde(rename_all = "snake_case")]
@@ -260,6 +298,13 @@ pub struct PreflightContext {
     /// `None` fails closed: the cache reuses a verified artifact but never
     /// installs one it cannot check.
     pub server_digest: Option<String>,
+    /// Version the default download target names, when the caller knows it.
+    ///
+    /// A host whose CLI is 16.5.9 while the pinned asset is 17.0.0 is a working
+    /// setup, not a failure: the device server matches the CLI, and only the
+    /// download default is behind. That is an advisory, so it travels here rather
+    /// than as an eighth check.
+    pub target_version: Option<String>,
 }
 
 impl PreflightContext {
@@ -272,6 +317,7 @@ impl PreflightContext {
             target: None,
             server_path: None,
             server_digest: None,
+            target_version: None,
         }
     }
 
@@ -302,6 +348,14 @@ impl PreflightContext {
         self.server_digest = Some(digest.into());
         self
     }
+
+    /// Supplies the version the default download target names.
+    #[must_use]
+    pub fn with_target_version(mut self, version: impl Into<String>) -> Self {
+        let version = version.into();
+        self.target_version = Some(version);
+        self
+    }
 }
 
 /// The outcome of one run: seven checks plus the facts they established.
@@ -326,6 +380,12 @@ pub struct PreflightReport {
     pub checked_at: String,
     /// Every check, in [`CheckId::ALL`] order.
     pub checks: Vec<PreflightCheck>,
+    /// Advisories that cannot fail the gate but change what a run should expect.
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    pub warnings: Vec<PreflightWarning>,
+    /// Packers and anti-analysis products the target APK ships.
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    pub protections: Vec<DetectedProtection>,
 }
 
 impl PreflightReport {
@@ -341,6 +401,8 @@ impl PreflightReport {
             target_available: false,
             checked_at: Utc::now().to_rfc3339_opts(SecondsFormat::Secs, true),
             checks: Vec::with_capacity(CheckId::ALL.len()),
+            warnings: Vec::new(),
+            protections: Vec::new(),
         }
     }
 
@@ -456,17 +518,23 @@ impl Preflight {
         report.cli_version = cli.value.clone();
         report.push(CheckId::Cli, cli);
 
+        let server = self.check_server(ctx, &mut report).await;
         let binary = self
-            .check_server_binary(report.abi.as_deref(), report.cli_version.as_deref())
+            .check_server_binary(
+                report.abi.as_deref(),
+                report.cli_version.as_deref(),
+                !server.is_failure(),
+                report.server_path.as_deref(),
+            )
             .await;
         report.push(CheckId::ServerBinary, binary);
-
-        let server = self.check_server(ctx, &mut report).await;
         report.push(CheckId::Server, server);
 
         let target = self.check_target(ctx).await;
         report.target_available = !target.is_failure();
         report.push(CheckId::Target, target);
+
+        self.add_advisories(ctx, &mut report).await;
 
         report.finish()
     }
@@ -514,6 +582,39 @@ impl Preflight {
                 "The Frida CLI did not resolve, so no server version can be matched",
             )
         })?;
+
+        let cached_present = Abi::normalize(&abi)
+            .ok()
+            .and_then(|normalized| self.toolchain.server().path_for(&version, normalized).ok())
+            .is_some_and(|path| path.is_file());
+
+        let has_explicit_digest = ctx
+            .server_digest
+            .as_deref()
+            .is_some_and(|digest| !digest.trim().is_empty());
+
+        // When no local artifact is cached yet and no explicit digest was
+        // supplied, reuse a matching-version `frida-server*` binary already on
+        // the device (e.g. `/data/local/tmp/frida-server-16`) before trying to
+        // download anything.
+        if !cached_present && !has_explicit_digest {
+            if let Some((matched_path, _)) = self
+                .adb
+                .find_matching_server_binary(serial, ctx.server_path.as_deref(), &version)
+                .await
+            {
+                self.adb
+                    .server_start(
+                        ServerStartRequest::new(serial)
+                            .with_remote_path(matched_path)
+                            .with_force_restart()
+                            .with_expected_version(version),
+                    )
+                    .await?;
+                return Ok(());
+            }
+        }
+
         let artifact = self.ensure_artifact(&version, &abi, ctx).await?;
 
         self.adb
@@ -550,11 +651,31 @@ impl Preflight {
         // `ensure` is a blocking download behind an injected transport: keeping
         // it off the async worker means a slow mirror cannot stall a session.
         let toolchain = Arc::clone(&self.toolchain);
-        let artifact = tokio::task::spawn_blocking(move || toolchain.server().ensure(&request))
-            .await
-            .map_err(|error| {
-                AppError::internal(format!("The server artifact task failed: {error}"))
-            })??;
+        let version_owned = version.to_owned();
+        let abi_owned = device_abi.to_owned();
+        let artifact = tokio::task::spawn_blocking(move || {
+            let cache = toolchain.server();
+            if request.digest.is_none() {
+                if let Ok(abi) = Abi::normalize(&abi_owned) {
+                    let is_cached = cache
+                        .path_for(&version_owned, abi)
+                        .ok()
+                        .is_some_and(|path| path.is_file());
+                    if !is_cached {
+                        if let Some(digest) =
+                            cache.lookup_github_release_digest(&version_owned, abi)
+                        {
+                            request = request.with_digest(digest);
+                        }
+                    }
+                }
+            }
+            cache.ensure(&request)
+        })
+        .await
+        .map_err(|error| {
+            AppError::internal(format!("The server artifact task failed: {error}"))
+        })??;
 
         Ok(artifact.path)
     }
@@ -639,7 +760,13 @@ impl Preflight {
     /// A read-only check: it looks at the cache and neither downloads nor
     /// re-hashes. The digest is re-verified by `ServerCache::ensure` when the
     /// artifact is actually pushed, so an unverified file never reaches a device.
-    async fn check_server_binary(&self, abi: Option<&str>, cli: Option<&str>) -> CheckOutcome {
+    async fn check_server_binary(
+        &self,
+        abi: Option<&str>,
+        cli: Option<&str>,
+        server_running_match: bool,
+        running_server_path: Option<&str>,
+    ) -> CheckOutcome {
         let Some(device_abi) = abi else {
             return CheckOutcome::fail(
                 "The device ABI is unknown, so no server artifact can be selected",
@@ -668,6 +795,10 @@ impl Preflight {
             Err(error) => CheckOutcome::fail(error.message, CheckId::ServerBinary.action()),
             Ok(path) if path.is_file() => {
                 CheckOutcome::pass_with(path.display().to_string(), path.display().to_string())
+            }
+            Ok(_) if server_running_match => {
+                let remote = running_server_path.unwrap_or(DEFAULT_SERVER_PATH);
+                CheckOutcome::pass_with(format!("On device: {remote}"), remote.to_owned())
             }
             Ok(_) => CheckOutcome::fail(
                 format!("No Frida {version} server for {} is cached", abi.as_str()),
@@ -797,6 +928,96 @@ impl Preflight {
         }
     }
 
+    /// Records the advisories that cannot fail the gate.
+    ///
+    /// Three sources, three questions: can this host print a Chinese log line,
+    /// does the device version differ from the download default, and does the
+    /// target ship a packer that hides the classes the script wants.
+    async fn add_advisories(&self, ctx: &PreflightContext, report: &mut PreflightReport) {
+        if let Some(warning) = self.host_encoding_warning() {
+            report.warnings.push(warning);
+        }
+
+        if let Some(warning) = target_version_warning(
+            ctx,
+            report.cli_version.as_deref(),
+            report.server_version.as_deref(),
+        ) {
+            report.warnings.push(warning);
+        }
+
+        // A device that is not reachable cannot be introspected; the packaging
+        // advisory is the one probe that needs the device to answer.
+        if !report.failed(CheckId::Device) {
+            self.add_protection_advisory(ctx, report).await;
+        }
+    }
+
+    /// Whether this host can print non-ASCII text through Python.
+    ///
+    /// Windows consoles default to cp936/cp1252, and Python 3.7+ only switches to
+    /// UTF-8 with `PYTHONIOENCODING` or `PYTHONUTF8`. Managed sessions set both,
+    /// so the advisory is informational: it explains why a manual `frida` run
+    /// fails on the same script.
+    fn host_encoding_warning(&self) -> Option<PreflightWarning> {
+        let platform = self.toolchain.platform();
+        let encoding = platform.env_var("PYTHONIOENCODING").unwrap_or_default();
+        let utf8_mode = platform.env_var("PYTHONUTF8").unwrap_or_default();
+
+        let lowered = encoding.to_ascii_lowercase();
+        let encoding_is_utf8 = lowered.contains("utf-8") || lowered.contains("utf8");
+        let mode_is_utf8 = matches!(utf8_mode.trim(), "1" | "true" | "yes" | "on");
+
+        if encoding_is_utf8 || mode_is_utf8 {
+            return None;
+        }
+
+        Some(PreflightWarning::new(
+            "host-encoding",
+            "info",
+            "This host has no UTF-8 Python environment configured, so a manual `frida` run can fail on non-ASCII output",
+            "Sessions started here already set PYTHONIOENCODING=utf-8 and PYTHONUTF8=1; set the same two variables before running `frida` by hand",
+        ))
+    }
+
+    /// Whether the target APK ships a packer or an anti-analysis library.
+    async fn add_protection_advisory(&self, ctx: &PreflightContext, report: &mut PreflightReport) {
+        let Some(target) = ctx.target.as_ref() else {
+            return;
+        };
+
+        if target.kind != TargetKind::Package || !is_safe_package_name(&target.value) {
+            return;
+        }
+
+        let Ok(protection_report) = self
+            .adb
+            .inspect_apk_protections(ctx.serial.trim(), target.value.trim())
+            .await
+        else {
+            return;
+        };
+
+        if protection_report.is_clean() {
+            return;
+        }
+
+        let suggestion = protection_report
+            .protections
+            .iter()
+            .map(|protection| protection.hook_advice.clone())
+            .next()
+            .unwrap_or_else(|| "Hook after the app's own loader has run".to_owned());
+
+        report.warnings.push(PreflightWarning::new(
+            "packer-antidebug",
+            "warn",
+            protection_report.summary.clone(),
+            suggestion,
+        ));
+        report.protections = protection_report.protections;
+    }
+
     /// The version the resolved desktop CLI reports.
     fn cli_version(&self) -> Option<String> {
         self.toolchain
@@ -804,6 +1025,46 @@ impl Preflight {
             .ok()
             .map(|binding| binding.version.to_string())
     }
+}
+
+/// The advisory a version drift between the CLI and the download default earns.
+///
+/// Not a failure: the device server matches the CLI, which is what a run needs.
+/// The download default only decides what a *future* install fetches.
+fn target_version_warning(
+    ctx: &PreflightContext,
+    cli_version: Option<&str>,
+    server_version: Option<&str>,
+) -> Option<PreflightWarning> {
+    let pinned = ctx
+        .target_version
+        .as_deref()
+        .map(str::trim)
+        .filter(|version| !version.is_empty())?;
+    let cli = cli_version.map(str::trim).filter(|cli| !cli.is_empty())?;
+
+    if versions_match(cli, pinned) {
+        return None;
+    }
+
+    let device = server_version
+        .map(str::trim)
+        .filter(|server| !server.is_empty())
+        .map_or_else(
+            || "the device server".to_owned(),
+            |server| format!("the device server {server}"),
+        );
+
+    Some(PreflightWarning::new(
+        "target-version-drift",
+        "info",
+        format!(
+            "The desktop CLI is {cli} and {device}; the default download target is {pinned}"
+        ),
+        format!(
+            "Nothing to fix for this run: the CLI and the server must match, and they do. Pin {pinned} only when fetching a new server artifact"
+        ),
+    ))
 }
 
 /// One check's result before it is folded into a report.

@@ -272,6 +272,43 @@ impl ServerCache {
         }
     }
 
+    /// Queries the official GitHub Releases API for a published SHA-256 digest
+    /// of `(version, abi)` when using the default GitHub releases mirror.
+    ///
+    /// Returns `None` for custom mirrors, offline hosts, or older Frida
+    /// releases that predate GitHub's release asset digest field — callers
+    /// still fail closed in [`Self::ensure`] when no digest is available.
+    #[must_use]
+    pub fn lookup_github_release_digest(&self, version: &str, abi: Abi) -> Option<String> {
+        let version = usable_version(version).ok()?;
+        let base = self.mirror_base_url.trim_end_matches('/');
+        if !base.eq_ignore_ascii_case(DEFAULT_MIRROR_BASE_URL) {
+            return None;
+        }
+
+        let api_url = format!("https://api.github.com/repos/frida/frida/releases/tags/{version}");
+        let mut sink = BoundedVec::new(2 * 1024 * 1024);
+        self.transport
+            .download(&api_url, &mut sink, &mut |_, _| {})
+            .ok()?;
+
+        let release: GitHubRelease = serde_json::from_slice(&sink.bytes).ok()?;
+        let target_name = self.asset_name(&version, abi);
+        let raw_digest = release
+            .assets
+            .into_iter()
+            .find(|asset| asset.name == target_name)
+            .and_then(|asset| asset.digest)?;
+
+        let hex = raw_digest
+            .trim()
+            .strip_prefix("sha256:")
+            .or_else(|| raw_digest.trim().strip_prefix("SHA256:"))
+            .unwrap_or(raw_digest.trim());
+
+        normalize_sha256(hex)
+    }
+
     /// Returns the artifact for `request`, downloading only when it is missing
     /// or no longer verifies.
     ///
@@ -497,8 +534,58 @@ fn expected_digest(digest: Option<&str>) -> Result<String, AppError> {
             ErrorCode::ChecksumMismatch,
             "The server artifact has no SHA-256 digest to verify",
         )
-        .with_detail("refusing to install an artifact the mirror did not publish a digest for")
+        .with_detail(
+            "refusing to install an artifact without a published SHA-256 digest; \
+             supply the digest in Settings -> Server cache or place a matching frida-server on the device",
+        )
+        .with_recovery(RecoveryAction::new(RecoveryKind::OpenSettings).with_target("server"))
     })
+}
+
+/// Subset of the GitHub Releases API payload needed to read asset digests.
+#[derive(Debug, Deserialize)]
+struct GitHubRelease {
+    #[serde(default)]
+    assets: Vec<GitHubReleaseAsset>,
+}
+
+#[derive(Debug, Deserialize)]
+struct GitHubReleaseAsset {
+    name: String,
+    #[serde(default)]
+    digest: Option<String>,
+}
+
+/// Bounded in-memory sink so a metadata response cannot grow without limit.
+struct BoundedVec {
+    bytes: Vec<u8>,
+    limit: usize,
+}
+
+impl BoundedVec {
+    fn new(limit: usize) -> Self {
+        Self {
+            bytes: Vec::new(),
+            limit,
+        }
+    }
+}
+
+impl Write for BoundedVec {
+    fn write(&mut self, buf: &[u8]) -> std::io::Result<usize> {
+        if self.bytes.len().saturating_add(buf.len()) > self.limit {
+            return Err(std::io::Error::new(
+                std::io::ErrorKind::InvalidData,
+                "release metadata exceeded size limit",
+            ));
+        }
+        self.bytes.extend_from_slice(buf);
+        Ok(buf.len())
+    }
+
+    fn flush(&mut self) -> std::io::Result<()> {
+        Ok(())
+    }
 }
 
 /// A version string that is safe to use as a path component.
@@ -898,5 +985,43 @@ mod tests {
 
         assert_eq!(artifact.source, url);
         assert_eq!(harness.http().calls(), [url]);
+    }
+
+    #[test]
+    fn lookup_github_release_digest_extracts_published_sha256_and_skips_custom_mirrors() {
+        let harness = Harness::new();
+        let digest = sha256_of(PAYLOAD);
+        let api_url = format!("https://api.github.com/repos/frida/frida/releases/tags/{VERSION}");
+        let body = serde_json::json!({
+            "assets": [
+                {
+                    "name": format!("frida-server-{VERSION}-android-arm64.xz"),
+                    "digest": format!("sha256:{digest}")
+                },
+                {
+                    "name": format!("frida-server-{VERSION}-android-arm.xz"),
+                    "digest": null
+                }
+            ]
+        });
+        harness
+            .http()
+            .serve(&api_url, serde_json::to_vec(&body).expect("json"));
+
+        let official = harness.server_cache(DEFAULT_MIRROR_BASE_URL);
+        assert_eq!(
+            official.lookup_github_release_digest(VERSION, Abi::Arm64),
+            Some(digest)
+        );
+        assert_eq!(
+            official.lookup_github_release_digest(VERSION, Abi::Arm),
+            None
+        );
+
+        let custom = harness.server_cache("https://mirror.example/frida");
+        assert_eq!(
+            custom.lookup_github_release_digest(VERSION, Abi::Arm64),
+            None
+        );
     }
 }

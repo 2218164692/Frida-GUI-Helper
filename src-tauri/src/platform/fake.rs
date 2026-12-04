@@ -253,6 +253,13 @@ impl FakePlatform {
         if let Some(parent) = path.parent() {
             fs::create_dir_all(parent).expect("the command script directory is created");
         }
+        // A `.cmd` file with bare LF endings is misparsed by `cmd`: it cuts long
+        // lines and loses a character of the next one, which turns a fixture that
+        // reads stdin into a syntax error. Normalising here keeps every stub
+        // readable in the test that writes it.
+        #[cfg(windows)]
+        let body = body.replace("\r\n", "\n").replace('\n', "\r\n");
+
         fs::write(&path, body).expect("the command script is written");
 
         #[cfg(unix)]

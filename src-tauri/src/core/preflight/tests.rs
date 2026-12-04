@@ -730,6 +730,63 @@ async fn repairing_the_binary_fails_closed_when_no_digest_is_known() {
 }
 
 #[tokio::test]
+async fn repairing_server_reuses_a_matching_sibling_binary_already_on_the_device() {
+    let harness = Harness::new();
+    let sibling = "/data/local/tmp/frida-server-16";
+    harness
+        .executor()
+        .reply("devices -l", Reply::ok(DEVICE_ROW))
+        .reply("shell su -c 'id'", Reply::ok("uid=0(root)\n"))
+        .reply(
+            "shell getprop ro.product.cpu.abilist",
+            Reply::ok("arm64-v8a\n"),
+        )
+        .replies(
+            "pidof frida-server",
+            [Reply::silent(), Reply::ok("5555"), Reply::ok("5555")],
+        )
+        .reply("ps -A | grep", Reply::ok(""))
+        .reply(
+            "if [ -f '/data/local/tmp/frida-server' ]; then printf",
+            Reply::ok(DEFAULT_SERVER_PATH),
+        )
+        .reply(
+            "for f in '/data/local/tmp'/frida-server*",
+            Reply::ok(format!("{DEFAULT_SERVER_PATH}\n{sibling}\n")),
+        )
+        .reply(
+            format!("shell {DEFAULT_SERVER_PATH} --version"),
+            Reply::ok("17.99.0\n"),
+        )
+        .reply(
+            format!("shell {sibling} --version"),
+            Reply::ok(FRIDA_VERSION),
+        )
+        .reply("shell chmod 755", Reply::ok(""))
+        .reply("su -c 'rm -f", Reply::ok(""))
+        .reply("readlink /proc/5555/exe", Reply::ok(format!("{sibling}\n")))
+        .reply("shell ps -A", Reply::ok(PS_ROWS));
+
+    let after = engine(&harness)
+        .repair(CheckId::Server, &context())
+        .await
+        .expect("repair starts matching sibling binary without downloading");
+
+    assert!(after.ready, "repaired report should be ready: {after:?}");
+    assert_eq!(after.server_path.as_deref(), Some(sibling));
+    assert_eq!(after.server_version.as_deref(), Some(FRIDA_VERSION));
+    assert_eq!(
+        after.check(CheckId::ServerBinary).expect("binary").status,
+        CheckStatus::Pass
+    );
+    assert_eq!(
+        after.check(CheckId::Server).expect("server").status,
+        CheckStatus::Pass
+    );
+    assert!(!harness.executor().saw("push"));
+}
+
+#[tokio::test]
 async fn a_report_serialises_with_camel_case_fields_and_every_check() {
     let harness = Harness::new();
     harness.seed_server_artifact(FRIDA_VERSION, Abi::Arm64);
@@ -749,4 +806,184 @@ async fn a_report_serialises_with_camel_case_fields_and_every_check() {
     assert!(value["checkedAt"]
         .as_str()
         .is_some_and(|at| at.ends_with('Z')));
+}
+
+#[tokio::test]
+async fn advisories_never_change_the_seven_checks_or_the_gate() {
+    let harness = Harness::new();
+    healthy_device(&harness, FRIDA_VERSION);
+
+    let report = engine(&harness).run(&context()).await;
+
+    assert_eq!(CheckId::ALL.len(), 7, "the contract still has seven checks");
+    assert_eq!(report.checks.len(), 7, "every check is reported");
+    assert!(report.ready, "a healthy device is ready: {report:?}");
+    assert_eq!(
+        report
+            .checks
+            .iter()
+            .map(|check| check.id)
+            .collect::<Vec<_>>(),
+        CheckId::ALL.to_vec(),
+        "the report order is the contract order"
+    );
+}
+
+#[tokio::test]
+async fn a_host_without_a_utf8_python_environment_gets_an_informational_advisory() {
+    let harness = Harness::new();
+    healthy_device(&harness, FRIDA_VERSION);
+
+    let report = engine(&harness).run(&context()).await;
+
+    let warning = report
+        .warnings
+        .iter()
+        .find(|warning| warning.id == "host-encoding")
+        .expect("an unset encoding is worth telling the user about");
+    assert_eq!(warning.severity, "info");
+    assert!(
+        warning.suggestion.contains("PYTHONIOENCODING"),
+        "{}",
+        warning.suggestion
+    );
+    assert!(report.ready, "an advisory is never a failure");
+}
+
+#[tokio::test]
+async fn a_host_that_already_sets_utf8_gets_no_encoding_advisory() {
+    let harness = Harness::new();
+    harness.platform().set_env("PYTHONIOENCODING", "utf-8");
+    healthy_device(&harness, FRIDA_VERSION);
+
+    let report = engine(&harness).run(&context()).await;
+
+    assert!(
+        !report
+            .warnings
+            .iter()
+            .any(|warning| warning.id == "host-encoding"),
+        "a configured host needs no advice: {:?}",
+        report.warnings
+    );
+
+    harness.platform().set_env("PYTHONUTF8", "1");
+    harness.platform().set_env("PYTHONIOENCODING", "cp936");
+    let report = engine(&harness).run(&context()).await;
+    assert!(
+        !report
+            .warnings
+            .iter()
+            .any(|warning| warning.id == "host-encoding"),
+        "PYTHONUTF8=1 is enough on its own"
+    );
+}
+
+#[tokio::test]
+async fn a_version_drift_from_the_download_target_is_an_advisory() {
+    let harness = Harness::new();
+    healthy_device(&harness, FRIDA_VERSION);
+    let drifting = context().with_target_version("99.0.0");
+
+    let report = engine(&harness).run(&drifting).await;
+
+    let warning = report
+        .warnings
+        .iter()
+        .find(|warning| warning.id == "target-version-drift")
+        .expect("a different download target is worth telling the user about");
+    assert_eq!(warning.severity, "info");
+    assert!(
+        warning.message.contains("99.0.0") && warning.message.contains(FRIDA_VERSION),
+        "{}",
+        warning.message
+    );
+    assert!(
+        report.ready,
+        "the CLI and the server match, so the run is fine: {report:?}"
+    );
+
+    let aligned = context().with_target_version(FRIDA_VERSION);
+    let report = engine(&harness).run(&aligned).await;
+    assert!(
+        !report
+            .warnings
+            .iter()
+            .any(|warning| warning.id == "target-version-drift"),
+        "a matching target needs no advice"
+    );
+}
+
+#[tokio::test]
+async fn a_packed_apk_adds_a_warning_and_the_protection_list() {
+    let harness = Harness::new();
+    healthy_device(&harness, FRIDA_VERSION);
+    harness.executor().reply(
+        "unzip -l '/data/app/~~a==/com.example.app-1==/base.apk'",
+        Reply::ok(
+            "Archive: base.apk\n\
+             lib/arm64-v8a/libjiagu_v7.so\n\
+             classes.dex\n",
+        ),
+    );
+
+    let report = engine(&harness).run(&context()).await;
+
+    assert_eq!(report.protections.len(), 1, "{report:?}");
+    assert_eq!(report.protections[0].vendor, "360 Jiagu");
+    assert!(
+        !report.protections[0].hook_advice.is_empty(),
+        "a warning without advice is noise"
+    );
+
+    let warning = report
+        .warnings
+        .iter()
+        .find(|warning| warning.id == "packer-antidebug")
+        .expect("a packed APK is worth a warning");
+    assert_eq!(warning.severity, "warn");
+    assert!(warning.message.contains("360 Jiagu"), "{}", warning.message);
+    assert!(
+        warning.suggestion.contains("loader") || warning.suggestion.contains("decrypt"),
+        "{}",
+        warning.suggestion
+    );
+    assert!(
+        report.ready,
+        "a packer is advice, not a failed precondition: {report:?}"
+    );
+}
+
+#[tokio::test]
+async fn a_clean_apk_adds_no_protection_warning() {
+    let harness = Harness::new();
+    healthy_device(&harness, FRIDA_VERSION);
+    harness.executor().reply(
+        "unzip -l",
+        Reply::ok("classes.dex\nlib/arm64-v8a/libnative.so\n"),
+    );
+
+    let report = engine(&harness).run(&context()).await;
+
+    assert!(report.protections.is_empty());
+    assert!(!report
+        .warnings
+        .iter()
+        .any(|warning| warning.id == "packer-antidebug"));
+}
+
+#[tokio::test]
+async fn no_packaging_probe_runs_without_a_reachable_device() {
+    let harness = Harness::new();
+    // Nothing is routed: the device check fails, so the packaging advisory must
+    // not add device calls to a run that could not reach the device anyway.
+    let report = engine(&harness).run(&context()).await;
+
+    assert!(!report.ready);
+    assert!(report.protections.is_empty());
+    assert_eq!(
+        harness.executor().calls(),
+        ["adb devices -l"],
+        "no probe may follow a failed device check"
+    );
 }
