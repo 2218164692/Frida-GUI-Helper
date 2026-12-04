@@ -10,11 +10,15 @@ row of tabs.
 
 > Use this tool only on devices and applications you own or are explicitly
 > authorized to test.
+>
+> **Branch note:** Active development lives on the `v2.0` branch (Tauri 2 + Rust + Vue 3). The legacy `v1.0.x` (Go + Wails) line is archived and no longer maintained.
 
 ## Features
 
+- **Built-in Frida MCP Server (32 tools, 4 resources, 2 prompts).** Starts automatically on loopback (`http://127.0.0.1:27045/mcp`, Bearer Token auth, Streamable HTTP) so external AI agents (Claude Code, Cursor, Codex, etc.) can inspect devices, run pre-flight checks, manage `frida-server`, inspect APK packers, save/run scripts, call `rpc.exports`, evaluate JS inside live sessions, read filtered/aggregated logs, and collect crash evidence — sharing live state with the desktop UI.
+- **Non-REPL structured Python bridge.** Bypasses `frida-tools`'s interactive REPL (`repl.py`) when a sibling Python interpreter with `frida` is present, eliminating Windows cp936 crashes, Chinese mojibake, and 11-line CLI banners while delivering structured `send()` payloads, exact target PIDs, `call_rpc`, and `eval_in_session` (with automatic UTF-8 CLI fallback).
 - Android device discovery over USB or Wi-Fi, with Root, ABI, SELinux, and
-  `frida-server` status.
+  `frida-server` status, plus APK packer/anti-debug detection and automatic crash evidence collection.
 - App and process lists with Attach and Spawn actions.
 - One-click `frida-server` push, start, restart, and stop, with an exact
   desktop/device version comparison.

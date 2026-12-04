@@ -8,11 +8,15 @@ Vue 3 + TypeScript + Tailwind v4 + CodeMirror 6 前端，把设备扫描、
 在多个页签之间来回切换。
 
 > 请仅在你拥有或已获得明确授权的设备和应用上使用本工具。
+>
+> **分支说明：** 2.0 活跃开发分支为 `v2.0`（Tauri 2 + Rust + Vue 3），旧版 `v1.0.x`（Go + Wails）已归档且不再维护。
 
 ## 功能特性
 
+- **内置 Frida MCP 服务（32 个工具、4 个资源、2 个提示模板）**：打开软件自动在本地回环（`http://127.0.0.1:27045/mcp`，Bearer Token 鉴权，Streamable HTTP）启动，支持 Claude Code、Cursor、Codex 等外部 Agent 完整接管预检、设备与 `frida-server` 管理、APK 加固探测、脚本编写入库、注入运行、会话内 RPC/Eval、正则/聚合日志读取与崩溃自动取证，并与桌面端实时共享状态。
+- **非 REPL 结构化 Python 桥接引擎**：自动绑定与 `frida` CLI 同环境的 Python 解释器，绕过 `frida-tools` 交互式 REPL，彻底解决 Windows cp936 崩溃、中文乱码与 11 行 CLI Banner 噪声，输出结构化 `send()` 载荷、真实目标 PID 及会话内 `call_rpc` / `eval_in_session`（无匹配解释器时自动降级回 UTF-8 CLI 模式）。
 - 通过 ADB 发现 USB / Wi-Fi 设备，并展示 Root、ABI、SELinux 和
-  `frida-server` 状态。
+  `frida-server` 状态，内置 APK 加固/反调试识别与崩溃证据自动采集。
 - 展示 App 和进程列表，支持 Attach 与 Spawn。
 - 一键推送、启动、重启和停止 `frida-server`，并精确比对电脑端与设备端版本。
 - **系统优先的工具链**：`adb` 与 `frida` 默认从 `PATH`、已激活的 venv、conda、

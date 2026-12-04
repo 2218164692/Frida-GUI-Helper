@@ -100,6 +100,8 @@ src-tauri/
       storage.rs            # profiles, settings, local scripts, trust store
       codeshare.rs          # search, fetch, review, fingerprint trust
       script_hub.rs         # embedded, versioned script catalog
+      mcp.rs                # loopback JSON-RPC endpoint for outside agents
+      mcp/                  # internals: http transport, protocol, tools, resources
     commands/
       mod.rs                # invoke_handler registration
       health.rs             # M0 tracer bullet: get_app_info
@@ -121,13 +123,13 @@ frontend/
     lib/tauri-api.ts        # the only @tauri-apps/api import
     lib/errors.ts           # AppError guards + recovery dispatch
     stores/                 # module-scoped reactive stores
-    domain/                 # pure: palette catalog, script catalog, log filter, follow-tail, finding, param form
+    domain/                 # pure: palette catalog, script catalog, log filter, follow-tail, finding, param form, mcp client config
     components/
       layout/  device/  editor/  params/  terminal/
       command-palette/  preflight/  profiles/  scripts/  codeshare/  settings/  ui/
 ```
 
-**Current tree (M3 complete).** `src-tauri/` holds the Rust core and the 41
+**Current tree (M3 complete).** `src-tauri/` holds the Rust core and the 45
 command adapters; `frontend/` holds the Vue workbench; `docs/` holds the
 contract. Product metadata: [`VERSION`](../VERSION) and
 [`FRIDA_VERSION`](../FRIDA_VERSION). Gates and tooling:
@@ -279,10 +281,26 @@ impl Adb {
     pub async fn shell(&self, serial: &str, argv: &[&str]) -> Result<ShellOutput, AppError>;
     pub async fn push(&self, serial: &str, local: &Path, remote: &str) -> Result<String, AppError>;
     pub async fn forward(&self, serial: &str, local: u16, remote: u16) -> Result<(), AppError>;
-    // probes: probe_root, probe_abi, getprop, selinux_mode, package_installed
+    // probes: probe_root, probe_abi, getprop, selinux_mode, package_installed,
+    //         logcat_tail, read_server_log
     // lifecycle: server_status, server_start, server_stop, server_pid,
-    //            find_server_binary
+    //            find_server_binary, find_matching_server_binary
+    // evidence:  collect_crash_evidence, inspect_apk_protections
 }
+
+pub struct CrashEvidence { pub serial: String, pub package: Option<String>,
+                           pub collected_at: String, pub crash_logcat: Vec<String>,
+                           pub runtime_logcat: Vec<String>, pub dropbox: Vec<String>,
+                           pub app_crash_logs: Vec<AppCrashFile>, pub summary: String }
+pub struct AppCrashFile { pub path: String, pub lines: Vec<String> }
+
+pub struct ApkProtectionReport { pub serial: String, pub package: String,
+                                 pub apk_paths: Vec<String>,
+                                 pub protections: Vec<DetectedProtection>,
+                                 pub safe_to_hook_app_classes: bool, pub summary: String }
+pub struct DetectedProtection { pub vendor: String, pub category: String,
+                                pub indicators: Vec<String>, pub risk_level: String,
+                                pub hook_advice: String }
 ```
 
 - **Implementation hides:** `adb devices -l` and `ps` parsing, multi-device
@@ -297,6 +315,28 @@ impl Adb {
 - **Depth:** the UI asks for devices/apps/processes; parsing quirks and OEM
   differences stay here. `push` returns the path it actually wrote, because a
   directory target appends a file name.
+- **Discovery is one rule, applied everywhere.** `find_server_binary` resolves a
+  candidate to the first executable it holds — the path itself, then
+  `frida-server`, `frida-server-bin`, then any `frida-server-*` sibling — and
+  every caller (pre-flight, operations, `server_start`) goes through it, so a
+  phone that keeps `/data/local/tmp/frida-server-16` beside the default starts
+  the same binary the checks inspected. `find_matching_server_binary` adds the
+  version constraint without touching the device: it walks the same candidates
+  plus each sibling in the same directory and answers only when `--version`
+  matches the desktop CLI.
+- **Crash evidence is best-effort and never interpolated.**
+  `collect_crash_evidence` reads four independent sources — `logcat -b crash`
+  (80 lines), the `AndroidRuntime`/`DEBUG`/`libc` buffer (120), the system
+  dropbox report (60) and the app's own crash files — and a source the device
+  denies is empty rather than fatal, because losing the two sources it *could*
+  read would lose the diagnosis. A package name that is not a dotted identifier
+  never reaches a device path, so it cannot name `..` or a second command.
+- **Protection inspection is advisory, not a gate.**
+  `inspect_apk_protections` runs read-only `pm path` / `unzip -l` / `ls`,
+  matches the entry list against the curated packer table, and reports
+  `safe_to_hook_app_classes: false` for a packer or dex-protector. A device that
+  refuses a listing produces a clean report; the only error is a package name
+  that is not a package name.
 
 ### 4.4 `frida` — session engine (M1)
 
@@ -305,11 +345,32 @@ impl Frida {
     pub async fn start(&self, req: StartRequest) -> Result<SessionInfo, AppError>;
     pub async fn stop(&self, id: &SessionId) -> Result<SessionInfo, AppError>;
     pub async fn restart(&self, id: &SessionId) -> Result<SessionInfo, AppError>;
+    pub async fn restart_with_overrides(&self, id: &SessionId, o: RestartOverrides)
+        -> Result<SessionInfo, AppError>;
+    pub async fn wait_ready(&self, id: &SessionId, timeout: Duration)
+        -> Result<SessionInfo, AppError>;
+    pub async fn call_rpc(&self, id: &SessionId, method: &str, args: Vec<Value>,
+                          timeout: Duration) -> Result<Value, AppError>;
+    pub async fn eval_in_session(&self, id: &SessionId, code: &str, timeout: Duration)
+        -> Result<Value, AppError>;
+    pub async fn list_rpc_exports(&self, id: &SessionId, timeout: Duration)
+        -> Result<Vec<String>, AppError>;
     pub fn list(&self) -> Vec<SessionInfo>;
+    pub fn get(&self, id: &SessionId) -> Option<SessionInfo>;
+    pub fn active_for_target(&self, serial: &str, target: &str, pid: Option<u32>)
+        -> Vec<SessionInfo>;
+    pub fn attach_crash_evidence(&self, id: &SessionId, evidence: Value);
     pub fn logs(&self, id: &SessionId, after_seq: Option<u64>) -> Result<Vec<SessionLogEntry>, AppError>;
     pub fn clear_history(&self) -> usize;
     pub async fn stop_all_and_wait(&self, timeout: Duration) -> usize;
 }
+
+pub struct RestartOverrides { pub script_source: Option<String>,
+                              pub script_name: Option<String>,
+                              pub script_id: Option<String>,
+                              pub values: Option<ParamValues>, pub merge_values: bool,
+                              pub extra_args: Option<Vec<String>>,
+                              pub env: Option<BTreeMap<String, String>> }
 
 pub struct StartRequest {
     pub serial: String,                 // never empty, never implicit
@@ -319,6 +380,9 @@ pub struct StartRequest {
     pub script_name: String,            // `custom-script` when blank
     pub script_source: String,          // rendered, then written to disk
     pub values: ParamValues,            // @frida-gui values
+    pub script_id: Option<String>,      // workbook script, a display key only
+    pub extra_args: Vec<String>,        // a CLI-only flag forces CLI mode
+    pub env: BTreeMap<String, String>,  // applied over the UTF-8 defaults
 }
 
 pub struct SessionInfo {
@@ -328,7 +392,22 @@ pub struct SessionInfo {
     pub state: SessionState,            // starting | running | stopping | exited | failed
     pub started_at: String, pub ended_at: Option<String>, pub duration_ms: u64,
     pub exit_reason: Option<ExitReason>, // stopped | cancelled | completed | failed
-    pub exit_code: Option<i32>, pub error: Option<String>, pub log_count: usize,
+    pub exit_code: Option<i32>, pub error: Option<String>,
+    pub pid: Option<u32>,               // learned from the runner's ready frame
+    pub script_id: Option<String>, pub values: ParamValues,
+    pub last_event_at: Option<String>,  // silence, not death
+    pub runner: Option<String>,         // `bridge` | `cli`
+    pub crash_evidence: Option<Value>,  // collected, or attached by a caller
+    pub log_count: usize,
+}
+
+pub struct SessionLogEntry {
+    pub session_id: SessionId, pub sequence: u64, pub timestamp: String,
+    pub stream: LogStream, pub level: LogLevel, pub message: String,
+    pub event_type: Option<String>,     // log | send | error | meta | detached
+    pub payload: Option<Value>,         // the structured send() payload
+    pub data_base64: Option<String>,    // the binary argument, bounded
+    pub meta: bool,                     // runner chrome, not script output
 }
 ```
 
@@ -361,6 +440,41 @@ pub struct SessionInfo {
   scripts, and cleanup are invisible. The only seams are `Platform` (process,
   paths, permissions) and `CliResolver` (the toolchain in the product, a stub CLI
   in tests) plus `EventSink`.
+- **UTF-8 is injected, not assumed.** Every child gets `PYTHONIOENCODING=utf-8`
+  and `PYTHONUTF8=1` before the caller's own `env` is layered on top, because
+  Python on Windows defaults its streams to the console code page and a script
+  that logs Chinese text dies with `UnicodeEncodeError` *inside* the transport
+  thread — which Frida reports as a dead session. The caller may override either
+  variable deliberately; it can never lose them silently. Both runners get them,
+  because the plain CLI is a Python program too.
+- **Two runners, one engine.** `Launch` picks per request. The embedded Python
+  bridge (`frida/bridge.py`, `include_str!`-ed by `frida/bridge.rs`) is preferred
+  because it is the only runner that can report a pid, a structured `send()`
+  payload, or an RPC result: it speaks line-oriented frames prefixed
+  `__FG_EVENT__:` and never draws a banner. It is refused — never half-used —
+  when the CLI has no owning interpreter (discovery reads the shebang, the CLI's
+  own directory, and the parent of `Scripts`/`bin`; it never asks `PATH`), when a
+  lazy, cached `python -c "import frida"` probe fails, or when the caller passed
+  a flag only the CLI understands (`args::bridge_runtime`). The plain CLI is the
+  fallback: its banner, prompt, and Python `repr()` payloads are recognised by
+  `bridge::is_cli_banner_line` and retained as `meta` lines, so the terminal
+  still shows them while `lastEventAt` counts only real output.
+- **Asynchrony is explicit.** `start` returning `running` and the script having
+  *attached* are different questions: `wait_ready` is what answers the second, and
+  conflating them shows the user a lie during a slow attach.
+- **One live script, addressed three ways.** `call_rpc` invokes an export the
+  script declares through `rpc.exports`, `eval_in_session` evaluates JavaScript in
+  the same realm, and `list_rpc_exports` enumerates the exports with the runner's
+  internal helpers removed. All three are bridge-only: on a CLI session they
+  refuse with an error that says so rather than pretending there is no export.
+  `restart_with_overrides` re-runs the original immutable request with a new
+  script, values (replaced or merged), flags, or environment.
+- **Two target facts the registry can answer.** `active_for_target` reports every
+  live session on a serial/target pair, consulting the pid when one is known
+  because it is the strongest identity — two process names can collide and a
+  package can be renamed between runs. `attach_crash_evidence` records evidence
+  a caller collected, best-effort: an unknown id is a no-op, since losing evidence
+  about a session that already ended is the worse outcome.
 
 ### 4.5 `preflight` — preconditions (M1)
 
@@ -370,6 +484,18 @@ impl Preflight {
     pub async fn run(&self, ctx: &PreflightContext) -> PreflightReport;
     pub async fn repair(&self, check: CheckId, ctx: &PreflightContext) -> Result<PreflightReport, AppError>;
 }
+
+pub struct PreflightReport {
+    pub ready: bool, pub device_serial: String, pub abi: Option<String>,
+    pub cli_version: Option<String>, pub server_version: Option<String>,
+    pub server_path: Option<String>, pub target_available: bool,
+    pub checked_at: String, pub checks: Vec<PreflightCheck>,
+    pub warnings: Vec<PreflightWarning>,        // cannot fail the gate
+    pub protections: Vec<DetectedProtection>,   // packers the target ships
+}
+
+pub struct PreflightWarning { pub id: String, pub severity: String,
+                              pub message: String, pub suggestion: String }
 ```
 
 - **Implementation hides:** the seven checks (device/ADB authorization, root,
@@ -380,8 +506,21 @@ impl Preflight {
   preflight never mutates the device except through `repair`. All seven checks
   are always present, in `CheckId::ALL` order: a short-circuited check is
   reported as not checked, never omitted.
-- **Depth:** one report drives the header badge, the dialog, and the optional
-  automatic pre-injection check.
+- **The seven checks are unchanged; the report grew two advisory fields.**
+  `warnings` and `protections` answer what will *surprise* a run, never whether it
+  may start, so nothing in them can flip `ready`. Three sources, three
+  identifiers: `host-encoding` (`info` — no UTF-8 `PYTHONIOENCODING` or
+  `PYTHONUTF8` on this host, so a hand-run `frida` may fail on non-ASCII output);
+  `target-version-drift` (`info` — the CLI and the server match each other but not
+  the default download target, which only decides what a *future* install fetches);
+  and `packer-antidebug` (`warn` — the target APK ships a packer or anti-analysis
+  product, with that product's `hook_advice` as the suggestion).
+  The protection probe runs only for a package target with a valid package name,
+  and only when the device check passed: a phone that is not reachable cannot be
+  introspected. `protections` carries the same detections in structured form so
+  the UI can list vendors and risk levels instead of re-parsing the sentence.
+- **Depth:** one report drives the header badge, the dialog, the optional
+  automatic pre-injection check, and the pre-flight advisory list.
 
 ### 4.6 `script_params` — declarative inputs (M1)
 
@@ -592,16 +731,25 @@ impl ScriptHub {
     pub fn get(id: &str) -> Option<ScriptTemplate>;
 }
 
+/// The static verdict for one script, whichever way it arrived.
+pub fn analyze_script_safety(source: &str) -> ScriptSafetyAnalysis;
+
+pub const SAFETY_TIERS: [&str; 4] = ["safe", "moderate", "high-noise", "invasive"];
+
 pub struct ScriptTemplate {
     pub id: &'static str,               // kebab-case, legacy ids frozen
     pub name: &'static str,
     pub category: &'static str,         // one of the ordered CATEGORIES
     pub description: &'static str,
     pub api_generation: &'static str,   // "16/17"
+    pub safety_tier: &'static str,      // curated per template, never derived
+    pub safety_notes: &'static str,     // why that tier, in one sentence
     pub tags: &'static [&'static str],
     pub source: String,                 // loader prelude already prepended
     pub parameter_count: usize,         // derived from the @frida-gui block
 }
+
+pub struct ScriptSafetyAnalysis { pub tier: &'static str, pub notes: Vec<String> }
 ```
 
 - **Implementation hides:** embedded catalog assets (`core/script_hub/templates/`,
@@ -613,7 +761,19 @@ pub struct ScriptTemplate {
   own defaults with no `{{…}}` left, and uses no API Frida 17 removed
   (`Module.findExportByName(null, …)`, `Memory.read*`, `Memory.write*`,
   `enumerateRangesSync`, `enumerateModulesSync`). Catalog order follows
-  `CATEGORIES` and is pinned by a test.
+  `CATEGORIES` and is pinned by a test. `safety_tier` is one of `SAFETY_TIERS`
+  and `safety_notes` is non-empty, because a card that shows a tier with no reason
+  teaches the user to ignore the badge.
+- **The safety vocabulary is shared with the analysis.** `safetyTier` /
+  `safetyNotes` are *curated*: they are authored next to the source and a review
+  that changes a template has to re-state its risk. `analyze_script_safety` is the
+  other half — a static verdict for any script, curated or pasted:
+  `strip_comments_and_strings` first, then the ordered `SAFETY_SIGNALS`
+  (`Interceptor.attach`, `Java.use(`, `enumerateLoadedClasses`, …, strongest
+  last), then the output-volume and timer rules. The strongest signal wins, notes
+  are de-duplicated and capped, and an unknown tier ranks lowest, so two verdicts
+  compare without the caller knowing the words. Saved scripts report it as
+  `safety`; hub templates already carry their curated pair.
 - **Depth:** growing the hub is data, not code — one table row and one asset. The
   UI never knows where a template came from.
 
@@ -668,6 +828,109 @@ pub struct OperationOutput { pub id: OperationId, pub ok: bool,
   `core/operations/tests.rs`; each id, the redaction, and the boundary refusals end
   to end against a scripted device in `commands/diagnostics/tests.rs`; the
   registration in `commands/ipc_tests.rs`.
+
+### 4.13 `mcp` — the built-in agent endpoint (Stages 1–2)
+
+```rust
+pub struct McpServer { /* shared handles + the live listener */ }
+
+impl McpServer {
+    pub fn new(deps: McpDeps, initial: McpConfig) -> Self;
+    pub async fn start(&self, config: McpConfig) -> Result<McpStatus, AppError>;
+    pub async fn stop(&self) -> McpStatus;
+    pub fn stop_blocking(&self);
+    pub fn update_auth(&self, require_auth: bool, auth_token: String);
+    pub fn status(&self) -> McpStatus;
+    pub fn generate_token() -> String;
+}
+
+pub struct McpDeps { /* storage, toolchain, adb, frida, preflight, operations,
+                        diagnostics, codeshare, versions, save_settings */ }
+
+pub struct McpStatus { pub running: bool, pub host: String, pub port: u16,
+                       pub endpoint_url: String, pub require_auth: bool,
+                       pub auth_token: String, pub total_calls: u64,
+                       pub last_tool: Option<String>, pub last_call_at: Option<String>,
+                       pub last_error: Option<String>, pub tool_count: usize }
+```
+
+- **Implementation hides:** the HTTP/1.1 transport (`mcp/http.rs`: one request per
+  connection, 16 KiB head, 4 MiB body, 30 s deadline, `Connection: close`), the
+  JSON-RPC dispatcher (`mcp/protocol.rs`), the 32-tool registry and its schemas
+  (`mcp/tools.rs` and `mcp/tools/*.rs`), the four resources and two prompts
+  (`mcp/resources.rs`), the DNS-rebinding guard, the constant-time token compare,
+  and the token generator (`RandomState` + `Sha256`, no CSPRNG dependency).
+- **Invariant:** the listener binds `127.0.0.1` only — [`McpServer::start`] has no
+  host parameter — and the token never reaches a log line: it is registered as a
+  diagnostic secret and `get_settings` returns `[redacted]` in its place.
+- **Layering:** this module sits *beneath* `state.rs`. It holds core handles and a
+  `save_settings` callback instead of `AppState`, so `core/` still never imports
+  Tauri; `AppState` constructs the server and `lib.rs` starts it only once the
+  shell is opening, so building state in a test never binds a port.
+- **Contract:** `get_workbench_status`, `list_devices`, `run_preflight`,
+  `start_frida_server`, `start_session`, `read_session_logs`, `stop_session` cover
+  the documented workflow, and `initialize` explains that order in its
+  `instructions`. A tool failure is a result with `isError: true` carrying the
+  `AppError` envelope; an unknown tool, resource, prompt, or method is a JSON-RPC
+  error. `GET /mcp` answers `405` with `Allow: POST, OPTIONS` (no SSE stream).
+- **One envelope, whichever tool answered.** Every successful result is a JSON
+  object carrying `ok: true`; every refused call is the serialised `AppError` with
+  `ok: false` and `isError: true`, so an agent branches on `result.ok` without
+  knowing which tool it called. A tool that needs context beside the failure — a
+  `sessionId`, collected `crashEvidence` — merges it into the same object, and the
+  error's own fields always win. A tool that reports its own `ok` (the diagnostic
+  operation) keeps the value it produced.
+- **Reading logs is one rule, not two.** `read_session_logs` and
+  `run_and_collect_logs` share `tools/session_logs.rs`: pipe (`stream`), runner
+  chrome (`includeMeta`, off by default because the CLI banner is not script
+  output), substring (`query`), and two regexes (`regex`, `excludeRegex`,
+  `regex_lite`, refused with the compile error when one does not parse), applied in
+  that order. Both answer `entries` as the log key, plus `matched`, `truncated`,
+  `nextSeq`. `dedupe` collapses consecutive identical lines into one entry with
+  `repeatCount`, and `aggregate` groups matches by event key (structured
+  `payload.kind`/`payload.type`, a `kind=…` token, the `[tag]` prefix, or the pipe),
+  sorted by count descending then by key so two runs answer identically.
+- **Waiting is bounded.** `waitMs` is clamped per tool, not per call:
+  `run_and_collect_logs` 120 s, `read_session_logs` 60 s, and a start or restart
+  waits at most 30 s for `wait_ready`; every RPC and evaluation timeout is
+  100..=60 000 ms with a 10 s default. `run_and_collect_logs` stops early on exit or
+  when `maxLines` are in, and `stopAfterWait` is what a one-shot hook wants.
+- **Two guardrails make the session tools safe for an agent.** A target that
+  already has a live session is refused unless `force` is true — two Frida agents
+  on one ART runtime overwrite each other's Java hooks — and the refusal names the
+  live sessions so the caller can `call_rpc`, `eval_in_session`, or
+  `restart_session` instead. A failed attach collects redacted crash evidence when
+  `collectCrashOnFailure` is true (default), so the answer explains *why* the
+  process is gone. `checkServerReady` (default true) turns a stopped or mismatched
+  `frida-server` into an actionable refusal before anything is spawned.
+- **The rest of the surface.** `collect_crash_evidence` and
+  `inspect_apk_protections` expose the `adb` evidence calls (the crash answer is
+  redacted; the protection answer carries `safeToHookAppClasses` and per-vendor
+  `hookAdvice`); `run_diagnostic_operation` accepts only an id from the
+  eighteen-item `OperationId::ALL` enum, never a command, and refuses an unknown id
+  by listing the ones it should have named; `list_profiles` replaces source with a
+  byte count unless `includeSource` is true and, with `checkTargetValidity`, adds
+  `targetValidity: {valid, reason}` resolved once per device rather than once per
+  profile; `save_profile` validates `variables` against the script's `@frida-gui`
+  schema before the profile is written.
+- **Depth:** 32 tools, one registry, one dispatcher, one listener. A new tool is a
+  schema plus a delegating function; a tool cannot be advertised without an
+  implementation because both come from the same table.
+- **Control surface:** the four IPC commands (`mcp_status`, `mcp_start`,
+  `mcp_stop`, `mcp_rotate_token`) are thin adapters over this module. A start
+  request may override `port`, `requireAuth`, and `enabled`; each supplied field
+  is persisted through `AppState::save_settings` before the listener binds, so the
+  panel's "save and apply" and the next launch cannot disagree. The panel's client
+  snippets are generated in the pure `frontend/src/domain/mcp-config.ts`, so no
+  configuration text is stored twice.
+- **Tests:** `core/mcp/tests.rs` drives a real socket on `127.0.0.1:0`: initialize
+  negotiation, ping, a 32-tool schema audit, resource and prompt reads, the 401
+  and 403 guards, an end-to-end authorized session of script and settings calls
+  (including the redaction), the `start_session` refusal when `frida-server` is
+  stopped, and idempotent `stop`. `commands/mcp/tests.rs` dispatches all four
+  commands through the production handler on a discovered ephemeral port, so the
+  wire shape, the port refusal, and the rotated token's redaction are proven at
+  the same seam the panel uses.
 
 ---
 
@@ -775,10 +1038,13 @@ fetches the matching artifact on demand.
 
 ### 6.2 Commands
 
-The handler registers **41 commands**: 40 domain commands plus the M0 shell
+The handler registers **45 commands**: 44 domain commands plus the M0 shell
 tracer bullet `get_app_info`. The M3 additions are `script_hub_list` (the embedded
 Frida 16/17 catalog), the local-script and profile groups, CodeShare review and
-trust, and the settings/toolchain switching commands. The table below is the
+trust, and the settings/toolchain switching commands. The Stage 2 MCP additions
+are `mcp_status`, `mcp_start`, `mcp_stop`, and `mcp_rotate_token` — four commands
+over one core module (§4.13) so the settings panel and the agent endpoint read the
+same `McpStatus`. The table below is the
 complete contract; `commands::ipc_tests` holds it to that count and to the
 single-`request`-argument rule.
 
@@ -811,6 +1077,9 @@ single-`request`-argument rule.
 | Profile     | `profile_get` / `profile_delete` / `profile_mark_run`                                                       | `{ id }` → `Profile` / `()` / `Profile`                                     | storage       |
 | Profile     | `profile_save`                                                                                              | `ProfileSaveRequest` → `Profile`                                            | storage       |
 | Settings    | `settings_get` / `settings_save`                                                                            | `()` / `Settings` → `Settings`                                              | storage       |
+| MCP         | `mcp_status`                                                                                                | `()` → `McpStatus`                                                          | mcp           |
+| MCP         | `mcp_start`                                                                                                 | `{ port?, requireAuth?, enabled? }?` → `McpStatus`                          | mcp           |
+| MCP         | `mcp_stop` / `mcp_rotate_token`                                                                             | `()` → `McpStatus`                                                          | mcp           |
 | CodeShare   | `codeshare_search`                                                                                          | `{ query?, page? }` → `SearchResult`                                        | codeshare     |
 | CodeShare   | `codeshare_project`                                                                                         | `{ reference }` → `SharedProject`                                           | codeshare     |
 | CodeShare   | `codeshare_trust`                                                                                           | `{ reference, fingerprint }` → `TrustState`                                 | codeshare     |
@@ -863,6 +1132,14 @@ applied to the resolver, and only then written. A `proxyUrl` that cannot build a
 client is therefore rejected before it reaches `settings.json`, so one bad value
 cannot be persisted and fail every later startup; if the write itself fails, the
 previous resolver configuration is restored.
+
+The MCP group answers every call with the same `McpStatus`, so the panel renders
+one shape: `mcp_status` reads it, `mcp_start` binds (restarting a live listener
+on the new port) and `mcp_stop` releases it, and `mcp_rotate_token` mints, persists,
+and redacts a fresh bearer token. `mcp_start` persists the fields its optional
+request overrides before it binds — a port `1024..=65535` is validated at the
+boundary and refused otherwise — while a request that overrides nothing writes
+nothing.
 
 Validation at the boundary: non-empty serial, non-empty script source, values
 matching the schema, paths inside allowed roots for import, and bundle output
@@ -1487,10 +1764,20 @@ run context rather than the list.
 
 ### 7.9 Settings, toolchain switching, and the bundle
 
-The Settings dialog is four tabs over state that already lives elsewhere:
-**General** (theme, the pre-inject gate), **Toolchain**, **Server cache**, and
-**Diagnostics**. It owns no preference: every write goes through a store action,
-and every read comes from the snapshot the backend produced.
+The Settings dialog is five tabs over state that already lives elsewhere:
+**General** (theme, the pre-inject gate), **Toolchain**, **Server cache**, **MCP**,
+and **Diagnostics**. It owns no preference: every write goes through a store
+action, and every read comes from the snapshot the backend produced.
+
+- **The MCP tab is one status, three actions, and one generated snippet.**
+  `stores/mcp.ts` keeps the single `McpStatus` all four MCP commands answer with,
+  so the badge, the port, and the snippet cannot describe different listeners. A
+  save goes through `updateSettings({ mcp })`, which merges onto the document (a
+  port change never clears the token), and the store restarts the listener only
+  when a running one's port actually moved — `settings_save` already applies an
+  auth change live. The drafts live in the form child and are seeded once, so a
+  save cannot overwrite what the user is typing; the snippet comes from pure
+  `domain/mcp-config.ts`.
 
 - **Progress is a pure fold.** `runtime:progress` is a stream, not a document, so
   `domain/runtime-progress.ts` folds it into one job per `jobId`: phase, stage,

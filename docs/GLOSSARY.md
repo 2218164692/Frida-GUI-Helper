@@ -45,6 +45,17 @@ choice changes which recovery steps apply.
 
 _Avoid_: launch mode, run type, hook mode.
 
+## MCP Server
+
+The built-in, loopback-only endpoint (`http://127.0.0.1:<port>/mcp`) that exposes
+the workbench to an outside agent as a JSON-RPC 2.0 tool surface. It binds
+`127.0.0.1` and nothing else, speaks the Model Context Protocol, and calls the
+same core modules the IPC commands call. Its bearer token is a secret shown only
+in the settings panel; a request must also carry a loopback `Origin` when it
+carries one at all.
+
+_Avoid_: bridge server, automation API, MCP bridge.
+
 ## Parameter Schema
 
 The typed inputs a **Script Template** declares, with labels, defaults, and
