@@ -98,7 +98,6 @@ jobs:
       # which the step above produced, and is signed by nothing: the release
       # publishes a SHA-256 digest so a download can be verified.
       - name: Build installer
-        working-directory: src-tauri
         run: cargo tauri build --bundles nsis
 
       # Both artifacts come out of this one build. `release/` is a git-ignored
