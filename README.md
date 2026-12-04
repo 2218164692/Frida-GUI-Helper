@@ -2,6 +2,8 @@
 
 English | [中文](README-CN.md)
 
+[![Ask DeepWiki](https://img.shields.io/badge/Ask_DeepWiki-007ec6?style=flat&logo=bookstack&logoColor=white)](https://deepwiki.com/2218164692/Frida-GUI-Helper)
+
 A Windows-first desktop workbench for Frida on rooted Android devices. Version
 2.0 is built on Tauri 2 with a Rust core and a Vue 3 + TypeScript + Tailwind v4 +
 CodeMirror 6 frontend, so device discovery, `frida-server` management, process
