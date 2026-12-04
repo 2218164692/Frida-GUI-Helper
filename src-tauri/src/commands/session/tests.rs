@@ -65,6 +65,7 @@ fn session_start_returns_the_published_session_and_the_list_finds_it() {
             "durationMs",
             "logCount",
             "mode",
+            "runner",
             "scriptName",
             "serial",
             "sessionId",

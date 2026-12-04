@@ -371,6 +371,24 @@ export interface SessionInfo {
   exitReason?: ExitReason;
   exitCode?: number;
   error?: string;
+  /**
+   * Target process id, once the runner confirmed it.
+   *
+   * A pid target carries it immediately; a package or name target learns it from
+   * the runner's ready frame, which is what makes the session correlate with
+   * `ps`.
+   */
+  pid?: number;
+  /** The workbook script this session was started from, when it has one. */
+  scriptId?: string;
+  /** The `@frida-gui` values the session was rendered with. */
+  values?: Record<string, unknown>;
+  /** RFC 3339 of the last line that was not CLI chrome; silence, not death. */
+  lastEventAt?: string;
+  /** Which runner owns the process: `bridge` or `cli`. */
+  runner?: string;
+  /** Crash evidence the runner collected, or that a caller attached. */
+  crashEvidence?: unknown;
   logCount: number;
 }
 
@@ -382,6 +400,14 @@ export interface SessionLogEntry {
   stream: LogStream;
   level: LogLevel;
   message: string;
+  /** What produced it: `log`, `send`, `error`, `meta`, or `detached`. */
+  eventType?: string;
+  /** The structured `send()` payload, when the entry came from one. */
+  payload?: unknown;
+  /** Binary data carried beside the payload, base64, bounded. */
+  dataBase64?: string;
+  /** Whether the line is runner chrome rather than script output. */
+  meta?: boolean;
 }
 
 /** `session_start` request. */
@@ -394,6 +420,12 @@ export interface SessionStartRequest {
   scriptSource: string;
   /** `@frida-gui` values, keyed by parameter name. */
   values?: Record<string, unknown>;
+  /** Identity of the workbook script this run came from. */
+  scriptId?: string;
+  /** Extra Frida CLI flags; a CLI-only flag also forces the CLI runner. */
+  extraArgs?: string[];
+  /** Environment overrides, applied on top of the UTF-8 variables. */
+  env?: Record<string, string>;
 }
 
 /** `session_stop` and `session_restart` request. */
@@ -433,6 +465,30 @@ export interface PreflightCheck {
   action: string | null;
 }
 
+/** Mirrors `preflight::PreflightWarning` — an advisory that cannot fail the gate. */
+export interface PreflightWarning {
+  /** Stable identifier, e.g. `host-encoding`. */
+  id: string;
+  /** `info`, `warn`, or `error`. */
+  severity: string;
+  message: string;
+  suggestion: string;
+}
+
+/** Mirrors `adb::DetectedProtection` — one packer or anti-analysis product. */
+export interface DetectedProtection {
+  /** Product name, e.g. `360 Jiagu`. */
+  vendor: string;
+  /** `packer`, `dex-protector`, `anti-debug`, or `anti-tamper`. */
+  category: string;
+  /** The APK entries that matched, in detection order. */
+  indicators: string[];
+  /** `low`, `medium`, or `high`: how likely a naive hook fails. */
+  riskLevel: string;
+  /** What actually works against this product. */
+  hookAdvice: string;
+}
+
 /** Mirrors `preflight::PreflightReport`. */
 export interface PreflightReport {
   ready: boolean;
@@ -444,6 +500,10 @@ export interface PreflightReport {
   targetAvailable: boolean;
   checkedAt: string;
   checks: PreflightCheck[];
+  /** Advisories that change what a run should expect, never whether it starts. */
+  warnings?: PreflightWarning[];
+  /** Packers and anti-analysis products the target APK ships. */
+  protections?: DetectedProtection[];
 }
 
 /** The attach target, as the form submits it. */
@@ -517,6 +577,10 @@ export interface ScriptTemplate {
   category: string;
   description: string;
   apiGeneration: string;
+  /** One of `SAFETY_TIERS`: how much the template changes or reveals. */
+  safetyTier: string;
+  /** Why that tier, in one sentence. */
+  safetyNotes: string;
   tags: string[];
   source: string;
   parameterCount: number;
@@ -631,6 +695,46 @@ export interface Settings {
   theme: Theme;
   terminalHeight: number;
   autoPreflightBeforeInject: boolean;
+  /**
+   * The built-in MCP server block. Optional so a fixture written before the MCP
+   * panel existed still type-checks; the Rust side always sends it, and
+   * `stores/workspace.ts` preserves whatever it read on every save.
+   */
+  mcp?: McpSettings;
+}
+
+/* -------------------------------------------------------------------------- */
+/* MCP server                                                                 */
+/* -------------------------------------------------------------------------- */
+
+/** Mirrors `storage::McpSettings` — the persisted half of `settings.json`. */
+export interface McpSettings {
+  enabled: boolean;
+  port: number;
+  requireAuth: boolean;
+  authToken: string;
+}
+
+/** Mirrors `core::mcp::McpStatus` — what the settings panel renders. */
+export interface McpStatus {
+  running: boolean;
+  host: string;
+  port: number;
+  endpointUrl: string;
+  requireAuth: boolean;
+  authToken: string;
+  totalCalls: number;
+  lastTool: string | null;
+  lastCallAt: string | null;
+  lastError: string | null;
+  toolCount: number;
+}
+
+/** Mirrors `commands::dto::McpStartRequest` — the fields a start may override. */
+export interface McpStartRequest {
+  port?: number | null;
+  requireAuth?: boolean | null;
+  enabled?: boolean | null;
 }
 
 /* -------------------------------------------------------------------------- */
@@ -889,6 +993,11 @@ export interface Commands {
 
   settings_get: { request: null; response: Settings };
   settings_save: { request: Settings; response: Settings };
+
+  mcp_status: { request: null; response: McpStatus };
+  mcp_start: { request: McpStartRequest | null; response: McpStatus };
+  mcp_stop: { request: null; response: McpStatus };
+  mcp_rotate_token: { request: null; response: McpStatus };
 
   codeshare_search: { request: CodeshareSearchRequest; response: SearchResult };
   codeshare_project: { request: CodeshareProjectRequest; response: SharedProject };

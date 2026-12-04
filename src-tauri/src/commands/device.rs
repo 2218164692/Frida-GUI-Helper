@@ -8,11 +8,11 @@ use tauri::State;
 use crate::core::adb::{
     AppEntry, Device, ProcessInfo, ServerStartRequest, ServerStatus, ServerStop,
 };
-use crate::error::AppError;
+use crate::core::toolchain::{Abi, ServerRequest};
+use crate::error::{AppError, ErrorCode};
 use crate::state::AppState;
 
-use super::dto;
-use super::required;
+use super::{blocking, dto, job_id, required};
 
 /// Every attached transport, authorized or not.
 ///
@@ -91,6 +91,10 @@ pub async fn server_start(
     request: dto::ServerStartRequest,
 ) -> Result<ServerStatus, AppError> {
     let serial = required(&request.serial, "serial")?;
+    let has_local = request
+        .local_path
+        .as_deref()
+        .is_some_and(|path| !path.trim().is_empty());
     let mut start = ServerStartRequest::new(serial);
     if let Some(path) = non_empty(request.local_path) {
         start = start.with_local_path(path);
@@ -102,7 +106,40 @@ pub async fn server_start(
         start = start.with_force_restart();
     }
 
-    state.adb.server_start(start).await
+    match state.adb.server_start(start.clone()).await {
+        Ok(status) => Ok(status),
+        Err(error)
+            if !has_local
+                && matches!(
+                    error.code,
+                    ErrorCode::ServerNotRunning | ErrorCode::ServerVersionMismatch
+                ) =>
+        {
+            if let Some(cached) = cached_server_for_device(&state, serial).await {
+                return state.adb.server_start(start.with_local_path(cached)).await;
+            }
+            Err(error)
+        }
+        Err(error) => Err(error),
+    }
+}
+
+/// Returns a verified local cache entry for `(cli_version, device_abi)` if one
+/// already exists on disk; never downloads.
+async fn cached_server_for_device(state: &AppState, serial: &str) -> Option<std::path::PathBuf> {
+    let version = state.frida_version().ok()?;
+    let device_abi = state.adb.probe_abi(serial).await.ok()?;
+    let abi = Abi::normalize(&device_abi).ok()?;
+    let cache = state.toolchain.server();
+    if !cache.path_for(&version, abi).ok()?.is_file() {
+        return None;
+    }
+
+    let request = ServerRequest::new(version, device_abi, job_id("server-cache"));
+    blocking(move || cache.ensure(&request))
+        .await
+        .ok()
+        .map(|artifact| artifact.path)
 }
 
 /// Stops every `frida-server` process on one device.

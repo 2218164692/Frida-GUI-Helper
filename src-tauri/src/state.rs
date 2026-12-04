@@ -20,16 +20,20 @@ use crate::core::codeshare::{
 };
 use crate::core::diagnostics::{Diagnostics, LogBuffer};
 use crate::core::frida::Frida;
+use crate::core::mcp::{McpConfig, McpDeps, McpServer, SaveSettings};
 use crate::core::operations::Operations;
 use crate::core::preflight::Preflight;
 use crate::core::storage::{Settings, Storage};
 use crate::core::toolchain::{Tool, Toolchain, ToolchainConfig, ToolchainSnapshot};
 use crate::error::AppError;
-use crate::events::EventSink;
+use crate::events::{EventSink, LogLevel};
 use crate::platform::Platform;
 
 /// Directory the CodeShare cache lives in, under the platform cache root.
 const CODESHARE_CACHE_DIR: &str = "codeshare";
+
+/// Log source for the preferences this module writes.
+const SETTINGS_SOURCE: &str = "settings";
 
 /// Every collaborator the IPC commands delegate to.
 ///
@@ -59,6 +63,8 @@ pub struct AppState {
     pub diagnostics: Arc<Diagnostics>,
     /// The CodeShare client, which shares the trust store with storage.
     pub codeshare: Arc<CodeShare>,
+    /// The built-in MCP server. Built here, started by the shell.
+    pub mcp: Arc<McpServer>,
 }
 
 impl AppState {
@@ -126,6 +132,45 @@ impl AppState {
             platform.cache_dir()?.join(CODESHARE_CACHE_DIR),
         ));
 
+        // A first launch has no bearer token. Mint one and persist it before the
+        // server exists, so the endpoint an agent is configured with keeps the
+        // same token across restarts instead of silently rotating on every launch.
+        // A failed write is not fatal: the workbench still opens, and the token in
+        // memory is registered as a secret either way.
+        let mut settings = storage.settings().get();
+        if settings.mcp.auth_token.trim().is_empty() {
+            settings.mcp.auth_token = McpServer::generate_token();
+            if let Err(error) = persist_settings(&storage, &toolchain, &diagnostics, &settings) {
+                diagnostics.logs().push(
+                    LogLevel::Warn,
+                    SETTINGS_SOURCE,
+                    &format!(
+                        "the built-in MCP token could not be persisted: {}",
+                        error.message
+                    ),
+                );
+            }
+        }
+
+        // The server is constructed, not started: binding a port is the shell's
+        // decision (see `lib.rs`), so a test that builds state never occupies one.
+        let mcp = Arc::new(McpServer::new(
+            McpDeps {
+                storage: Arc::clone(&storage),
+                toolchain: Arc::clone(&toolchain),
+                adb: Arc::clone(&adb),
+                frida: Arc::clone(&frida),
+                preflight: Arc::clone(&preflight),
+                operations: Arc::clone(&operations),
+                diagnostics: Arc::clone(&diagnostics),
+                codeshare: Arc::clone(&codeshare),
+                app_version: env!("CARGO_PKG_VERSION").to_owned(),
+                frida_target_version: crate::frida_target_version().to_owned(),
+                save_settings: settings_persister(&storage, &toolchain, &diagnostics),
+            },
+            McpConfig::from_settings(&settings),
+        ));
+
         let state = Self {
             platform,
             storage,
@@ -136,6 +181,7 @@ impl AppState {
             operations,
             diagnostics,
             codeshare,
+            mcp,
         };
         // A tool path the user chose is an absolute local path: it must be
         // redacted out of every log line and bundle, including the first one.
@@ -159,42 +205,51 @@ impl AppState {
     /// fails, the previous resolver configuration is restored, so memory and disk
     /// never disagree about what is in force.
     ///
+    /// A payload that carries no MCP token keeps the token in force instead of
+    /// clearing it: the UI does not round-trip the secret, and an agent that is
+    /// already configured must not be locked out by an unrelated save.
+    ///
     /// # Errors
     ///
     /// [`crate::error::ErrorCode::DownloadFailed`] when the proxy URL is unusable
     /// (nothing is written), and [`crate::error::ErrorCode::StorageIo`] when the
     /// file cannot be written (the previous configuration is restored).
     pub fn save_settings(&self, settings: &Settings) -> Result<Settings, AppError> {
-        let store = self.storage.settings();
-        let candidate = store.preview(settings);
-        let previous = self.toolchain.config();
-
-        self.toolchain.configure(toolchain_config(&candidate))?;
-
-        match store.save(&candidate) {
-            Ok(saved) => {
-                self.register_override_secrets(&saved);
-                Ok(saved)
-            }
-            Err(error) => {
-                // Best effort: the caller must see the write failure, not a
-                // rollback failure it cannot act on.
-                let _ = self.toolchain.configure(previous);
-                Err(error)
-            }
+        let mut candidate = settings.clone();
+        if candidate.mcp.auth_token.trim().is_empty() {
+            let current = self.settings().mcp.auth_token;
+            candidate.mcp.auth_token = if current.trim().is_empty() {
+                McpServer::generate_token()
+            } else {
+                current
+            };
         }
+
+        let saved = persist_settings(
+            &self.storage,
+            &self.toolchain,
+            &self.diagnostics,
+            &candidate,
+        )?;
+
+        // The listener reads its policy per request, so a saved token takes effect
+        // without a restart and without a second write.
+        self.mcp
+            .update_auth(saved.mcp.require_auth, saved.mcp.auth_token.clone());
+
+        Ok(saved)
     }
 
-    /// Registers the chosen tool paths as values the log can never print.
+    /// Registers the values the log can never print.
     fn register_override_secrets(&self, settings: &Settings) {
-        for path in [
-            &settings.toolchain.adb_override,
-            &settings.toolchain.frida_override,
-        ]
-        .into_iter()
-        .flatten()
-        {
-            self.diagnostics.register_secret(path.trim());
+        register_secrets(&self.diagnostics, settings);
+
+        // The token the listener actually enforces: it is minted whenever the
+        // stored one is blank, so reading it back from the server is the only
+        // way to be sure the secret in force is the secret scrubbed.
+        let live = self.mcp.status().auth_token;
+        if !live.is_empty() {
+            self.diagnostics.register_secret(live);
         }
     }
 
@@ -283,6 +338,70 @@ fn toolchain_config(settings: &Settings) -> ToolchainConfig {
     }
 
     config
+}
+
+/// The one settings write path: normalise, apply to the resolver, then write.
+///
+/// Shared by [`AppState::save_settings`] and by the MCP `update_settings` tool, so
+/// an agent's save cannot skip the validation a UI save performs — and so a bad
+/// proxy is refused before it reaches `settings.json` either way.
+fn persist_settings(
+    storage: &Storage,
+    toolchain: &Toolchain,
+    diagnostics: &Diagnostics,
+    settings: &Settings,
+) -> Result<Settings, AppError> {
+    let store = storage.settings();
+    let candidate = store.preview(settings);
+    let previous = toolchain.config();
+
+    toolchain.configure(toolchain_config(&candidate))?;
+
+    match store.save(&candidate) {
+        Ok(saved) => {
+            register_secrets(diagnostics, &saved);
+            Ok(saved)
+        }
+        Err(error) => {
+            // Best effort: the caller must see the write failure, not a rollback
+            // failure it cannot act on.
+            let _ = toolchain.configure(previous);
+            Err(error)
+        }
+    }
+}
+
+/// The `save_settings` callback the MCP server routes through.
+fn settings_persister(
+    storage: &Arc<Storage>,
+    toolchain: &Arc<Toolchain>,
+    diagnostics: &Arc<Diagnostics>,
+) -> SaveSettings {
+    let storage = Arc::clone(storage);
+    let toolchain = Arc::clone(toolchain);
+    let diagnostics = Arc::clone(diagnostics);
+
+    Arc::new(move |settings: &Settings| {
+        persist_settings(&storage, &toolchain, &diagnostics, settings)
+    })
+}
+
+/// Values the log can never print: chosen tool paths and the MCP bearer token.
+fn register_secrets(diagnostics: &Diagnostics, settings: &Settings) {
+    for path in [
+        &settings.toolchain.adb_override,
+        &settings.toolchain.frida_override,
+    ]
+    .into_iter()
+    .flatten()
+    {
+        diagnostics.register_secret(path.trim());
+    }
+
+    let token = settings.mcp.auth_token.trim();
+    if !token.is_empty() {
+        diagnostics.register_secret(token);
+    }
 }
 
 #[cfg(test)]
@@ -405,6 +524,24 @@ pub(crate) mod test_support {
             storage.trust_store(),
             platform.dirs().cache.join(CODESHARE_CACHE_DIR),
         ));
+        // Constructed, never started: a test that builds state must not bind a
+        // port, and `McpServer::new` mints the token a blank setting implies.
+        let mcp = Arc::new(McpServer::new(
+            McpDeps {
+                storage: Arc::clone(&storage),
+                toolchain: Arc::clone(&toolchain),
+                adb: Arc::clone(&adb_transport),
+                frida: Arc::clone(&frida),
+                preflight: Arc::clone(&preflight),
+                operations: Arc::clone(&operations),
+                diagnostics: Arc::clone(&diagnostics),
+                codeshare: Arc::clone(&codeshare),
+                app_version: env!("CARGO_PKG_VERSION").to_owned(),
+                frida_target_version: crate::frida_target_version().to_owned(),
+                save_settings: settings_persister(&storage, &toolchain, &diagnostics),
+            },
+            McpConfig::from_settings(&storage.settings().get()),
+        ));
 
         let state = AppState {
             platform: dynamic,
@@ -416,6 +553,7 @@ pub(crate) mod test_support {
             operations,
             diagnostics,
             codeshare,
+            mcp,
         };
         state.register_override_secrets(&state.settings());
 
@@ -564,6 +702,7 @@ mod tests {
             theme: crate::core::storage::Theme::Light,
             terminal_height: 400,
             auto_preflight_before_inject: true,
+            mcp: crate::core::storage::McpSettings::default(),
         };
         // Write the file the way a previous run would have left it.
         crate::core::storage::SettingsStore::open(platform.clone())

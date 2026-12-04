@@ -2,7 +2,7 @@
  * Preview fixtures: what the workbench answers when there is no Tauri host.
  *
  * `npm run dev` in a plain browser tab is how the UI gets reviewed, so every one
- * of the 41 commands needs an answer that renders — but a preview must never
+ * of the 45 commands needs an answer that renders — but a preview must never
  * pass for a live host. Three rules keep that honest:
  *
  * - every payload is obviously synthetic (serial `PREVIEW0001`, packages under
@@ -29,6 +29,8 @@ import type {
   ImportedScript,
   LocalScript,
   LogEntry,
+  McpStartRequest,
+  McpStatus,
   OperationOutput,
   OperationRequest,
   ParameterSchema,
@@ -266,6 +268,8 @@ const SCRIPT_TEMPLATES: ScriptTemplate[] = [
     category: "Diagnostics",
     description: `${PREVIEW_PREFIX} a template from ipc/preview-mock.ts`,
     apiGeneration: "16/17",
+    safetyTier: "safe",
+    safetyNotes: "prints one line and touches nothing else",
     tags: ["preview", "probe"],
     source: "console.log(\"[preview] probe loaded\");\n",
     parameterCount: 0
@@ -276,6 +280,8 @@ const SCRIPT_TEMPLATES: ScriptTemplate[] = [
     category: "Java",
     description: `${PREVIEW_PREFIX} a template with a declared parameter`,
     apiGeneration: "16/17",
+    safetyTier: "moderate",
+    safetyNotes: "hooks a Java class named by the parameter",
     tags: ["preview", "java"],
     source:
       "/* @frida-gui {\"parameters\":[{\"name\":\"targetClass\",\"type\":\"string\",\"required\":true}]} */\n" +
@@ -310,7 +316,28 @@ const SETTINGS: Settings = {
   proxyUrl: "",
   theme: "dark",
   terminalHeight: 216,
-  autoPreflightBeforeInject: false
+  autoPreflightBeforeInject: false,
+  mcp: {
+    enabled: false,
+    port: 27045,
+    requireAuth: true,
+    authToken: `${PREVIEW_PREFIX}token`
+  }
+};
+
+/** The endpoint a browser tab pretends the workbench is not running. */
+const MCP_STATUS: McpStatus = {
+  running: false,
+  host: "127.0.0.1",
+  port: 27045,
+  endpointUrl: "http://127.0.0.1:27045/mcp",
+  requireAuth: true,
+  authToken: `${PREVIEW_PREFIX}previewtoken`,
+  totalCalls: 0,
+  lastTool: null,
+  lastCallAt: null,
+  lastError: null,
+  toolCount: 32
 };
 
 const SEARCH_RESULT: SearchResult = {
@@ -501,6 +528,23 @@ const RESPONDERS: Record<CommandName, Responder> = {
   settings_get: () => SETTINGS,
   settings_save: (request) => request as Settings,
 
+  mcp_status: () => MCP_STATUS,
+  mcp_start: (request): McpStatus => {
+    const port = Number((request as McpStartRequest | null)?.port ?? MCP_STATUS.port);
+    return {
+      ...MCP_STATUS,
+      running: true,
+      port,
+      endpointUrl: `http://127.0.0.1:${port}/mcp`,
+      requireAuth: (request as McpStartRequest | null)?.requireAuth ?? MCP_STATUS.requireAuth
+    };
+  },
+  mcp_stop: () => MCP_STATUS,
+  mcp_rotate_token: (): McpStatus => ({
+    ...MCP_STATUS,
+    authToken: `${PREVIEW_PREFIX}rotatedtoken`
+  }),
+
   codeshare_search: (request) => ({
     ...SEARCH_RESULT,
     query: String((request as CodeshareSearchRequest).query ?? ""),
@@ -535,7 +579,7 @@ const RESPONDERS: Record<CommandName, Responder> = {
 /**
  * Resolves one command to its fixture.
  *
- * The single cast is the price of answering 41 differently-typed commands from
+ * The single cast is the price of answering 45 differently-typed commands from
  * one table: `RESPONDERS` is a total map over `CommandName`, so the value a key
  * returns is the one `Commands[K]["response"]` declares.
  */

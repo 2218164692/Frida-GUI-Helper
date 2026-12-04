@@ -39,7 +39,8 @@ fn a_preflight_run_reports_every_check_without_changing_the_device() {
             "ready",
             "serverPath",
             "serverVersion",
-            "targetAvailable"
+            "targetAvailable",
+            "warnings"
         ]
     );
     assert_eq!(field(&encoded, "deviceSerial"), &json!(SERIAL));

@@ -79,6 +79,15 @@ const MAX_TERMINAL_HEIGHT: u16 = 800;
 /// Terminal drawer height used until the user drags it (matches the shell).
 const DEFAULT_TERMINAL_HEIGHT: u16 = 216;
 
+/// Port the built-in MCP server listens on until the user picks another one.
+pub const DEFAULT_MCP_PORT: u16 = 27045;
+
+/// Lowest port the built-in MCP server may be told to use.
+///
+/// Ports below 1024 are privileged on every target this workbench ships for, so a
+/// stored value in that range is a typo rather than a preference.
+const MIN_MCP_PORT: u16 = 1024;
+
 /// The frida-server path v1.0.9 used when a profile did not name one.
 const DEFAULT_SERVER_PATH: &str = "/data/local/tmp/frida-server";
 
@@ -962,6 +971,67 @@ impl ToolchainSettings {
     }
 }
 
+/// Whether the built-in MCP server starts with the application.
+pub const fn default_mcp_enabled() -> bool {
+    true
+}
+
+/// The port the built-in MCP server listens on by default.
+pub const fn default_mcp_port() -> u16 {
+    DEFAULT_MCP_PORT
+}
+
+/// Whether the built-in MCP server requires a bearer token by default.
+pub const fn default_mcp_require_auth() -> bool {
+    true
+}
+
+/// Preferences for the built-in MCP server, persisted under `mcp` in
+/// `settings.json`.
+///
+/// Every field carries a default, so `settings.json` written by a build that did
+/// not know about MCP still loads: the server simply comes up with its defaults.
+/// `auth_token` deliberately defaults to the empty string rather than to a
+/// generated one, because [`Settings::default`] must stay deterministic — the
+/// token is generated, and persisted, by the caller that is about to serve it.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(rename_all = "camelCase", default)]
+pub struct McpSettings {
+    /// Whether the server starts automatically when the application opens.
+    #[serde(default = "default_mcp_enabled")]
+    pub enabled: bool,
+    /// Loopback port the server listens on.
+    #[serde(default = "default_mcp_port")]
+    pub port: u16,
+    /// Whether every request must carry the bearer token.
+    #[serde(default = "default_mcp_require_auth")]
+    pub require_auth: bool,
+    /// Bearer token clients present; blank until one is generated.
+    #[serde(default)]
+    pub auth_token: String,
+}
+
+impl Default for McpSettings {
+    fn default() -> Self {
+        Self {
+            enabled: default_mcp_enabled(),
+            port: default_mcp_port(),
+            require_auth: default_mcp_require_auth(),
+            auth_token: String::new(),
+        }
+    }
+}
+
+impl McpSettings {
+    /// Trims the token and refuses a port no unprivileged process can bind.
+    fn normalize(&mut self) {
+        self.auth_token = self.auth_token.trim().to_owned();
+        if self.port < MIN_MCP_PORT {
+            self.port = DEFAULT_MCP_PORT;
+        }
+    }
+}
+
 /// Application preferences, persisted in `settings.json`.
 ///
 /// Every field is optional on read: a partial file (an older build, or a
@@ -988,6 +1058,9 @@ pub struct Settings {
     pub terminal_height: u16,
     /// Whether to run the pre-flight checks before every injection.
     pub auto_preflight_before_inject: bool,
+    /// The built-in MCP server (endpoint, port, auth, and token).
+    #[serde(default)]
+    pub mcp: McpSettings,
 }
 
 impl Default for Settings {
@@ -1000,6 +1073,7 @@ impl Default for Settings {
             theme: Theme::Dark,
             terminal_height: DEFAULT_TERMINAL_HEIGHT,
             auto_preflight_before_inject: false,
+            mcp: McpSettings::default(),
         }
     }
 }
@@ -1016,6 +1090,7 @@ impl Settings {
         }
         self.proxy_url = self.proxy_url.trim().to_owned();
         self.terminal_height = clamp_terminal_height(i64::from(self.terminal_height));
+        self.mcp.normalize();
     }
 }
 
@@ -2444,6 +2519,66 @@ mod tests {
         let store = SettingsStore::open(platform).expect("a legacy file is not corruption");
 
         assert_eq!(store.get(), Settings::default());
+    }
+
+    #[test]
+    fn a_settings_file_without_an_mcp_block_still_loads_and_gets_the_defaults() {
+        let (platform, config) = storage_root();
+        fs::write(
+            config.join(SETTINGS_FILE),
+            json!({"theme": "light", "terminalHeight": 300}).to_string(),
+        )
+        .expect("a pre-MCP settings file is written");
+
+        let store = SettingsStore::open(platform).expect("an older file is not corruption");
+
+        assert_eq!(store.get().mcp, McpSettings::default());
+        assert!(store.get().mcp.enabled, "the server starts by default");
+        assert_eq!(store.get().mcp.port, DEFAULT_MCP_PORT);
+        assert!(
+            store.get().mcp.auth_token.is_empty(),
+            "defaults are deterministic: the token is minted by the caller"
+        );
+    }
+
+    #[test]
+    fn mcp_preferences_round_trip_and_an_impossible_port_falls_back() {
+        let (platform, _) = storage_root();
+        let platform_for_reopen = Arc::clone(&platform);
+        let store = SettingsStore::open(platform).expect("opens");
+        let settings = Settings {
+            mcp: McpSettings {
+                enabled: false,
+                port: 80,
+                require_auth: false,
+                auth_token: "  0123456789abcdef0123456789abcdef  ".to_owned(),
+            },
+            ..Settings::default()
+        };
+
+        let stored = store.save(&settings).expect("saves");
+
+        assert_eq!(stored.mcp.port, DEFAULT_MCP_PORT, "port 80 is a typo");
+        assert_eq!(stored.mcp.auth_token.len(), 32);
+        assert!(!stored.mcp.enabled);
+        assert!(!stored.mcp.require_auth);
+        assert_eq!(
+            SettingsStore::open(platform_for_reopen)
+                .expect("reopens")
+                .get(),
+            stored
+        );
+
+        let bound = store
+            .save(&Settings {
+                mcp: McpSettings {
+                    port: 65535,
+                    ..McpSettings::default()
+                },
+                ..Settings::default()
+            })
+            .expect("saves");
+        assert_eq!(bound.mcp.port, 65535, "an unprivileged high port is kept");
     }
 
     #[test]

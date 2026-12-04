@@ -7,7 +7,7 @@
  * `sections.ts`, because it is the same kind of catalog.
  */
 
-export type SettingsTabId = "general" | "toolchain" | "server" | "diagnostics";
+export type SettingsTabId = "general" | "toolchain" | "server" | "mcp" | "diagnostics";
 
 export interface SettingsTab {
   id: SettingsTabId;
@@ -33,6 +33,11 @@ export const SETTINGS_TABS: readonly SettingsTab[] = [
     id: "server",
     label: "Server cache",
     summary: "One verified frida-server ABI, fetched on demand"
+  },
+  {
+    id: "mcp",
+    label: "MCP",
+    summary: "Built-in MCP server for external AI agents"
   },
   {
     id: "diagnostics",

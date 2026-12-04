@@ -16,6 +16,7 @@ pub mod device;
 pub mod diagnostics;
 pub mod dto;
 pub mod health;
+pub mod mcp;
 pub mod preflight;
 pub mod profile;
 pub mod script;

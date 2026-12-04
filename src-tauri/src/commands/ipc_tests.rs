@@ -57,7 +57,8 @@ fn preflight_run_accepts_a_camel_case_request_under_the_request_key() {
             "ready",
             "serverPath",
             "serverVersion",
-            "targetAvailable"
+            "targetAvailable",
+            "warnings"
         ]
     );
     let checks = field(&report, "checks").as_array().expect("checks array");
@@ -254,6 +255,8 @@ fn script_hub_list_answers_the_catalog_over_the_wire() {
             "id",
             "name",
             "parameterCount",
+            "safetyNotes",
+            "safetyTier",
             "source",
             "tags"
         ],

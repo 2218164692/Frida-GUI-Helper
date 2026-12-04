@@ -17,6 +17,7 @@ fn settings_get_reports_the_documented_defaults() {
         [
             "autoPreflightBeforeInject",
             "managedDir",
+            "mcp",
             "mirrorBaseUrl",
             "proxyUrl",
             "terminalHeight",
@@ -27,6 +28,18 @@ fn settings_get_reports_the_documented_defaults() {
     assert_eq!(field(&encoded, "theme"), &json!("dark"));
     assert!(!settings.auto_preflight_before_inject);
     assert!(settings.mirror_base_url.starts_with("https://"));
+    // The built-in MCP server is on by default, on its documented loopback port,
+    // and demands a token.
+    assert_eq!(field(&encoded, "mcp").get("enabled"), Some(&json!(true)));
+    assert_eq!(
+        field(&encoded, "mcp").get("port"),
+        Some(&json!(crate::core::storage::DEFAULT_MCP_PORT))
+    );
+    assert_eq!(
+        field(&encoded, "mcp").get("requireAuth"),
+        Some(&json!(true))
+    );
+    assert_eq!(field(&encoded, "mcp").get("authToken"), Some(&json!("")));
 }
 
 #[test]

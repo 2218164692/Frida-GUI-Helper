@@ -189,6 +189,8 @@ fn script_hub_list_returns_the_curated_catalog_in_order() {
             "id",
             "name",
             "parameterCount",
+            "safetyNotes",
+            "safetyTier",
             "source",
             "tags"
         ]

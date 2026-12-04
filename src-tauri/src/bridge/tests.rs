@@ -158,6 +158,9 @@ fn the_shutdown_hook_stops_a_live_session_and_runs_only_once() {
             script_name: "hook".to_owned(),
             script_source: "Java.perform(function () {});".to_owned(),
             values: crate::core::script_params::ParamValues::new(),
+            script_id: None,
+            extra_args: Vec::new(),
+            env: std::collections::BTreeMap::new(),
         },
     ))
     .expect("the stub starts a session");

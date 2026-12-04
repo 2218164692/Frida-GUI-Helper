@@ -148,6 +148,15 @@ pub struct SessionStartRequest {
     /// Values for the metadata block's parameters.
     #[serde(default)]
     pub values: ParamValues,
+    /// Workbook script the session came from; blank behaves as absent.
+    #[serde(default)]
+    pub script_id: Option<String>,
+    /// Extra Frida CLI flags, appended verbatim.
+    #[serde(default)]
+    pub extra_args: Vec<String>,
+    /// Environment overrides, applied on top of the UTF-8 variables.
+    #[serde(default)]
+    pub env: std::collections::BTreeMap<String, String>,
 }
 
 impl SessionStartRequest {
@@ -170,6 +179,13 @@ impl SessionStartRequest {
             script_name: self.script_name,
             script_source: self.script_source,
             values: self.values,
+            // The three additive fields the engine already accepts. A blank
+            // script id is the same as none: it is a display key, and `""`
+            // would show up as an unnamed script rather than as "not from a
+            // workbook script".
+            script_id: non_empty(self.script_id),
+            extra_args: self.extra_args,
+            env: self.env,
         })
     }
 }
@@ -458,6 +474,32 @@ pub struct OperationRequest {
     pub serial: Option<String>,
 }
 
+/// `mcp_start`: the fields a start may override before it binds.
+///
+/// Every field is optional and every one of them is persisted first when it is
+/// supplied: a panel that starts the listener on a new port is also a panel that
+/// wants the next launch to use that port, so the request is the save payload.
+#[derive(Debug, Default, Clone, Deserialize)]
+#[serde(rename_all = "camelCase", default)]
+pub struct McpStartRequest {
+    /// Loopback port; `None` keeps the stored one.
+    pub port: Option<u16>,
+    /// Whether requests must carry the bearer token.
+    pub require_auth: Option<bool>,
+    /// Whether the server starts automatically when the application opens.
+    pub enabled: Option<bool>,
+}
+
+impl McpStartRequest {
+    /// The fields the request actually overrides, if any.
+    ///
+    /// A start with no request, or with every field absent, is a pure start: it
+    /// must not write `settings.json`, because nothing was asked to change.
+    pub fn persists_settings(&self) -> bool {
+        self.port.is_some() || self.require_auth.is_some() || self.enabled.is_some()
+    }
+}
+
 /// The response of `script_import`.
 ///
 /// The core value is internal to the store, so it gets a serialisable twin rather
@@ -522,6 +564,9 @@ mod tests {
         assert_eq!(request.target_kind, TargetKind::Package);
         assert!(request.script_name.is_empty());
         assert!(request.values.is_empty());
+        assert!(request.script_id.is_none());
+        assert!(request.extra_args.is_empty());
+        assert!(request.env.is_empty());
 
         let saved: ScriptSaveCommand = decode(json!({"name": "hook", "source": "x"}));
         assert_eq!(saved.name, "hook");
@@ -545,6 +590,9 @@ mod tests {
             script_name: String::new(),
             script_source: "x".to_owned(),
             values: ParamValues::new(),
+            script_id: None,
+            extra_args: Vec::new(),
+            env: std::collections::BTreeMap::new(),
         };
         assert_eq!(
             blank.into_request().expect_err("blank serial").code,
@@ -559,6 +607,9 @@ mod tests {
             script_name: "  ".to_owned(),
             script_source: "Java.perform(function () {});".to_owned(),
             values: ParamValues::from([("pkg".to_owned(), json!("com.example.app"))]),
+            script_id: Some("  ".to_owned()),
+            extra_args: Vec::new(),
+            env: std::collections::BTreeMap::new(),
         }
         .into_request()
         .expect("a complete request converts");
@@ -566,6 +617,31 @@ mod tests {
         assert_eq!(request.mode, InjectMode::Spawn);
         assert_eq!(request.target_kind, TargetKind::Package);
         assert_eq!(request.values.len(), 1);
+        assert!(request.script_id.is_none(), "a blank id is no id");
+    }
+
+    #[test]
+    fn a_session_request_carries_its_additive_fields() {
+        let request: SessionStartRequest = decode(json!({
+            "serial": "R58M1234AB",
+            "mode": "spawn",
+            "targetKind": "package",
+            "target": "com.example.app",
+            "scriptSource": "Java.perform(function () {});",
+            "scriptId": " hook-1 ",
+            "extraArgs": ["--runtime=v8", "--no-pause"],
+            "env": {"FG_TRACE": "1", "PYTHONUTF8": "1"},
+        }));
+
+        assert_eq!(request.script_id.as_deref(), Some(" hook-1 "));
+        assert_eq!(request.extra_args, ["--runtime=v8", "--no-pause"]);
+        assert_eq!(request.env.len(), 2);
+
+        let forwarded = request.into_request().expect("a complete request converts");
+
+        assert_eq!(forwarded.script_id.as_deref(), Some("hook-1"));
+        assert_eq!(forwarded.extra_args.len(), 2);
+        assert_eq!(forwarded.env.get("FG_TRACE").map(String::as_str), Some("1"));
     }
 
     #[test]
@@ -630,6 +706,19 @@ mod tests {
         let encoded = serde_json::to_value(&dto).expect("the DTO serialises");
         assert_eq!(encoded["sizeBytes"], json!(28));
         assert_eq!(encoded["origin"], json!("imported"));
+    }
+
+    #[test]
+    fn an_mcp_start_request_keeps_every_field_optional() {
+        let empty: McpStartRequest = decode(json!({}));
+        assert!(!empty.persists_settings());
+        assert_eq!(empty.port, None);
+
+        let partial: McpStartRequest = decode(json!({"requireAuth": false}));
+        assert!(partial.persists_settings());
+        assert_eq!(partial.require_auth, Some(false));
+        assert_eq!(partial.port, None);
+        assert_eq!(partial.enabled, None);
     }
 
     #[test]

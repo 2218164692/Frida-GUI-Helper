@@ -15,6 +15,7 @@ use tauri::{AppHandle, Emitter, Runtime};
 
 use crate::core::diagnostics::LogBuffer;
 use crate::core::frida::Frida;
+use crate::core::mcp::McpServer;
 use crate::events::{Event, EventName, EventSink, LogLevel};
 
 /// How long a closing window waits for the sessions to confirm their teardown.
@@ -103,12 +104,15 @@ fn log_level(name: &str) -> Option<LogLevel> {
     }
 }
 
-/// Stops every live session when the window closes, exactly once.
+/// Stops every live session and the built-in MCP listener when the window closes.
 ///
 /// Both `CloseRequested` and `ExitRequested` fire on a normal quit, and a second
 /// teardown would spend the deadline twice for nothing.
 pub struct ShutdownHook {
     frida: Arc<Frida>,
+    /// The listener, when the shell wired one in. `None` keeps the hook usable by
+    /// a test that only owns a session engine.
+    mcp: Option<Arc<McpServer>>,
     deadline: Duration,
     done: AtomicBool,
 }
@@ -119,9 +123,17 @@ impl ShutdownHook {
     pub fn new(frida: Arc<Frida>) -> Self {
         Self {
             frida,
+            mcp: None,
             deadline: SHUTDOWN_DEADLINE,
             done: AtomicBool::new(false),
         }
+    }
+
+    /// Also stops the built-in MCP listener, so a closing window releases its port.
+    #[must_use]
+    pub fn with_mcp(mut self, mcp: Arc<McpServer>) -> Self {
+        self.mcp = Some(mcp);
+        self
     }
 
     /// Shrinks the teardown deadline, so a test never waits five seconds.
@@ -140,10 +152,16 @@ impl ShutdownHook {
     /// Stops and reaps every session, returning how many were stopped.
     ///
     /// Idempotent: the second call reports zero. Temp scripts are removed by the
-    /// engine whether or not the deadline was met.
+    /// engine whether or not the deadline was met. The MCP listener is closed
+    /// first and without waiting: it holds no state worth a deadline, and the
+    /// sessions are what the budget is for.
     pub fn run(&self) -> usize {
         if self.done.swap(true, Ordering::SeqCst) {
             return 0;
+        }
+
+        if let Some(mcp) = &self.mcp {
+            mcp.stop_blocking();
         }
 
         tauri::async_runtime::block_on(self.frida.stop_all_and_wait(self.deadline))

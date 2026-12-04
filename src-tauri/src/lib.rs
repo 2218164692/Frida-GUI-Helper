@@ -16,7 +16,8 @@ use std::sync::Arc;
 use tauri::Manager;
 
 use crate::bridge::{ShutdownHook, TauriEventSink};
-use crate::events::EventSink;
+use crate::core::mcp::McpConfig;
+use crate::events::{EventSink, LogLevel};
 use crate::state::AppState;
 
 /// Raw contents of the repository `FRIDA_VERSION` pin, embedded at build time.
@@ -84,6 +85,10 @@ ipc_commands![
     commands::profile::profile_mark_run,
     commands::settings::settings_get,
     commands::settings::settings_save,
+    commands::mcp::mcp_status,
+    commands::mcp::mcp_start,
+    commands::mcp::mcp_stop,
+    commands::mcp::mcp_rotate_token,
     commands::codeshare::codeshare_search,
     commands::codeshare::codeshare_project,
     commands::codeshare::codeshare_trust,
@@ -94,29 +99,69 @@ ipc_commands![
     commands::diagnostics::log_clear,
 ];
 
+/// Builds the desktop shell with `AppState` managed before `App::run` starts.
+///
+/// Tauri 2 defers `.setup(...)` until `App::run` enters the event loop (after
+/// creating the configured windows), so calling `app.state::<AppState>()`
+/// between `Builder::build` and `App::run` panics if state is only registered
+/// inside `.setup(...)`. Managing `AppState` immediately after `Builder::build`
+/// guarantees both the shutdown hook and the first webview IPC call observe a
+/// live state.
+fn build_app<R: tauri::Runtime>(
+    builder: tauri::Builder<R>,
+    context: tauri::Context<R>,
+    platform: Arc<dyn platform::Platform>,
+) -> Result<(tauri::App<R>, ShutdownHook), String> {
+    let app = builder
+        .invoke_handler(invoke_handler())
+        .build(context)
+        .map_err(|error| error.to_string())?;
+    let emit: Arc<dyn EventSink> = Arc::new(TauriEventSink::new(app.handle().clone()));
+    let state = AppState::production(platform, emit).map_err(|error| error.to_string())?;
+    let shutdown = ShutdownHook::new(Arc::clone(&state.frida)).with_mcp(Arc::clone(&state.mcp));
+    app.manage(state);
+
+    Ok((app, shutdown))
+}
+
+/// Starts the built-in MCP listener when the saved settings ask for it.
+///
+/// Best effort by design: a port another process already owns is reported in the
+/// terminal and the workbench still opens, because the desktop window is the
+/// product and the endpoint is an accessory. Starting it here — after
+/// `build_app` succeeded, never inside it — is also what keeps a test that only
+/// builds state from binding the configured port.
+fn start_mcp<R: tauri::Runtime>(app: &tauri::App<R>) {
+    let state = app.state::<AppState>();
+    let settings = state.settings();
+    if !settings.mcp.enabled {
+        return;
+    }
+
+    let mcp = Arc::clone(&state.mcp);
+    let config = McpConfig::from_settings(&settings);
+    if let Err(error) = tauri::async_runtime::block_on(mcp.start(config)) {
+        state.logs().push(LogLevel::Error, "mcp", &error.message);
+    }
+}
+
 /// Starts the desktop shell.
 ///
 /// Startup failure is reported on stderr and ends the process with a non-zero
 /// exit code: a workbench that cannot open its window has nothing to offer.
 pub fn run() {
     let context = tauri::generate_context!();
-    let builder = tauri::Builder::default()
-        .invoke_handler(invoke_handler())
-        .setup(|app| {
-            let emit: Arc<dyn EventSink> = Arc::new(TauriEventSink::new(app.handle().clone()));
-            let state = AppState::production(platform::native_shared(), emit)?;
-            app.manage(state);
+    match build_app(
+        tauri::Builder::default(),
+        context,
+        platform::native_shared(),
+    ) {
+        Ok((app, shutdown)) => {
+            start_mcp(&app);
 
-            Ok(())
-        });
-
-    match builder.build(context) {
-        Ok(app) => {
             // The hook owns the engine handle, not the state: a closing window
             // must stop sessions without borrowing anything that is being torn
             // down around it.
-            let shutdown = ShutdownHook::new(Arc::clone(&app.state::<AppState>().frida));
-
             app.run(move |_handle, event| match event {
                 tauri::RunEvent::ExitRequested { .. } => {
                     shutdown.run();
@@ -185,7 +230,7 @@ mod tests {
     }
 
     /// Every command in the §6.2 contract this milestone ships.
-    const EXPECTED_COMMANDS: [&str; 41] = [
+    const EXPECTED_COMMANDS: [&str; 45] = [
         "get_app_info",
         "toolchain_snapshot",
         "toolchain_set_override",
@@ -219,6 +264,10 @@ mod tests {
         "profile_mark_run",
         "settings_get",
         "settings_save",
+        "mcp_status",
+        "mcp_start",
+        "mcp_stop",
+        "mcp_rotate_token",
         "codeshare_search",
         "codeshare_project",
         "codeshare_trust",
@@ -257,5 +306,23 @@ mod tests {
                 "{command} must live in the transport layer"
             );
         }
+    }
+
+    #[test]
+    fn build_app_manages_state_and_shutdown_hook_before_run_starts() {
+        let fake_platform = Arc::new(crate::platform::fake::FakePlatform::new());
+        let (app, shutdown) = build_app(
+            tauri::test::mock_builder(),
+            tauri::test::mock_context(tauri::test::noop_assets()),
+            fake_platform,
+        )
+        .expect("build_app must succeed with isolated fake platform");
+
+        // Regression guard: reading managed AppState immediately after build
+        // (before App::run invokes setup) must succeed rather than panicking.
+        let state = app.state::<AppState>();
+        assert!(state.frida.list().is_empty());
+        assert_eq!(shutdown.run(), 0);
+        assert!(shutdown.is_done());
     }
 }

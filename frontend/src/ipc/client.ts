@@ -33,6 +33,8 @@ import type {
   ImportedScript,
   LocalScript,
   LogEntry,
+  McpStartRequest,
+  McpStatus,
   OperationOutput,
   ParameterSchema,
   PreflightReport,
@@ -253,6 +255,28 @@ export const settingsGet = (): Promise<Settings> => call("settings_get");
 /** `settings_save` — persist and apply preferences; returns the saved values. */
 export const settingsSave = (request: Settings): Promise<Settings> =>
   call("settings_save", request);
+
+/* -------------------------------------------------------------------------- */
+/* MCP server                                                                 */
+/* -------------------------------------------------------------------------- */
+
+/** `mcp_status` — the listener as the settings panel renders it. */
+export const mcpStatus = (): Promise<McpStatus> => call("mcp_status");
+
+/**
+ * `mcp_start` — bind the loopback listener, persisting any override first.
+ *
+ * No request starts the listener on the stored settings; a request overrides the
+ * fields it carries and saves them, so the next launch agrees with this start.
+ */
+export const mcpStart = (request?: McpStartRequest): Promise<McpStatus> =>
+  call("mcp_start", request ?? null);
+
+/** `mcp_stop` — release the port; idempotent. */
+export const mcpStop = (): Promise<McpStatus> => call("mcp_stop");
+
+/** `mcp_rotate_token` — mint, persist, and return a fresh bearer token. */
+export const mcpRotateToken = (): Promise<McpStatus> => call("mcp_rotate_token");
 
 /** `codeshare_search` — browse or search CodeShare, cache included. */
 export const codeshareSearch = (request: CodeshareSearchRequest): Promise<SearchResult> =>
