@@ -16,7 +16,7 @@ in
     package = lib.mkOption {
       type = lib.types.package;
       default = self.packages.${pkgs.stdenv.hostPlatform.system}.default;
-      defaultText = lib.literalExpression "frida-gui-helper.packages.${pkgs.system}.default";
+      defaultText = lib.literalExpression "frida-gui-helper.packages.\${pkgs.stdenv.hostPlatform.system}.default";
       description = "Frida GUI Helper package to install.";
     };
 

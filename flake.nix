@@ -13,7 +13,7 @@
     let
       systems = [ "x86_64-linux" ];
       forEachSystem = nixpkgs.lib.genAttrs systems;
-      version = builtins.replaceStrings [ "\n" ] [ "" ] (builtins.readFile ./VERSION);
+      version = builtins.replaceStrings [ "\r" "\n" ] [ "" "" ] (builtins.readFile ./VERSION);
     in
     {
       packages = forEachSystem (
