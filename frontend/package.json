@@ -21,17 +21,17 @@
     "@codemirror/state": "^6.7.6",
     "@codemirror/view": "^6.44.2",
     "@lezer/highlight": "^1.2.5",
-    "@lucide/vue": "^1.26.0",
+    "@lucide/vue": "^1.86.0",
     "@tauri-apps/api": "^2.13.0",
     "vue": "^3.5.40"
   },
   "devDependencies": {
     "@tailwindcss/vite": "^4.3.5",
-    "@types/node": "^22.20.7",
-    "@vitejs/plugin-vue": "^6.0.8",
+    "@types/node": "^26.6.11",
+    "@vitejs/plugin-vue": "^6.1.1",
     "tailwindcss": "^4.3.5",
-    "typescript": "^5.9.3",
-    "vite": "^8.1.5",
-    "vue-tsc": "^3.3.8"
+    "typescript": "^7.0.2",
+    "vite": "^8.4.1",
+    "vue-tsc": "^3.3.14"
   }
 }
