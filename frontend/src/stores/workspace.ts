@@ -63,6 +63,23 @@ export const DEFAULT_CONNECTION: ConnectionSettings = {
   token: ""
 };
 
+/**
+ * The endpoint a Gadget listens on until the user saves another one.
+ *
+ * Mirrors `storage::DEFAULT_GADGET_HOST`: a `frida-gadget` opens a TCP port
+ * inside the app it was built into, and `27042` is the port Frida's own Gadget
+ * configuration names. Gadget mode therefore needs no host to be usable.
+ */
+export const DEFAULT_GADGET_HOST = "127.0.0.1:27042";
+
+/**
+ * The one process a Gadget endpoint exposes.
+ *
+ * Mirrors `storage::DEFAULT_GADGET_TARGET`: the boundary substitutes it for a
+ * blank target in Gadget mode, so the header can offer the same value up front.
+ */
+export const DEFAULT_GADGET_TARGET = "Gadget";
+
 const settings = ref<Settings | null>(null);
 const terminalHeight = ref(DEFAULT_TERMINAL_HEIGHT);
 const hydrated = ref(false);
@@ -121,7 +138,8 @@ export function normalizeConnection(
   }
 
   return {
-    mode: connection.mode === "remote" ? "remote" : "usb",
+    mode:
+      connection.mode === "remote" || connection.mode === "gadget" ? connection.mode : "usb",
     remoteHost: typeof connection.remoteHost === "string" ? connection.remoteHost.trim() : "",
     token: typeof connection.token === "string" ? connection.token.trim() : ""
   };
@@ -365,8 +383,9 @@ export interface SettingsPatch {
    */
   mcp?: Partial<McpSettings>;
   /**
-   * Where sessions connect. Sent whole, because USB and remote are two states of
-   * one setting: a half-updated endpoint would be an address the user never typed.
+   * Where sessions connect. Sent whole, because USB, remote, and Gadget are three
+   * states of one setting: a half-updated endpoint would be an address the user
+   * never typed.
    */
   connection?: ConnectionSettings;
 }
@@ -392,7 +411,7 @@ const MIRROR_SCHEMES = ["http:", "https:"] as const;
 
 const THEMES: readonly Theme[] = ["dark", "light", "system"];
 
-const CONNECTION_MODES: readonly ConnectionMode[] = ["usb", "remote"];
+const CONNECTION_MODES: readonly ConnectionMode[] = ["usb", "remote", "gadget"];
 
 /**
  * Characters a remote `host:port` may not contain.
@@ -495,6 +514,11 @@ export function validateSettingsPatch(patch: SettingsPatch): AppError | null {
     if (connection.mode === "remote" && host === "") {
       return paramsInvalid("connection.remoteHost is required in remote mode, for example 127.0.0.1:7891");
     }
+
+    // Gadget mode tolerates a blank host: the endpoint is the loopback port
+    // Frida's Gadget configuration names, so "use the default" is a real
+    // choice rather than a missing value. A host that *is* typed is validated
+    // by the same rule above, because it is the same one CLI argument.
 
     if (connection.token.length > 4096) {
       return paramsInvalid("connection.token is longer than any token the CLI accepts");
@@ -637,20 +661,38 @@ export const workspaceConnection = computed<ConnectionSettings>(() =>
 );
 
 /**
- * True when requests should be addressed to a remote `frida-server`.
+ * True when requests should be addressed over the network rather than over USB.
  *
- * Both halves matter: `mode` says the user chose the network, and a non-empty
- * host is what the commands can actually use. "Remote" with a blank host would
- * be a request with no address, which the Rust boundary refuses as `params_invalid`
- * — so the workbench stays on USB until there is somewhere to connect.
+ * Both halves matter for `remote`: `mode` says the user chose the network, and a
+ * non-empty host is what the commands can actually use. "Remote" with a blank
+ * host would be a request with no address — the Rust boundary refuses it as
+ * `params_invalid` — so the workbench stays on USB until there is somewhere to
+ * connect. A Gadget is the exception: it always has an endpoint, because the
+ * boundary defaults a blank host to {@link DEFAULT_GADGET_HOST}.
  */
 export const isRemoteConnection = computed(
   () =>
-    workspaceConnection.value.mode === "remote" &&
-    workspaceConnection.value.remoteHost.trim() !== ""
+    (workspaceConnection.value.mode === "remote" &&
+      workspaceConnection.value.remoteHost.trim() !== "") ||
+    workspaceConnection.value.mode === "gadget"
 );
 
-/** The `host:port` a badge or a title renders; empty in USB mode. */
-export const remoteHostLabel = computed(() =>
-  isRemoteConnection.value ? workspaceConnection.value.remoteHost.trim() : ""
+/** True when the saved connection addresses a `frida-gadget` endpoint. */
+export const isGadgetConnection = computed(
+  () => workspaceConnection.value.mode === "gadget"
 );
+
+/**
+ * The `host:port` a badge or a title renders; empty in USB mode.
+ *
+ * Gadget mode never renders empty: an unsaved host is the default endpoint, which
+ * is exactly what a run will use.
+ */
+export const remoteHostLabel = computed(() => {
+  const connection = workspaceConnection.value;
+  if (connection.mode === "gadget") {
+    return connection.remoteHost.trim() || DEFAULT_GADGET_HOST;
+  }
+
+  return isRemoteConnection.value ? connection.remoteHost.trim() : "";
+});

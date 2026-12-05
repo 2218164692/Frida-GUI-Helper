@@ -262,6 +262,9 @@ export interface ServerEnsureRequest {
 /* Devices and `frida-server`                                                 */
 /* -------------------------------------------------------------------------- */
 
+/** Mirrors `adb::DevicePlatform` — which OS family a transport speaks. */
+export type DevicePlatform = "android" | "ios";
+
 /** Mirrors `adb::Device`. */
 export interface Device {
   serial: string;
@@ -270,6 +273,15 @@ export interface Device {
   product: string | null;
   transportId: string | null;
   isAuthorized: boolean;
+  /**
+   * Which OS family the transport speaks.
+   *
+   * The Rust side always sends it, but a fixture written before 2.0.2 omits it,
+   * and an absent platform keeps behaving as Android did.
+   */
+  platform?: DevicePlatform;
+  /** OS version string the transport reported, e.g. `iPhone OS 16.3.1`. */
+  osVersion?: string;
 }
 
 /** Mirrors `adb::AppEntry` — one application installed on the device. */
@@ -308,25 +320,32 @@ export interface ServerStop {
   detail: string;
 }
 
-/** `device_apps` request. */
-export interface DeviceAppsRequest {
-  serial: string;
-  includeSystem?: boolean;
-}
-
 /**
- * A request that may resolve a remote endpoint instead of a USB serial.
+ * A request that may resolve a remote or Gadget endpoint instead of a USB serial.
  *
  * The Rust boundary defaults `serial` to `""` and accepts a blank one only when
- * the request names a `remoteHost` or the saved connection is remote
- * (`ConnectionSettings::resolve`), so the marker is optional rather than a
- * required string a caller has to invent a value for.
+ * the request names a `remoteHost`, the saved connection is remote, or the call
+ * addresses a Gadget (`ConnectionSettings::resolve`), so the marker is optional
+ * rather than a required string a caller has to invent a value for.
  */
 export interface RemoteEndpointFields {
-  /** Remote `frida-server` endpoint (`host:port`); overrides the saved one. */
+  /** Remote `frida-server` or Gadget endpoint (`host:port`); overrides the saved one. */
   remoteHost?: string | null;
   /** Bearer token that endpoint requires. A secret: never logged, never echoed. */
   token?: string | null;
+}
+
+/**
+ * `device_apps` request.
+ *
+ * A remote endpoint, a Gadget, and a USB iPhone all answer through `frida-ps`,
+ * so `serial` is required only in USB Android mode — exactly like
+ * `device_processes`.
+ */
+export interface DeviceAppsRequest extends RemoteEndpointFields {
+  /** Device serial; required unless a remote or Gadget endpoint is resolved. */
+  serial?: string;
+  includeSystem?: boolean;
 }
 
 /** `device_processes` request. */
@@ -438,6 +457,13 @@ export interface SessionLogEntry {
 export interface SessionStartRequest extends RemoteEndpointFields {
   /** Device serial; required unless a remote endpoint is resolved. */
   serial?: string;
+  /**
+   * Address a `frida-gadget` endpoint even when the saved mode is USB.
+   *
+   * A gadget needs no serial: the loopback endpoint is the default, and a blank
+   * target becomes `Gadget` / `name` at the boundary.
+   */
+  isGadget?: boolean;
   mode: InjectMode;
   targetKind: SessionTargetKind;
   target: string;
@@ -541,6 +567,10 @@ export interface TargetRequest {
 export interface PreflightRequest extends RemoteEndpointFields {
   /** Device serial; required unless a remote endpoint is resolved. */
   serial?: string;
+  /** Address a `frida-gadget` endpoint even when the saved mode is USB. */
+  isGadget?: boolean;
+  /** OS family of the device, so an iPhone run never probes `adb`. */
+  platform?: DevicePlatform | null;
   mode?: "attach" | "spawn" | null;
   target?: TargetRequest | null;
   serverPath?: string | null;
@@ -712,8 +742,8 @@ export interface ToolchainSettings {
   fridaOverride?: string;
 }
 
-/** Mirrors `storage::ConnectionMode`. */
-export type ConnectionMode = "usb" | "remote";
+/** Mirrors `storage::ConnectionMode` — USB, a remote `frida-server`, or a Gadget. */
+export type ConnectionMode = "usb" | "remote" | "gadget";
 
 /**
  * Mirrors `storage::ConnectionSettings` — where sessions connect.
@@ -724,7 +754,12 @@ export type ConnectionMode = "usb" | "remote";
  */
 export interface ConnectionSettings {
   mode: ConnectionMode;
-  /** `host:port` of a remote `frida-server`; empty in USB mode. */
+  /**
+   * `host:port` of a remote `frida-server` or a Gadget; empty in USB mode.
+   *
+   * Gadget mode tolerates an empty value: the Rust boundary then defaults it to
+   * `127.0.0.1:27042`, which is the port Frida's own Gadget configuration names.
+   */
   remoteHost: string;
   /** Bearer token the remote server requires. Empty when it requires none. */
   token: string;

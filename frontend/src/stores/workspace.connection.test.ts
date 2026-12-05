@@ -63,6 +63,7 @@ describe("connection without a document", () => {
       token: ""
     });
     assert.equal(store.isRemoteConnection.value, false);
+    assert.equal(store.isGadgetConnection.value, false);
     assert.equal(store.remoteHostLabel.value, "");
   });
 });
@@ -174,11 +175,87 @@ describe("updateSettings with a connection", () => {
     assert.equal(store.workspaceConnection.value.token, "s3cret");
   });
 
-  it("refuses a mode outside the two the backend defines", async () => {
+  it("refuses a mode outside the three the backend defines", async () => {
     const outcome = await store.updateSettings({
       connection: { mode: "wifi" as unknown as "usb", remoteHost: "", token: "" }
     });
 
     assert.equal(outcome.status, "rejected");
+  });
+});
+
+describe("gadget connection", () => {
+  it("treats a blank gadget host as the loopback endpoint it will use", async () => {
+    transport.get = async () =>
+      document({ connection: { mode: "gadget", remoteHost: "   ", token: "" } });
+
+    await store.loadSettings();
+
+    assert.equal(store.workspaceConnection.value.mode, "gadget");
+    assert.equal(store.isGadgetConnection.value, true);
+    assert.equal(store.isRemoteConnection.value, true);
+    assert.equal(store.remoteHostLabel.value, store.DEFAULT_GADGET_HOST);
+    assert.equal(store.DEFAULT_GADGET_HOST, "127.0.0.1:27042");
+    assert.equal(store.DEFAULT_GADGET_TARGET, "Gadget");
+  });
+
+  it("saves gadget mode with a blank host instead of refusing it", async () => {
+    await store.loadSettings();
+
+    const outcome = await store.updateSettings({
+      connection: { mode: "gadget", remoteHost: "  ", token: " tok " }
+    });
+
+    assert.equal(outcome.status, "saved");
+    assert.deepEqual(transport.saves[transport.saves.length - 1]?.connection, {
+      mode: "gadget",
+      remoteHost: "",
+      token: "tok"
+    });
+    assert.equal(store.isRemoteConnection.value, true);
+    assert.equal(store.remoteHostLabel.value, "127.0.0.1:27042");
+  });
+
+  it("still validates a gadget host that was typed", async () => {
+    await store.loadSettings();
+    const writes = transport.saves.length;
+
+    for (const remoteHost of ["host name", "host;id", "host`whoami`"]) {
+      const outcome = await store.updateSettings({
+        connection: { mode: "gadget", remoteHost, token: "" }
+      });
+
+      assert.equal(outcome.status, "rejected", `accepted ${JSON.stringify(remoteHost)}`);
+    }
+
+    assert.equal(transport.saves.length, writes);
+  });
+
+  it("labels a saved gadget endpoint and stops calling it a gadget on USB", async () => {
+    await store.loadSettings();
+    await store.updateSettings({
+      connection: { mode: "gadget", remoteHost: "10.0.0.5:27042", token: "" }
+    });
+
+    assert.equal(store.isGadgetConnection.value, true);
+    assert.equal(store.remoteHostLabel.value, "10.0.0.5:27042");
+
+    await store.updateSettings({
+      connection: { mode: "usb", remoteHost: "10.0.0.5:27042", token: "" }
+    });
+
+    assert.equal(store.isGadgetConnection.value, false);
+    assert.equal(store.isRemoteConnection.value, false);
+    assert.equal(store.remoteHostLabel.value, "");
+  });
+
+  it("keeps a remote endpoint distinct from a gadget one", async () => {
+    await store.loadSettings();
+    await store.updateSettings({
+      connection: { mode: "remote", remoteHost: "127.0.0.1:7891", token: "" }
+    });
+
+    assert.equal(store.isGadgetConnection.value, false);
+    assert.equal(store.remoteHostLabel.value, "127.0.0.1:7891");
   });
 });

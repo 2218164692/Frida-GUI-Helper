@@ -1,6 +1,6 @@
 [package]
 name = "frida-gui-helper"
-version = "2.0.1"
+version = "2.0.2"
 description = "Frida GUI Helper — a lightweight Frida workbench for rooted Android devices"
 edition = "2021"
 rust-version = "1.77"

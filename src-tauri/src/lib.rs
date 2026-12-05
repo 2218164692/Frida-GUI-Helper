@@ -17,6 +17,7 @@ use tauri::Manager;
 
 use crate::bridge::{ShutdownHook, TauriEventSink};
 use crate::core::mcp::McpConfig;
+use crate::core::storage::Theme;
 use crate::events::{EventSink, LogLevel};
 use crate::state::AppState;
 
@@ -102,6 +103,30 @@ ipc_commands![
     commands::updater::update_install,
 ];
 
+/// The Tauri theme a stored [`Theme`] means.
+///
+/// `System` maps to `None` rather than to a concrete theme: Tauri reads `None` as
+/// "follow the OS", which is what the preference says. Mapping it to `Dark` or
+/// `Light` here would silently overrule the user's choice.
+fn map_tauri_theme(theme: Theme) -> Option<tauri::Theme> {
+    match theme {
+        Theme::Dark => Some(tauri::Theme::Dark),
+        Theme::Light => Some(tauri::Theme::Light),
+        Theme::System => None,
+    }
+}
+
+/// Paints the native window's title bar and chrome to match `theme`.
+///
+/// Best effort: a build with no `main` window (a headless test) and a window that
+/// refuses the request both leave the workbench usable, and a save that already
+/// persisted the preference must not fail over a decorative call.
+fn apply_window_theme<R: tauri::Runtime>(app: &tauri::AppHandle<R>, theme: Theme) {
+    if let Some(window) = app.get_webview_window("main") {
+        let _ = window.set_theme(map_tauri_theme(theme));
+    }
+}
+
 /// Builds the desktop shell with `AppState` managed before `App::run` starts.
 ///
 /// Tauri 2 defers `.setup(...)` until `App::run` enters the event loop (after
@@ -121,6 +146,16 @@ fn build_app<R: tauri::Runtime>(
         .map_err(|error| error.to_string())?;
     let emit: Arc<dyn EventSink> = Arc::new(TauriEventSink::new(app.handle().clone()));
     let state = AppState::production(platform, emit).map_err(|error| error.to_string())?;
+
+    // The saved theme is applied before the first paint, so a cold start on a
+    // light preference never flashes the dark title bar; the callback keeps it
+    // in step with every later save, including one an MCP agent performs.
+    apply_window_theme(app.handle(), state.settings().theme);
+    let theme_handle = app.handle().clone();
+    state.set_theme_sync(Arc::new(move |theme| {
+        apply_window_theme(&theme_handle, theme);
+    }));
+
     let shutdown = ShutdownHook::new(Arc::clone(&state.frida)).with_mcp(Arc::clone(&state.mcp));
     app.manage(state);
 
@@ -312,6 +347,33 @@ mod tests {
                 "{command} must live in the transport layer"
             );
         }
+    }
+
+    #[test]
+    fn a_system_theme_asks_tauri_to_follow_the_operating_system() {
+        assert_eq!(map_tauri_theme(Theme::Dark), Some(tauri::Theme::Dark));
+        assert_eq!(map_tauri_theme(Theme::Light), Some(tauri::Theme::Light));
+        assert_eq!(
+            map_tauri_theme(Theme::System),
+            None,
+            "`None` is how Tauri is told to follow the OS"
+        );
+    }
+
+    #[test]
+    fn a_headless_build_ignores_the_window_theme_instead_of_failing() {
+        let fake_platform = Arc::new(crate::platform::fake::FakePlatform::new());
+        let (app, _shutdown) = build_app(
+            tauri::test::mock_builder(),
+            tauri::test::mock_context(tauri::test::noop_assets()),
+            fake_platform,
+        )
+        .expect("build_app must succeed with isolated fake platform");
+
+        // The mock context creates no `main` webview, so this is the branch a
+        // windowless build takes; it must be a no-op rather than a panic.
+        apply_window_theme(app.handle(), Theme::Light);
+        apply_window_theme(app.handle(), Theme::System);
     }
 
     #[test]

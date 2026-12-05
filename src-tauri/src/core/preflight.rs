@@ -36,8 +36,10 @@ use serde::Serialize;
 
 use crate::core::adb::{
     is_safe_package_name, validate_remote_host, versions_match, Adb, DetectedProtection,
-    ProcessInfo, ServerStartRequest, ServerState, ServerStatus, DEFAULT_SERVER_PATH,
+    DevicePlatform, ProcessInfo, ServerStartRequest, ServerState, ServerStatus,
+    DEFAULT_SERVER_PATH,
 };
+use crate::core::storage::{DEFAULT_GADGET_HOST, DEFAULT_GADGET_TARGET};
 use crate::core::toolchain::{Abi, ServerRequest, Tool, Toolchain};
 use crate::error::{AppError, ErrorCode, RecoveryAction, RecoveryKind};
 
@@ -316,6 +318,17 @@ pub struct PreflightContext {
     /// A secret: it is passed to `frida-ps` and never appears in a report, a log
     /// line, or an error detail.
     pub token: Option<String>,
+    /// Whether the endpoint is a `frida-gadget` embedded in the app.
+    ///
+    /// A gadget needs no `adb`, no root, and no `frida-server` binary, so five of
+    /// the seven checks become statements about the gadget instead of probes.
+    pub is_gadget: bool,
+    /// OS family of the device, when the caller already knows it.
+    ///
+    /// A USB iPhone has no `adb` channel; with this set the run skips every
+    /// Android probe instead of failing them one by one. `None` falls back to
+    /// what the last device scan cached in [`Adb::is_ios_serial`].
+    pub platform: Option<DevicePlatform>,
 }
 
 impl PreflightContext {
@@ -331,6 +344,8 @@ impl PreflightContext {
             target_version: None,
             remote_host: None,
             token: None,
+            is_gadget: false,
+            platform: None,
         }
     }
 
@@ -381,6 +396,20 @@ impl PreflightContext {
     #[must_use]
     pub fn with_token(mut self, token: impl Into<String>) -> Self {
         self.token = Some(token.into());
+        self
+    }
+
+    /// Targets a `frida-gadget` endpoint instead of a `frida-server`.
+    #[must_use]
+    pub fn with_gadget(mut self, is_gadget: bool) -> Self {
+        self.is_gadget = is_gadget;
+        self
+    }
+
+    /// States which OS family the device belongs to.
+    #[must_use]
+    pub fn with_platform(mut self, platform: DevicePlatform) -> Self {
+        self.platform = Some(platform);
         self
     }
 }
@@ -523,8 +552,16 @@ impl Preflight {
     /// only restate "no device" wastes a timeout each and tells the user
     /// nothing new.
     pub async fn run(&self, ctx: &PreflightContext) -> PreflightReport {
+        if ctx.is_gadget {
+            return self.run_gadget(ctx).await;
+        }
+
         if ctx.remote_host.is_some() {
             return self.run_remote(ctx).await;
+        }
+
+        if self.is_usb_ios(ctx) {
+            return self.run_usb_ios(ctx).await;
         }
 
         let mut report = PreflightReport::begin(&ctx.serial);
@@ -568,6 +605,269 @@ impl Preflight {
         self.add_advisories(ctx, &mut report).await;
 
         report.finish()
+    }
+
+    /// Runs the same seven checks against a `frida-gadget` endpoint.
+    ///
+    /// A gadget is the one transport that needs nothing installed on the device:
+    /// it is already inside the app, it is compiled for the app's own ABI, and it
+    /// needs no root and no `frida-server` binary. So four checks become
+    /// statements of that fact rather than probes, and only the CLI, the endpoint,
+    /// and the target are actually asked anything.
+    async fn run_gadget(&self, ctx: &PreflightContext) -> PreflightReport {
+        let mut report = PreflightReport::begin(&ctx.serial);
+        let requested = ctx.remote_host.as_deref().unwrap_or(DEFAULT_GADGET_HOST);
+
+        let host = match validate_remote_host(requested) {
+            Ok(host) => {
+                if report.device_serial.is_empty() {
+                    report.device_serial = format!("gadget:{host}");
+                }
+                report.push(
+                    CheckId::Device,
+                    CheckOutcome::pass(format!("Frida Gadget at {host} · no adb device needed")),
+                );
+                host
+            }
+            Err(error) => {
+                report.push(
+                    CheckId::Device,
+                    CheckOutcome::fail(
+                        error.message,
+                        "Enter the host:port the gadget listens on (default 127.0.0.1:27042)",
+                    ),
+                );
+                report.skip_remaining();
+                return report.finish();
+            }
+        };
+
+        report.push(
+            CheckId::Root,
+            CheckOutcome::pass("Not required: a Gadget runs inside the app's own process"),
+        );
+        report.push(
+            CheckId::Abi,
+            CheckOutcome::pass("Not applicable: a Gadget is built for the app's own ABI"),
+        );
+
+        let cli = self.check_cli().await;
+        report.cli_version = cli.value.clone();
+        report.push(CheckId::Cli, cli);
+
+        report.push(
+            CheckId::ServerBinary,
+            CheckOutcome::pass("Not required: a Gadget needs no frida-server binary"),
+        );
+
+        let server = self.check_gadget_server(&host, ctx, &mut report).await;
+        report.push(CheckId::Server, server);
+
+        let target = self.check_gadget_target(ctx).await;
+        report.target_available = !target.is_failure();
+        report.push(CheckId::Target, target);
+
+        // The device probes behind the other advisories need an `adb` channel or
+        // an APK; only the host encoding one applies to a gadget.
+        if let Some(warning) = self.host_encoding_warning() {
+            report.warnings.push(warning);
+        }
+
+        report.finish()
+    }
+
+    /// Check 6 for a gadget: does the app answer at the CLI's Frida generation?
+    async fn check_gadget_server(
+        &self,
+        host: &str,
+        ctx: &PreflightContext,
+        report: &mut PreflightReport,
+    ) -> CheckOutcome {
+        let status = match self
+            .adb
+            .gadget_server_status(host, ctx.token.as_deref())
+            .await
+        {
+            Ok(status) => status,
+            Err(error) => return CheckOutcome::fail(error.message, CheckId::Server.action()),
+        };
+
+        if status.state == ServerState::Mismatch {
+            report.server_path = status.path.clone();
+            return CheckOutcome::fail(
+                status.error.unwrap_or_else(|| {
+                    "The Gadget answered with a different Frida major version".to_owned()
+                }),
+                open_toolchain_action(),
+            );
+        }
+
+        server_outcome(status, report.cli_version.clone(), report)
+    }
+
+    /// Check 7 for a gadget: is the app running with the gadget loaded?
+    async fn check_gadget_target(&self, ctx: &PreflightContext) -> CheckOutcome {
+        if ctx.mode == InjectionMode::Spawn {
+            return CheckOutcome::fail(
+                "Frida Gadget cannot spawn: the gadget already lives inside a running app",
+                spawn_to_attach_action(DEFAULT_GADGET_TARGET),
+            );
+        }
+
+        let target = ctx
+            .target
+            .as_ref()
+            .map(|target| target.value.trim())
+            .filter(|value| !value.is_empty())
+            .unwrap_or(DEFAULT_GADGET_TARGET);
+
+        let host = ctx.remote_host.as_deref().unwrap_or(DEFAULT_GADGET_HOST);
+        match self
+            .adb
+            .frida_processes(None, Some(host), ctx.token.as_deref())
+            .await
+        {
+            Ok(processes) => {
+                let wanted = Target::new(TargetKind::Name, target);
+                match processes.iter().find(|process| wanted.matches(process)) {
+                    Some(process) => CheckOutcome::pass(format!(
+                        "Running: {} (PID {})",
+                        process.name, process.pid
+                    )),
+                    None => CheckOutcome::fail(
+                        format!("No process at the gadget matches {target}"),
+                        "Start the app that embeds the gadget, then run the checks again",
+                    ),
+                }
+            }
+            Err(error) => CheckOutcome::fail(error.message, CheckId::Target.action()),
+        }
+    }
+
+    /// Whether this run targets a USB iOS device rather than an Android one.
+    fn is_usb_ios(&self, ctx: &PreflightContext) -> bool {
+        ctx.platform == Some(DevicePlatform::Ios) || self.adb.is_ios_serial(&ctx.serial)
+    }
+
+    /// Runs the same seven checks against a jailbroken USB iOS device.
+    ///
+    /// There is no `adb` channel, so `root`, `abi`, and `server-binary` are
+    /// statements about the device rather than probes: the LaunchDaemon already
+    /// runs as root, Frida's USB transport picks the architecture, and there is no
+    /// artifact to push. `server` and `target` are answered by `frida-ps` over the
+    /// same USB transport, which needs nothing installed on the host beyond Frida.
+    async fn run_usb_ios(&self, ctx: &PreflightContext) -> PreflightReport {
+        let mut report = PreflightReport::begin(&ctx.serial);
+        let serial = ctx.serial.trim();
+
+        if serial.is_empty() {
+            report.push(
+                CheckId::Device,
+                CheckOutcome::fail(
+                    "No USB iOS device is selected",
+                    "Select the device in the device switcher",
+                ),
+            );
+            report.skip_remaining();
+            return report.finish();
+        }
+
+        report.push(
+            CheckId::Device,
+            CheckOutcome::pass(format!(
+                "USB iOS device {serial} · Frida's own USB transport"
+            )),
+        );
+        report.push(
+            CheckId::Root,
+            CheckOutcome::pass(
+                "Not required: a jailbroken iOS frida-server runs as a LaunchDaemon",
+            ),
+        );
+        report.push(
+            CheckId::Abi,
+            CheckOutcome::pass("Not applicable: Frida's USB transport selects the architecture"),
+        );
+
+        let cli = self.check_cli().await;
+        report.cli_version = cli.value.clone();
+        report.push(CheckId::Cli, cli);
+
+        report.push(
+            CheckId::ServerBinary,
+            CheckOutcome::pass("Not required: the iOS LaunchDaemon runs frida-server"),
+        );
+
+        let server = self.check_usb_ios_server(serial, &mut report).await;
+        report.push(CheckId::Server, server);
+
+        let target = self.check_usb_ios_target(serial, ctx).await;
+        report.target_available = !target.is_failure();
+        report.push(CheckId::Target, target);
+
+        if let Some(warning) = self.host_encoding_warning() {
+            report.warnings.push(warning);
+        }
+
+        report.finish()
+    }
+
+    /// Check 6 for a USB iOS device: does its LaunchDaemon answer the CLI?
+    async fn check_usb_ios_server(
+        &self,
+        serial: &str,
+        report: &mut PreflightReport,
+    ) -> CheckOutcome {
+        let status = match self.adb.usb_frida_server_status(serial).await {
+            Ok(status) => status,
+            Err(error) => return CheckOutcome::fail(error.message, CheckId::Server.action()),
+        };
+
+        if status.state == ServerState::Mismatch {
+            report.server_path = status.path.clone();
+            return CheckOutcome::fail(
+                status.error.unwrap_or_else(|| {
+                    "The USB device answered with a different Frida major version".to_owned()
+                }),
+                open_toolchain_action(),
+            );
+        }
+
+        server_outcome(status, report.cli_version.clone(), report)
+    }
+
+    /// Check 7 for a USB iOS device: does `frida-ps` see the target process?
+    async fn check_usb_ios_target(&self, serial: &str, ctx: &PreflightContext) -> CheckOutcome {
+        if ctx.mode == InjectionMode::Spawn {
+            return CheckOutcome::fail(
+                "Frida cannot spawn an app over USB on iOS: start it on the device instead",
+                "Open the app on the iPhone, then switch to Attach",
+            );
+        }
+
+        let Some(target) = ctx
+            .target
+            .as_ref()
+            .filter(|target| !target.value.trim().is_empty())
+        else {
+            return CheckOutcome::fail(
+                "No target is selected",
+                "Pick a running process, or start the app on the device first",
+            );
+        };
+
+        match self.adb.frida_processes(Some(serial), None, None).await {
+            Ok(processes) => match processes.iter().find(|process| target.matches(process)) {
+                Some(process) => {
+                    CheckOutcome::pass(format!("Running: {} (PID {})", process.name, process.pid))
+                }
+                None => CheckOutcome::fail(
+                    format!("No running process matches {}", target.value.trim()),
+                    "Bring the app to the foreground on the device, or check its name",
+                ),
+            },
+            Err(error) => CheckOutcome::fail(error.message, CheckId::Target.action()),
+        }
     }
 
     /// Runs the same seven checks against a remote `frida-server`.
@@ -1141,6 +1441,26 @@ impl Preflight {
             .ok()
             .map(|binding| binding.version.to_string())
     }
+}
+
+/// The action a Frida major-version mismatch calls for.
+///
+/// Built from [`RecoveryKind::OpenSettings`] so the wording the workbench shows
+/// and the recovery kind the rest of the product uses cannot drift apart.
+fn open_toolchain_action() -> String {
+    let action = RecoveryAction::new(RecoveryKind::OpenSettings).with_target("toolchain");
+
+    format!(
+        "{} and install the frida-server build that matches the desktop Frida CLI",
+        action.label
+    )
+}
+
+/// The action a refused spawn calls for, naming the target to attach to instead.
+fn spawn_to_attach_action(target: &str) -> String {
+    let action = RecoveryAction::new(RecoveryKind::AttachInstead).with_target(target);
+
+    format!("{} to {target}", action.label)
 }
 
 /// The advisory a version drift between the CLI and the download default earns.

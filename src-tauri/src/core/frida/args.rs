@@ -14,6 +14,7 @@ use std::path::Path;
 use serde_json::json;
 
 use crate::core::adb::validate_remote_host;
+use crate::core::storage::{DEFAULT_GADGET_HOST, DEFAULT_GADGET_TARGET};
 use crate::error::{AppError, ErrorCode, RecoveryAction, RecoveryKind};
 
 use super::{InjectMode, StartRequest, TargetKind};
@@ -30,6 +31,10 @@ pub(super) fn normalize(mut request: StartRequest) -> Result<StartRequest, AppEr
     request.serial = request.serial.trim().to_owned();
     request.remote_host = normalize_remote_host(request.remote_host)?;
     request.token = normalize_token(request.token)?;
+
+    if request.is_gadget {
+        normalize_gadget(&mut request)?;
+    }
 
     // A remote session has no USB serial. Filing it under `remote:<host>` keeps
     // every consumer — the registry, `active_for_target`, the tab, the log key —
@@ -100,6 +105,43 @@ pub(super) fn normalize(mut request: StartRequest) -> Result<StartRequest, AppEr
         .collect();
 
     Ok(request)
+}
+
+/// Applies the defaults and refusals a `frida-gadget` request implies.
+///
+/// A gadget is the one transport with no spawn: it is already inside the running
+/// app, so `-f` would ask the CLI to start a second copy that the gadget is not
+/// attached to. Everything else is a default rather than a requirement — the
+/// loopback endpoint, the `Gadget` process name, and a display serial — because
+/// a caller that picked Gadget mode has already told us what it means.
+fn normalize_gadget(request: &mut StartRequest) -> Result<(), AppError> {
+    if request.remote_host.is_none() {
+        request.remote_host = Some(DEFAULT_GADGET_HOST.to_owned());
+    }
+
+    if request.mode == InjectMode::Spawn {
+        return Err(AppError::new(
+            ErrorCode::ParamsInvalid,
+            "Frida Gadget does not support spawn mode: attach to the running Gadget process instead",
+        )
+        .with_recovery(
+            RecoveryAction::new(RecoveryKind::AttachInstead)
+                .with_target(DEFAULT_GADGET_TARGET),
+        ));
+    }
+
+    if request.target.trim().is_empty() {
+        request.target = DEFAULT_GADGET_TARGET.to_owned();
+        request.target_kind = TargetKind::Name;
+    }
+
+    if request.serial.is_empty() {
+        if let Some(host) = request.remote_host.as_deref() {
+            request.serial = format!("gadget:{host}");
+        }
+    }
+
+    Ok(())
 }
 
 /// Trims a remote endpoint and validates it, mapping an empty value to `None`.
@@ -266,6 +308,7 @@ pub(super) fn bridge_config(
         "mode": mode,
         "targetKind": target_kind,
         "target": request.target,
+        "isGadget": request.is_gadget,
         "scriptPath": script.to_string_lossy(),
         "runtime": runtime,
     });
@@ -295,6 +338,7 @@ mod tests {
             script_id: None,
             extra_args: Vec::new(),
             env: BTreeMap::new(),
+            is_gadget: false,
         }
     }
 
@@ -617,6 +661,130 @@ mod tests {
         assert_eq!(config["remoteHost"], json!("127.0.0.1:7891"));
         assert_eq!(config["token"], json!("secret"));
         assert_eq!(config["serial"], json!("remote:127.0.0.1:7891"));
+    }
+
+    #[test]
+    fn a_gadget_request_defaults_the_endpoint_target_and_serial() {
+        let mut gadget = request(InjectMode::Attach, TargetKind::Name, "   ");
+        gadget.serial = "  ".to_owned();
+        gadget.is_gadget = true;
+
+        let normalized = normalize(gadget).expect("a gadget request needs no adb serial");
+
+        assert!(normalized.is_gadget);
+        assert_eq!(
+            normalized.remote_host.as_deref(),
+            Some(crate::core::storage::DEFAULT_GADGET_HOST)
+        );
+        assert_eq!(
+            normalized.target,
+            crate::core::storage::DEFAULT_GADGET_TARGET
+        );
+        assert_eq!(
+            normalized.target_kind,
+            TargetKind::Name,
+            "`Gadget` is a process name, not a package"
+        );
+        assert_eq!(
+            normalized.serial,
+            format!("gadget:{}", crate::core::storage::DEFAULT_GADGET_HOST)
+        );
+
+        assert_eq!(
+            flat(build_args(&normalized, &PathBuf::from("/tmp/hook.js"))),
+            [
+                "-H",
+                crate::core::storage::DEFAULT_GADGET_HOST,
+                "-n",
+                crate::core::storage::DEFAULT_GADGET_TARGET,
+                "-l",
+                "/tmp/hook.js"
+            ],
+            "a gadget is reached over TCP, never through -D"
+        );
+    }
+
+    #[test]
+    fn a_gadget_keeps_an_explicit_endpoint_target_and_serial() {
+        let mut gadget = request(InjectMode::Attach, TargetKind::Pid, "4242");
+        gadget.serial = "gadget:10.0.0.9:27042".to_owned();
+        gadget.remote_host = Some("10.0.0.9:27042".to_owned());
+        gadget.is_gadget = true;
+
+        let normalized = normalize(gadget).expect("the request is valid");
+
+        assert_eq!(normalized.remote_host.as_deref(), Some("10.0.0.9:27042"));
+        assert_eq!(normalized.target, "4242");
+        assert_eq!(normalized.target_kind, TargetKind::Pid);
+        assert_eq!(normalized.serial, "gadget:10.0.0.9:27042");
+    }
+
+    #[test]
+    fn a_gadget_refuses_spawn_with_the_attach_instead_recovery() {
+        let mut spawn = request(InjectMode::Spawn, TargetKind::Package, "com.example.app");
+        spawn.is_gadget = true;
+
+        let error = normalize(spawn).expect_err("a gadget cannot spawn");
+
+        assert_eq!(error.code, ErrorCode::ParamsInvalid);
+        assert!(
+            error.message.contains("does not support spawn mode"),
+            "{}",
+            error.message
+        );
+        let recovery = error.recovery.expect("a recovery action is attached");
+        assert_eq!(recovery.kind, RecoveryKind::AttachInstead);
+        assert_eq!(
+            recovery.target.as_deref(),
+            Some(crate::core::storage::DEFAULT_GADGET_TARGET)
+        );
+    }
+
+    #[test]
+    fn a_non_gadget_request_keeps_the_spawn_path() {
+        let spawn = normalize(request(
+            InjectMode::Spawn,
+            TargetKind::Package,
+            "com.example.app",
+        ))
+        .expect("a normal spawn is still allowed");
+
+        assert!(!spawn.is_gadget);
+        assert_eq!(spawn.remote_host, None);
+    }
+
+    #[test]
+    fn the_bridge_config_marks_a_gadget_endpoint() {
+        let mut gadget = request(InjectMode::Attach, TargetKind::Name, "Gadget");
+        gadget.serial = "gadget:127.0.0.1:27042".to_owned();
+        gadget.remote_host = Some(crate::core::storage::DEFAULT_GADGET_HOST.to_owned());
+        gadget.is_gadget = true;
+        let normalized = normalize(gadget).expect("the request is valid");
+
+        let config: serde_json::Value = serde_json::from_str(&bridge_config(
+            &normalized,
+            &PathBuf::from("/tmp/hook-s-1.js"),
+            None,
+        ))
+        .expect("the config is JSON");
+
+        assert_eq!(config["isGadget"], json!(true));
+        assert_eq!(config["target"], json!("Gadget"));
+        assert_eq!(
+            config["remoteHost"],
+            json!(crate::core::storage::DEFAULT_GADGET_HOST)
+        );
+
+        let mut usb = request(InjectMode::Attach, TargetKind::Pid, "4242");
+        usb.serial = "R58M1234AB".to_owned();
+        let usb = normalize(usb).expect("the request is valid");
+        let config: serde_json::Value = serde_json::from_str(&bridge_config(
+            &usb,
+            &PathBuf::from("/tmp/hook-s-1.js"),
+            None,
+        ))
+        .expect("the config is JSON");
+        assert_eq!(config["isGadget"], json!(false));
     }
 
     #[test]

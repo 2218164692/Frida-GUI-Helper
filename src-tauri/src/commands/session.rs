@@ -24,7 +24,7 @@ use super::resolve_connection;
 /// # Errors
 ///
 /// [`crate::error::ErrorCode::ParamsInvalid`] for a blank target or script (and
-/// for a blank serial when the request is not remote),
+/// for a blank serial when the request is neither remote nor a Gadget),
 /// [`crate::error::ErrorCode::TargetNotFound`] for an impossible target, and the
 /// toolchain or IO failures of the engine.
 #[tauri::command]

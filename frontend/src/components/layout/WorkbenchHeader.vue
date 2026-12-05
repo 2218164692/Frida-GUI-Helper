@@ -53,6 +53,7 @@ import {
   workbenchSection,
   workbenchTerminalCollapsed
 } from "../../stores/workbench";
+import { isGadgetConnection } from "../../stores/workspace";
 import TargetPicker from "../targets/TargetPicker.vue";
 
 const MODES: readonly { id: InjectMode; labelKey: MessageKey }[] = [
@@ -135,6 +136,8 @@ const hasRun = computed(() => runSession.value !== null);
 const live = computed(() => runSessionLive.value);
 const injecting = computed(() => runInjecting.value);
 const canInject = computed(() => runCanInject.value);
+/** A gadget is already loaded inside the app, so it can only be attached to. */
+const gadgetMode = computed(() => isGadgetConnection.value);
 const fridaReady = computed(() => runFridaReady.value);
 const injectTitle = computed(() => {
   if (!canInject.value) {
@@ -169,12 +172,14 @@ const lastProfile = computed(() => profileLastRun.value);
         v-for="option in MODES"
         :key="option.id"
         type="button"
-        class="rounded px-2 py-1 text-[11.5px] transition-colors duration-150"
+        class="rounded px-2 py-1 text-[11.5px] transition-colors duration-150 disabled:text-text-disabled"
         :class="
           runMode === option.id
             ? 'bg-surface-raised text-text'
             : 'text-text-muted hover:text-text'
         "
+        :disabled="gadgetMode && option.id === 'spawn'"
+        :title="gadgetMode && option.id === 'spawn' ? t('run.gadgetSpawnBlocked') : undefined"
         :aria-pressed="runMode === option.id"
         @click="setRunMode(option.id)"
       >

@@ -940,6 +940,15 @@ pub struct McpStatus { pub running: bool, pub host: String, pub port: u16,
   registered with the log ring before the process exists, and `update_settings`
   accepts the `connection` block while returning its token as `[redacted]` —
   echoing the marker back preserves the stored one and `""` clears it.
+- **Gadget and USB iOS reuse the same argument.** `list_apps` joins the endpoint
+  tools and accepts `remoteHost`/`token`, so it answers for a remote server, a
+  Gadget, and a USB iPhone with `frida-ps -ai`; `isGadget` (or a saved Gadget
+  mode) defaults the endpoint to `127.0.0.1:27042` and lets `start_session`,
+  `run_and_collect_logs`, and `restart_session` omit `serial`, `target`, and
+  `targetKind`, which default to `gadget:<host>` and `Gadget` / `name`. The
+  readiness pre-check asks `gadget_server_status` for a Gadget and
+  `usb_frida_server_status` for a USB iPhone, and the pre-flight context carries
+  the detected `DevicePlatform` so an iPhone run never probes `adb`.
 - **The rest of the surface.** `collect_crash_evidence` and
   `inspect_apk_protections` expose the `adb` evidence calls (the crash answer is
   redacted; the protection answer carries `safeToHookAppClasses` and per-vendor
@@ -1143,7 +1152,7 @@ to that count and to the single-`request`-argument rule.
 | Toolchain   | `toolchain_prepare`                                                                                         | `{ tool, version?, url?, digest? }` → `ToolchainSnapshot`                   | toolchain     |
 | Server      | `server_ensure`                                                                                             | `{ abi, version?, digest?, url? }` → `ServerArtifact`                       | toolchain     |
 | Device      | `device_list`                                                                                               | `()` → `Device[]`                                                           | adb           |
-| Device      | `device_apps`                                                                                               | `{ serial, includeSystem? }` → `AppEntry[]`                                 | adb           |
+| Device      | `device_apps`                                                                                               | `{ serial?, remoteHost?, token?, includeSystem? }` → `AppEntry[]`            | adb           |
 | Device      | `device_processes`                                                                                          | `{ serial?, remoteHost?, token? }` → `ProcessInfo[]`                        | adb           |
 | Server      | `server_status`                                                                                             | `{ serial?, remotePath?, remoteHost?, token? }` → `ServerStatus`            | adb           |
 | Server      | `server_start`                                                                                              | `{ serial, localPath?, remotePath?, forceRestart? }` → `ServerStatus`       | adb           |
@@ -1198,9 +1207,29 @@ carry the behaviour it named:
   the answer to "stop it" is what happened, not a re-read of the device.
 - `server_start` gains `localPath?` and `forceRestart?`, because a start may push
   the verified single-ABI artifact and may restart a server that already matches.
+- `device_apps` takes `remoteHost?` and `token?` like `device_processes`: a remote
+  endpoint, a Gadget, and a USB iPhone all answer with `frida-ps -ai`, so `serial`
+  is required only in USB Android mode. `device_processes` and `server_status`
+  route a USB iPhone to `frida_processes` / `usb_frida_server_status`, and
+  `server_start` / `server_stop` refuse one with `params_invalid`, naming the
+  LaunchDaemon and Sileo that actually own that binary: `adb` cannot reach it, so
+  a transport failure would misdescribe the problem. The refusal happens before
+  any child is spawned.
+- `SessionStartRequest` and `PreflightRequest` carry `isGadget?` (the pre-flight
+  context also carries `platform?`), so one call can address a gadget even when
+  the saved mode is USB. A gadget request needs no serial — the loopback
+  endpoint is the default — and a blank target becomes `Gadget` / `name` at the
+  boundary instead of a `params_invalid` refusal.
 - `script_import` takes `{ path }` and returns `ImportedScript`. The file picker
   belongs to the frontend, so no dialog plugin crosses this seam, and the size,
   UTF-8, and regular-file checks stay in `storage`.
+- `device_list` reports a `platform` (`android` / `ios`, defaulting to `android`)
+  and, when the transport names one, an `osVersion`. The list is the union of
+  `adb devices -l` and `frida-ls-devices`, so a USB iPhone — which has no `adb`
+  channel at all — appears even on a host with no `adb`, and an `adb` failure is
+  only reported when Frida sees nothing either. The last scan is cached in `Adb`
+  (`is_ios_serial`), so pre-flight, commands, and MCP tools know which probe a
+  serial needs without a second device scan.
 - `script_local_delete` and `script_local_record_run` answer `()`; a deleted or
   already-gone script has no payload worth inventing.
 - `codeshare_search` defaults `query` to `""` (browse) and `page` to `1`.
@@ -1248,6 +1277,17 @@ newest release": the installer is identified by name and by the digest published
 in that release's `SHA256SUMS`, so a release published between the check and the
 click cannot swap the artifact under the user. Both updater commands run on a
 blocking task, and neither response carries a token or an installer byte.
+
+A third mode sits beside `usb` and `remote`: `connection.mode` may be `gadget`,
+which resolves to a `frida-gadget` endpoint (`127.0.0.1:27042` until one is saved)
+with `ResolvedConnection::is_gadget` set, so no consumer has to re-read the saved
+setting. A gadget needs no `adb`, no root, and no `frida-server` binary, and it
+cannot spawn — `StartRequest.is_gadget` defaults a blank target to the `Gadget`
+process and refuses `Spawn` with `params_invalid` plus an `attach_instead`
+recovery naming `Gadget`. `frida-ps`-based probes report a Frida major-version
+skew as `ServerState::Mismatch` (`gadget://<host>`, `remote://<host>`,
+`usb-frida://ios`) instead of `Stopped`, because the fix is a matching server
+build, not a restart.
 
 ### 6.3 `AppError` envelope
 
@@ -1927,20 +1967,28 @@ every read comes from the snapshot the backend produced.
   rolled-back values instead of the value the backend rejected.
 - **The connection is one saved block.** `ConnectionSettingsPanel` sits at the
   top of the Server cache tab, because that is where a reachable server is
-  configured. USB (a serial through `adb -D`) and remote (`-H <host>` plus
-  `--token`) are two states of `settings.connection`, and the panel writes the
-  block whole through `updateSettings({ connection })`: a half-updated endpoint
-  would be an address the user never typed, and a remote mode with no host is
-  refused before it is staged. `stores/workspace.ts` normalises the block on read,
-  so a document without one — an older `settings.json`, a test fixture — is USB,
-  and `isRemoteConnection` requires *both* the mode and a non-empty host, which is
-  exactly when `ConnectionSettings::resolve` puts a request on the network. While
-  it is true, `stores/device.ts` refreshes processes and server status with a blank
-  serial (the backend answers from `frida-ps -H <host>`), `stores/run.ts` builds a
-  pre-flight context and a session request with no USB device, and the sidebar's
-  remote badge re-probes the endpoint without a selection to gate on. The token
-  travels in the saved block and never in a request the UI composes: the backend
-  inherits it for the host it belongs to.
+  configured. USB (a serial through `adb -D`), remote (`-H <host>` plus
+  `--token`), and Gadget (`-H <host>` to a `frida-gadget` embedded in the app) are
+  three states of `settings.connection`, and the panel writes the block whole
+  through `updateSettings({ connection })`: a half-updated endpoint would be an
+  address the user never typed, and a remote mode with no host is refused before
+  it is staged. `stores/workspace.ts` normalises the block on read, so a document
+  without one — an older `settings.json`, a test fixture — is USB, and
+  `isRemoteConnection` requires *both* the mode and a non-empty host in remote
+  mode, which is exactly when `ConnectionSettings::resolve` puts a request on the
+  network; Gadget mode is the exception, because a blank host is the loopback
+  endpoint (`DEFAULT_GADGET_HOST`) the boundary would default it to anyway. While
+  either is true, `stores/device.ts` refreshes apps, processes, and server status
+  with a blank serial (the backend answers from `frida-ps`), `stores/run.ts`
+  builds a pre-flight context and a session request with no USB device, and the
+  sidebar's remote badge re-probes the endpoint without a selection to gate on.
+  Gadget mode is attach-only, so `stores/run.ts` refuses Spawn there and
+  `applyGadgetTarget` fills the endpoint's one target (`Gadget`, by name), which
+  is what the panel's one-click button calls. The token travels in the saved block
+  and never in a request the UI composes: the backend inherits it for the host it
+  belongs to. A USB iPhone needs no mode of its own: `device_list` reports
+  `platform: "ios"`, so the switcher disables the `adb`-only server actions and
+  the pre-flight context carries the platform the probe needs.
 - **The About tab is the only place that checks for updates.**
   `stores/updater.ts` owns the check, the install, and the refusal.
   `update_install` is sent the five fields the check reported — never "the newest

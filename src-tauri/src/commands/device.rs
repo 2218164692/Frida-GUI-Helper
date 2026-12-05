@@ -24,18 +24,47 @@ pub async fn device_list(state: State<'_, AppState>) -> Result<Vec<Device>, AppE
     state.adb.devices().await
 }
 
-/// Installed packages on one device.
+/// Installed packages on one device, or at one remote/gadget endpoint.
+///
+/// A remote endpoint and a Gadget have no `adb` channel, so the list comes from
+/// `frida-ps -ai`; a USB iPhone has no `adb` channel either, and its packages are
+/// iOS bundles the same call reports.
 ///
 /// # Errors
 ///
-/// [`crate::error::ErrorCode::ParamsInvalid`] for a blank serial, and the
-/// classified `adb` failure otherwise.
+/// [`crate::error::ErrorCode::ParamsInvalid`] for a blank serial when the request
+/// is not remote, [`crate::error::ErrorCode::DeviceNotFound`] for a malformed
+/// endpoint, and the classified `adb` or `frida-ps` failure otherwise.
 #[tauri::command]
 pub async fn device_apps(
     state: State<'_, AppState>,
     request: dto::DeviceAppsRequest,
 ) -> Result<Vec<AppEntry>, AppError> {
+    let connection = resolve_connection(
+        &state,
+        request.remote_host.as_deref(),
+        request.token.as_deref(),
+    );
+
+    if connection.is_remote() {
+        return state
+            .adb
+            .frida_apps(
+                None,
+                connection.remote_host.as_deref(),
+                connection.token.as_deref(),
+                request.include_system,
+            )
+            .await;
+    }
+
     let serial = required(&request.serial, "serial")?;
+    if state.adb.is_ios_serial(serial) {
+        return state
+            .adb
+            .frida_apps(Some(serial), None, None, request.include_system)
+            .await;
+    }
 
     state.adb.apps(serial, request.include_system).await
 }
@@ -70,17 +99,24 @@ pub async fn device_processes(
     }
 
     let serial = required(&request.serial, "serial")?;
+    if state.adb.is_ios_serial(serial) {
+        return state.adb.frida_processes(Some(serial), None, None).await;
+    }
 
     state.adb.processes(serial).await
 }
 
-/// Reads the device's `frida-server` state without changing anything.
+/// Reads the device's `frida-server` state, or the state of one remote or Gadget
+/// endpoint, without changing anything.
+///
+/// A USB iPhone is probed over Frida's own USB transport (`usb-frida://ios`) and a
+/// Gadget reports `gadget://<host>`, so neither needs an `adb` channel.
 ///
 /// # Errors
 ///
 /// [`crate::error::ErrorCode::ParamsInvalid`] for a blank serial when the request
-/// is not remote, [`crate::error::ErrorCode::DeviceNotFound`] for a malformed
-/// endpoint, and the classified `adb` or `frida-ps` failure otherwise.
+/// is not remote or a Gadget, [`crate::error::ErrorCode::DeviceNotFound`] for a
+/// malformed endpoint, and the classified `adb` or `frida-ps` failure otherwise.
 #[tauri::command]
 pub async fn server_status(
     state: State<'_, AppState>,
@@ -93,13 +129,26 @@ pub async fn server_status(
     );
 
     if let Some(host) = connection.remote_host.as_deref() {
-        return state
-            .adb
-            .remote_server_status(host, connection.token.as_deref())
-            .await;
+        return if connection.is_gadget() {
+            state
+                .adb
+                .gadget_server_status(host, connection.token.as_deref())
+                .await
+        } else {
+            state
+                .adb
+                .remote_server_status(host, connection.token.as_deref())
+                .await
+        };
     }
 
     let serial = required(&request.serial, "serial")?;
+    // A USB iPhone's `frida-server` is a LaunchDaemon the host cannot push to; it
+    // is probed over Frida's own USB transport instead.
+    if state.adb.is_ios_serial(serial) {
+        return state.adb.usb_frida_server_status(serial).await;
+    }
+
     let remote = request
         .remote_path
         .as_deref()
@@ -123,6 +172,7 @@ pub async fn server_start(
     request: dto::ServerStartRequest,
 ) -> Result<ServerStatus, AppError> {
     let serial = required(&request.serial, "serial")?;
+    refuse_ios_server_lifecycle(&state, serial)?;
     let has_local = request
         .local_path
         .as_deref()
@@ -186,8 +236,35 @@ pub async fn server_stop(
     request: dto::ServerStopRequest,
 ) -> Result<ServerStop, AppError> {
     let serial = required(&request.serial, "serial")?;
+    refuse_ios_server_lifecycle(&state, serial)?;
 
     state.adb.server_stop(serial).await
+}
+
+/// Refuses to push, launch, or kill a jailbroken iPhone's `frida-server`.
+///
+/// The server on iOS is installed by Sileo and run by a LaunchDaemon that `adb`
+/// cannot reach at all, so a lifecycle command that returned a transport failure
+/// would misdescribe the problem. Naming the mechanism is the actionable answer.
+///
+/// # Errors
+///
+/// [`ErrorCode::ParamsInvalid`] for a USB iOS serial.
+fn refuse_ios_server_lifecycle(state: &AppState, serial: &str) -> Result<(), AppError> {
+    if !state.adb.is_ios_serial(serial) {
+        return Ok(());
+    }
+
+    Err(AppError::new(
+        ErrorCode::ParamsInvalid,
+        format!(
+            "{serial} is a jailbroken iPhone: its frida-server is managed by the device's LaunchDaemon and Sileo, not by adb"
+        ),
+    )
+    .with_detail(
+        "Install or update frida-server on the device from its own package manager, then connect over Frida's USB transport; this workbench never pushes to an iOS device."
+            .to_owned(),
+    ))
 }
 
 fn non_empty(value: Option<String>) -> Option<String> {

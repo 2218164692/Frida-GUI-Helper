@@ -24,7 +24,7 @@ use serde::Serialize;
 use serde_json::{json, Value};
 
 use crate::core::script_params::ParamValues;
-use crate::core::storage::ResolvedConnection;
+use crate::core::storage::{ResolvedConnection, DEFAULT_GADGET_HOST};
 
 use crate::core::frida::{InjectMode, TargetKind};
 use crate::error::{AppError, ErrorCode};
@@ -261,6 +261,11 @@ pub(crate) fn flag(arguments: &Value, key: &str, default: bool) -> bool {
 /// is in remote mode" needs no endpoint. An explicit `remoteHost` on the call
 /// wins, and the saved token is inherited only for the host it belongs to.
 ///
+/// `isGadget` overrides a saved USB mode for one call: the saved host is kept
+/// when there is one, and the loopback default is filled in otherwise, because a
+/// gadget is reached over TCP even when nothing was ever saved. The flag is the
+/// same one the engine reads, so no consumer has to re-read the setting.
+///
 /// A token is registered with the log ring before it is returned: the tool that
 /// asked for it is about to spawn a process whose argument vector quotes it, and
 /// a secret that reached one line cannot be un-logged.
@@ -280,6 +285,18 @@ pub(crate) fn connection(shared: &Shared, arguments: &Value) -> ResolvedConnecti
         .resolve(remote_host.as_deref(), token.as_deref());
     if let Some(token) = resolved.token.as_deref() {
         shared.deps().diagnostics.register_secret(token);
+    }
+
+    if flag(arguments, "isGadget", false) && !resolved.is_gadget {
+        return ResolvedConnection {
+            remote_host: Some(
+                resolved
+                    .remote_host
+                    .unwrap_or_else(|| DEFAULT_GADGET_HOST.to_owned()),
+            ),
+            token: resolved.token,
+            is_gadget: true,
+        };
     }
 
     resolved
@@ -310,10 +327,15 @@ pub(crate) fn serial_argument(
 pub(crate) fn connection_label(serial: Option<String>, connection: &ResolvedConnection) -> String {
     serial
         .or_else(|| {
-            connection
-                .remote_host
-                .as_deref()
-                .map(|host| format!("remote:{host}"))
+            connection.remote_host.as_deref().map(|host| {
+                // The same display key the session registry files a session under,
+                // so a gadget is never confused with a remote frida-server.
+                if connection.is_gadget {
+                    format!("gadget:{host}")
+                } else {
+                    format!("remote:{host}")
+                }
+            })
         })
         .unwrap_or_default()
 }

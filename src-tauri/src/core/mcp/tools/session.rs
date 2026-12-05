@@ -22,6 +22,7 @@ use crate::core::frida::{
 };
 use crate::core::script_hub::ScriptHub;
 use crate::core::script_params::ParamValues;
+use crate::core::storage::{DEFAULT_GADGET_HOST, DEFAULT_GADGET_TARGET};
 use crate::error::{AppError, ErrorCode};
 use crate::events::SessionState;
 
@@ -60,16 +61,20 @@ tool_entries! {
          agents on one process overwrite each other's Java hooks — prefer call_rpc, \
          eval_in_session, or restart_session on the live session. `extraArgs` adds Frida CLI \
          flags (e.g. --runtime=v8) and `env` adds environment overrides. Returns the session \
-         snapshot; poll read_session_logs for its output.",
+         snapshot; poll read_session_logs for its output. In Gadget mode (`isGadget` or a \
+         saved Gadget connection) omit `serial`, `target`, and `targetKind`: the one process a \
+         gadget exposes is named `Gadget`, and spawn is refused because the gadget already \
+         lives inside the running app.",
         json!({
             "type": "object",
             "properties": {
-                "serial": {"type": "string", "description": "Device serial; omit in remote mode."},
-                "remoteHost": {"type": "string", "description": "Remote frida-server host:port, e.g. 127.0.0.1:7891; overrides the saved connection."},
+                "serial": {"type": "string", "description": "Device serial; omit in remote or Gadget mode."},
+                "remoteHost": {"type": "string", "description": "Remote frida-server or Gadget host:port, e.g. 127.0.0.1:7891; overrides the saved connection."},
                 "token": {"type": "string", "description": "Bearer token the remote server requires; a secret, never echoed."},
+                "isGadget": {"type": "boolean", "default": false, "description": "Target a frida-gadget endpoint; defaults remoteHost to 127.0.0.1:27042."},
                 "mode": {"type": "string", "enum": ["attach", "spawn"]},
-                "targetKind": {"type": "string", "enum": ["pid", "package", "name"]},
-                "target": {"type": "string", "description": "A pid, package name, or process name."},
+                "targetKind": {"type": "string", "enum": ["pid", "package", "name"], "description": "Omit in Gadget mode: defaults to name."},
+                "target": {"type": "string", "description": "A pid, package name, or process name. Omit in Gadget mode: defaults to Gadget."},
                 "scriptSource": {"type": "string"},
                 "scriptId": {"type": "string", "description": "Id of a saved local script."},
                 "hubTemplateId": {"type": "string", "description": "Id of a Script Hub template."},
@@ -82,7 +87,7 @@ tool_entries! {
                 "env": {"type": "object", "additionalProperties": {"type": "string"}, "description": "Environment overrides for the spawned CLI."},
                 "collectCrashOnFailure": {"type": "boolean", "default": true, "description": "Collect redacted crash evidence when the attach fails."},
             },
-            "required": ["mode", "targetKind", "target"],
+            "required": ["mode"],
             "additionalProperties": false,
         }),
         start_session
@@ -96,16 +101,18 @@ tool_entries! {
          (default false) keeps the CLI's banner lines; `dedupe` collapses consecutive identical \
          lines and counts them in `repeatCount`; `aggregate` groups matches by event key. When \
          the session fails and `collectCrashOnFailure` is true the answer carries redacted \
-         `crashEvidence`. This is the shortest path from a script to its evidence.",
+         `crashEvidence`. This is the shortest path from a script to its evidence. It accepts \
+         the same Gadget parameters as start_session (`isGadget`, no serial, no target).",
         json!({
             "type": "object",
             "properties": {
-                "serial": {"type": "string", "description": "Device serial; omit in remote mode."},
-                "remoteHost": {"type": "string", "description": "Remote frida-server host:port; overrides the saved connection."},
+                "serial": {"type": "string", "description": "Device serial; omit in remote or Gadget mode."},
+                "remoteHost": {"type": "string", "description": "Remote frida-server or Gadget host:port; overrides the saved connection."},
                 "token": {"type": "string", "description": "Bearer token the remote server requires; a secret, never echoed."},
+                "isGadget": {"type": "boolean", "default": false, "description": "Target a frida-gadget endpoint; defaults remoteHost to 127.0.0.1:27042."},
                 "mode": {"type": "string", "enum": ["attach", "spawn"]},
-                "targetKind": {"type": "string", "enum": ["pid", "package", "name"]},
-                "target": {"type": "string"},
+                "targetKind": {"type": "string", "enum": ["pid", "package", "name"], "description": "Omit in Gadget mode: defaults to name."},
+                "target": {"type": "string", "description": "Omit in Gadget mode: defaults to Gadget."},
                 "scriptSource": {"type": "string"},
                 "scriptId": {"type": "string"},
                 "hubTemplateId": {"type": "string"},
@@ -127,7 +134,7 @@ tool_entries! {
                 "dedupe": {"type": "boolean", "default": false},
                 "aggregate": {"type": "boolean", "default": false},
             },
-            "required": ["mode", "targetKind", "target"],
+            "required": ["mode"],
             "additionalProperties": false,
         }),
         run_and_collect
@@ -212,8 +219,9 @@ tool_entries! {
                 "mergeValues": {"type": "boolean", "default": true},
                 "extraArgs": {"type": "array", "items": {"type": "string"}},
                 "env": {"type": "object", "additionalProperties": {"type": "string"}},
-                "remoteHost": {"type": "string", "description": "Replace the session's remote frida-server host:port for this restart."},
+                "remoteHost": {"type": "string", "description": "Replace the session's remote frida-server or Gadget host:port for this restart."},
                 "token": {"type": "string", "description": "Replace the remote token for this restart; a secret, never echoed."},
+                "isGadget": {"type": "boolean", "description": "Restart against a frida-gadget endpoint; defaults remoteHost to 127.0.0.1:27042 when the session named none."},
                 "waitForReadyMs": {"type": "integer", "minimum": 0, "maximum": 30000, "default": 5000},
                 "collectCrashOnFailure": {"type": "boolean", "default": true},
             },
@@ -265,6 +273,7 @@ tool_entries! {
 /// Everything one injection needs, resolved from the call arguments.
 struct StartArgs {
     serial: String,
+    is_gadget: bool,
     remote_host: Option<String>,
     token: Option<String>,
     mode: InjectMode,
@@ -293,6 +302,7 @@ impl StartArgs {
     fn request(self) -> StartRequest {
         StartRequest {
             serial: self.serial,
+            is_gadget: self.is_gadget,
             remote_host: self.remote_host,
             token: self.token,
             mode: self.mode,
@@ -318,16 +328,30 @@ struct ResolvedScript {
 /// Reads the start-session arguments and resolves the script to inject.
 fn start_args(shared: &Shared, arguments: &Value) -> Result<StartArgs, AppError> {
     let connection = connection(shared, arguments);
+    let is_gadget = connection.is_gadget;
     let serial = connection_label(serial_argument(arguments, &connection)?, &connection);
     let mode = inject_mode(arguments, "mode")?;
-    let target_kind = target_kind(arguments, "targetKind")?;
-    let target = require_str(arguments, "target")?.to_owned();
+
+    // A gadget exposes exactly one process, named `Gadget`, and its caller has
+    // nothing to choose: the defaults are the request, so both fields may be
+    // omitted there and only there.
+    let target_kind = match optional_str(arguments, "targetKind") {
+        Some(_) => target_kind(arguments, "targetKind")?,
+        None if is_gadget => TargetKind::Name,
+        None => return Err(params_error("targetKind is required and must not be blank")),
+    };
+    let target = match optional_str(arguments, "target") {
+        Some(target) => target,
+        None if is_gadget => DEFAULT_GADGET_TARGET.to_owned(),
+        None => return Err(params_error("target is required and must not be blank")),
+    };
 
     let script = resolve_script(shared, arguments)?;
     let script_name = optional_str(arguments, "scriptName").unwrap_or(script.name);
 
     Ok(StartArgs {
         serial,
+        is_gadget,
         remote_host: connection.remote_host,
         token: connection.token,
         mode,
@@ -392,13 +416,19 @@ fn resolve_script(shared: &Shared, arguments: &Value) -> Result<ResolvedScript, 
 /// Refuses to inject when the endpoint has no usable `frida-server`.
 async fn require_server_ready(deps: &McpDeps, args: &StartArgs) -> Result<(), AppError> {
     let serial = args.serial.as_str();
-    let status = match args.remote_host.as_deref() {
-        Some(host) => {
-            deps.adb
-                .remote_server_status(host, args.token.as_deref())
-                .await?
-        }
-        None => deps.adb.server_status(serial, None).await?,
+    let host = args.remote_host.as_deref().unwrap_or(DEFAULT_GADGET_HOST);
+    let status = if args.is_gadget {
+        deps.adb
+            .gadget_server_status(host, args.token.as_deref())
+            .await?
+    } else if args.remote_host.is_some() {
+        deps.adb
+            .remote_server_status(host, args.token.as_deref())
+            .await?
+    } else if deps.adb.is_ios_serial(serial) {
+        deps.adb.usb_frida_server_status(serial).await?
+    } else {
+        deps.adb.server_status(serial, None).await?
     };
     if status.is_ready() {
         return Ok(());
@@ -416,8 +446,12 @@ async fn require_server_ready(deps: &McpDeps, args: &StartArgs) -> Result<(), Ap
         _ => ErrorCode::ServerNotRunning,
     };
 
-    let remedy = if args.remote_host.is_some() {
+    let remedy = if args.is_gadget {
+        "Start the app that embeds the gadget, and check that its gadget listens on the host:port you named (default 127.0.0.1:27042), or run_preflight to diagnose the endpoint first, then retry."
+    } else if args.remote_host.is_some() {
         "Check that the remote frida-server is running, that the host:port is reachable, and that the token is right, or run_preflight to diagnose the endpoint first, then retry."
+    } else if deps.adb.is_ios_serial(serial) {
+        "A jailbroken iPhone runs frida-server from its own LaunchDaemon: check that the package is installed and running on the device, or run_preflight to diagnose the USB device first, then retry."
     } else {
         "Call start_frida_server to push and launch the matching binary, or run_preflight to diagnose device, root, and version first, then retry."
     };
@@ -870,6 +904,16 @@ fn restart_overrides(shared: &Shared, arguments: &Value) -> Result<RestartOverri
     if let Some(token) = optional_str(arguments, "token") {
         shared.deps().diagnostics.register_secret(token.clone());
         overrides.token = Some(token);
+    }
+
+    // A gadget restart is a transport override, exactly like an endpoint: the
+    // original request keeps everything else, and the loopback default fills in
+    // when the caller named no host.
+    if flag(arguments, "isGadget", false) {
+        let resolved = connection(shared, arguments);
+        overrides.is_gadget = Some(true);
+        overrides.remote_host = resolved.remote_host;
+        overrides.token = resolved.token.or(overrides.token);
     }
 
     Ok(overrides)

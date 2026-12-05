@@ -27,6 +27,7 @@ import {
   setTargetKind,
   setTargetValue
 } from "../../stores/run";
+import { isRemoteConnection } from "../../stores/workspace";
 
 const KINDS: readonly { id: SessionTargetKind; labelKey: MessageKey; placeholder: string }[] = [
   { id: "pid", labelKey: "target.kind.pid", placeholder: "4242" },
@@ -53,7 +54,8 @@ const processSuggestions = computed(() =>
   filterProcesses(deviceProcessesState.value, query.value).rows.slice(0, 8)
 );
 
-const canPick = computed(() => deviceConnected.value);
+/** A remote endpoint and a Gadget answer like a connected device. */
+const canPick = computed(() => deviceConnected.value || isRemoteConnection.value);
 
 function toggle(): void {
   open.value = !open.value;

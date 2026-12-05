@@ -15,13 +15,17 @@ use std::path::PathBuf;
 
 use serde::{Deserialize, Serialize};
 
+use crate::core::adb::DevicePlatform;
 use crate::core::diagnostics::DeviceReport;
 use crate::core::frida::{InjectMode, StartRequest, TargetKind};
 use crate::core::preflight::{
     InjectionMode, PreflightContext, Target, TargetKind as PreflightTargetKind,
 };
 use crate::core::script_params::ParamValues;
-use crate::core::storage::{ImportedScript, ResolvedConnection, ScriptSaveRequest};
+use crate::core::storage::{
+    ImportedScript, ResolvedConnection, ScriptSaveRequest, DEFAULT_GADGET_HOST,
+    DEFAULT_GADGET_TARGET,
+};
 use crate::error::AppError;
 
 /// `toolchain_set_override`: which tool, and where it lives.
@@ -120,8 +124,15 @@ pub struct ServerStopRequest {
 #[derive(Debug, Clone, Deserialize)]
 #[serde(rename_all = "camelCase")]
 pub struct DeviceAppsRequest {
-    /// Device serial.
+    /// Device serial; required unless a remote or Gadget endpoint is resolved.
+    #[serde(default)]
     pub serial: String,
+    /// Remote `frida-server` or gadget endpoint (`host:port`); overrides the saved one.
+    #[serde(default)]
+    pub remote_host: Option<String>,
+    /// Bearer token that endpoint requires. A secret: never logged, never echoed.
+    #[serde(default)]
+    pub token: Option<String>,
     /// Include packages that ship with the system image.
     #[serde(default)]
     pub include_system: bool,
@@ -158,6 +169,9 @@ pub struct SessionStartRequest {
     /// Bearer token that endpoint requires. A secret: never logged, never echoed.
     #[serde(default)]
     pub token: Option<String>,
+    /// Target a `frida-gadget` endpoint, even when the saved mode is USB.
+    #[serde(default)]
+    pub is_gadget: bool,
     /// Attach or spawn.
     pub mode: InjectMode,
     /// What `target` names.
@@ -192,22 +206,39 @@ impl SessionStartRequest {
     /// # Errors
     ///
     /// [`crate::error::ErrorCode::ParamsInvalid`] for a blank target or script
-    /// source, and for a blank serial on a request that is not remote: the engine
-    /// cannot explain a request that named no device.
+    /// source, and for a blank serial on a request that is neither remote nor a
+    /// Gadget: the engine cannot explain a request that named no device.
     pub fn into_request(self, connection: ResolvedConnection) -> Result<StartRequest, AppError> {
         let serial = self.serial.trim().to_owned();
-        if serial.is_empty() && !connection.is_remote() {
+        // An explicit `isGadget` wins over the saved mode: the request is how a
+        // caller addresses one gadget without changing the user's setting.
+        let is_gadget = self.is_gadget || connection.is_gadget();
+        if serial.is_empty() && !connection.is_remote() && !is_gadget {
             return Err(super::invalid("serial"));
         }
-        let target = super::required(&self.target, "target")?.to_owned();
+
+        // A gadget is reached over TCP even when nothing is saved, so an
+        // explicit request without a host still has an endpoint.
+        let remote_host = connection
+            .remote_host
+            .or_else(|| is_gadget.then(|| DEFAULT_GADGET_HOST.to_owned()));
+
+        // A gadget exposes exactly one process, named `Gadget`; a blank target
+        // there is the default rather than a boundary failure.
+        let (target_kind, target) = match super::required(&self.target, "target") {
+            Ok(target) => (self.target_kind, target.to_owned()),
+            Err(_) if is_gadget => (TargetKind::Name, DEFAULT_GADGET_TARGET.to_owned()),
+            Err(error) => return Err(error),
+        };
         super::required(&self.script_source, "scriptSource")?;
 
         Ok(StartRequest {
             serial,
-            remote_host: connection.remote_host,
+            is_gadget,
+            remote_host,
             token: connection.token,
             mode: self.mode,
-            target_kind: self.target_kind,
+            target_kind,
             target,
             script_name: self.script_name,
             script_source: self.script_source,
@@ -277,6 +308,12 @@ pub struct PreflightRequest {
     /// Digest the cached artifact must carry.
     #[serde(default)]
     pub server_digest: Option<String>,
+    /// Target a `frida-gadget` endpoint, even when the saved mode is USB.
+    #[serde(default)]
+    pub is_gadget: bool,
+    /// OS family of the device, when the caller already knows it.
+    #[serde(default)]
+    pub platform: Option<DevicePlatform>,
 }
 
 impl PreflightRequest {
@@ -288,13 +325,15 @@ impl PreflightRequest {
     /// # Errors
     ///
     /// [`crate::error::ErrorCode::ParamsInvalid`] for a blank serial on a request
-    /// that is not remote, or a target kind the engine does not define.
+    /// that is neither remote nor a Gadget, or a target kind the engine does not
+    /// define.
     pub fn into_context(
         self,
         connection: ResolvedConnection,
     ) -> Result<PreflightContext, AppError> {
         let serial = self.serial.trim().to_owned();
-        if serial.is_empty() && !connection.is_remote() {
+        let is_gadget = self.is_gadget || connection.is_gadget();
+        if serial.is_empty() && !connection.is_remote() && !is_gadget {
             return Err(super::invalid("serial"));
         }
 
@@ -302,8 +341,17 @@ impl PreflightRequest {
             Some(mode) => InjectionMode::parse(mode),
             None => InjectionMode::Attach,
         });
-        if let Some(host) = connection.remote_host {
+        if is_gadget {
+            context = context.with_gadget(true);
+        }
+        if let Some(host) = connection
+            .remote_host
+            .or_else(|| is_gadget.then(|| DEFAULT_GADGET_HOST.to_owned()))
+        {
             context = context.with_remote_host(host);
+        }
+        if let Some(platform) = self.platform {
+            context = context.with_platform(platform);
         }
         if let Some(token) = connection.token {
             context = context.with_token(token);
@@ -642,6 +690,26 @@ mod tests {
         let request: DeviceAppsRequest = decode(json!({"serial": "R58M1234AB"}));
 
         assert!(!request.include_system);
+        assert!(request.remote_host.is_none());
+        assert!(request.token.is_none());
+    }
+
+    #[test]
+    fn a_device_apps_request_can_name_a_remote_or_gadget_endpoint_instead_of_a_serial() {
+        let remote: DeviceAppsRequest = decode(json!({
+            "remoteHost": "127.0.0.1:7891",
+            "token": "s3cret",
+            "includeSystem": true,
+        }));
+
+        assert!(remote.serial.is_empty());
+        assert_eq!(remote.remote_host.as_deref(), Some("127.0.0.1:7891"));
+        assert_eq!(remote.token.as_deref(), Some("s3cret"));
+        assert!(remote.include_system);
+
+        let gadget: DeviceAppsRequest = decode(json!({"remoteHost": "127.0.0.1:27042"}));
+        assert!(gadget.serial.is_empty());
+        assert_eq!(gadget.remote_host.as_deref(), Some("127.0.0.1:27042"));
     }
 
     #[test]
@@ -650,6 +718,7 @@ mod tests {
             serial: "  ".to_owned(),
             remote_host: None,
             token: None,
+            is_gadget: false,
             mode: InjectMode::Attach,
             target_kind: TargetKind::Name,
             target: "demo".to_owned(),
@@ -672,6 +741,7 @@ mod tests {
             serial: "R58M1234AB".to_owned(),
             remote_host: None,
             token: None,
+            is_gadget: false,
             mode: InjectMode::Spawn,
             target_kind: TargetKind::Package,
             target: "com.example.app".to_owned(),
@@ -692,6 +762,46 @@ mod tests {
     }
 
     #[test]
+    fn a_gadget_session_request_needs_no_serial_and_defaults_its_target() {
+        let request = decode::<SessionStartRequest>(json!({
+            "isGadget": true,
+            "mode": "attach",
+            "targetKind": "name",
+            "target": "  ",
+            "scriptSource": "console.log('hi');",
+        }))
+        .into_request(ResolvedConnection::usb())
+        .expect("a gadget names itself, not a device");
+
+        assert!(
+            request.serial.is_empty(),
+            "the engine files it under the host"
+        );
+        assert!(request.is_gadget);
+        assert_eq!(request.remote_host.as_deref(), Some(DEFAULT_GADGET_HOST));
+        assert_eq!(request.target, DEFAULT_GADGET_TARGET);
+        assert_eq!(request.target_kind, TargetKind::Name);
+
+        // The saved mode alone is enough: the request need not repeat it.
+        let saved = decode::<SessionStartRequest>(json!({
+            "mode": "attach",
+            "targetKind": "pid",
+            "target": "4242",
+            "scriptSource": "console.log('hi');",
+        }))
+        .into_request(ResolvedConnection {
+            remote_host: Some(DEFAULT_GADGET_HOST.to_owned()),
+            token: None,
+            is_gadget: true,
+        })
+        .expect("a saved gadget mode needs no serial either");
+
+        assert!(saved.is_gadget);
+        assert_eq!(saved.target, "4242");
+        assert_eq!(saved.target_kind, TargetKind::Pid);
+    }
+
+    #[test]
     fn a_remote_session_request_needs_no_serial_but_an_endpoint_does() {
         let remote = decode::<SessionStartRequest>(json!({
             "remoteHost": "127.0.0.1:7891",
@@ -706,6 +816,7 @@ mod tests {
             .into_request(ResolvedConnection {
                 remote_host: Some("127.0.0.1:7891".to_owned()),
                 token: Some("s3cret".to_owned()),
+                is_gadget: false,
             })
             .expect("a remote session names no serial");
 
@@ -791,12 +902,39 @@ mod tests {
         .into_context(ResolvedConnection {
             remote_host: Some("127.0.0.1:7891".to_owned()),
             token: Some("s3cret".to_owned()),
+            is_gadget: false,
         })
         .expect("a remote context names no serial");
 
         assert!(context.serial.is_empty());
         assert_eq!(context.remote_host.as_deref(), Some("127.0.0.1:7891"));
         assert_eq!(context.token.as_deref(), Some("s3cret"));
+    }
+
+    #[test]
+    fn a_gadget_or_ios_preflight_request_converts_without_a_serial() {
+        let gadget: PreflightContext = decode::<PreflightRequest>(json!({
+            "isGadget": true,
+            "mode": "attach",
+        }))
+        .into_context(ResolvedConnection::usb())
+        .expect("a gadget names its host, not a device");
+
+        assert!(gadget.is_gadget);
+        assert!(gadget.serial.is_empty());
+        assert_eq!(gadget.remote_host.as_deref(), Some(DEFAULT_GADGET_HOST));
+        assert_eq!(gadget.platform, None);
+
+        let ios: PreflightContext = decode::<PreflightRequest>(json!({
+            "serial": "00008030-001A2D3E0AF8802E",
+            "platform": "ios",
+        }))
+        .into_context(ResolvedConnection::usb())
+        .expect("a USB iPhone is a device, just not an adb one");
+
+        assert_eq!(ios.platform, Some(DevicePlatform::Ios));
+        assert!(!ios.is_gadget);
+        assert_eq!(ios.serial, "00008030-001A2D3E0AF8802E");
     }
 
     #[test]

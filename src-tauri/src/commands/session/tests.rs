@@ -8,6 +8,7 @@ use serde_json::json;
 
 use super::*;
 use crate::commands::test_support::{decode, field, run, wire_keys, Harness};
+use crate::core::frida::TargetKind;
 use crate::error::ErrorCode;
 
 /// The serial every fixture device answers to.
@@ -283,5 +284,89 @@ fn a_remote_session_needs_no_serial_and_keeps_the_token_secret() {
             .iter()
             .map(|entry| &entry.message)
             .collect::<Vec<_>>()
+    );
+}
+
+#[test]
+fn a_gadget_session_names_no_serial_and_defaults_the_gadget_process() {
+    let harness = Harness::with_frida_stub(TRANSPORT_STUB);
+
+    let info = run(session_start(
+        harness.state(),
+        decode(json!({
+            "isGadget": true,
+            "mode": "attach",
+            "targetKind": "name",
+            "target": "  ",
+            "scriptSource": "console.log('hi');",
+        })),
+    ))
+    .expect("the stub CLI starts a gadget session");
+
+    assert_eq!(
+        info.serial, "gadget:127.0.0.1:27042",
+        "a gadget session is filed under its endpoint, not an empty device"
+    );
+    assert_eq!(
+        info.target, "Gadget",
+        "the one gadget process is the default"
+    );
+    assert_eq!(info.target_kind, TargetKind::Name);
+
+    run(session_stop(
+        harness.state(),
+        decode(json!({"sessionId": info.session_id.as_str()})),
+    ))
+    .expect("the session can be stopped");
+
+    let entries = session_logs(
+        harness.state(),
+        decode(json!({"sessionId": info.session_id.as_str()})),
+    )
+    .expect("the gadget session is known");
+    assert!(
+        entries
+            .iter()
+            .any(|entry| entry.message.contains("-H 127.0.0.1:27042")),
+        "the CLI was asked for the gadget endpoint: {:?}",
+        entries
+            .iter()
+            .map(|entry| &entry.message)
+            .collect::<Vec<_>>()
+    );
+}
+
+#[test]
+fn a_gadget_session_refuses_spawn_with_an_attach_recovery() {
+    let harness = Harness::with_frida_stub(TRANSPORT_STUB);
+
+    let error = run(session_start(
+        harness.state(),
+        decode(json!({
+            "isGadget": true,
+            "mode": "spawn",
+            "targetKind": "name",
+            "target": "Gadget",
+            "scriptSource": "console.log('hi');",
+        })),
+    ))
+    .expect_err("a gadget already lives inside the running app");
+
+    assert_eq!(error.code, ErrorCode::ParamsInvalid);
+    assert!(
+        error.message.contains("spawn"),
+        "the refusal explains why: {}",
+        error.message
+    );
+    assert_eq!(
+        error.recovery.map(|action| action.kind),
+        Some(crate::error::RecoveryKind::AttachInstead),
+        "the recovery points at attach, not at a restart"
+    );
+    assert!(
+        session_list(harness.state())
+            .expect("listing never fails")
+            .is_empty(),
+        "a refused request never creates a session"
     );
 }

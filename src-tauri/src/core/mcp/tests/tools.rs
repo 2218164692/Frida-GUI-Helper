@@ -1369,7 +1369,7 @@ async fn scripts_and_hub_templates_publish_their_safety_verdict() {
 
     let hub = fixture.call("list_hub_templates", json!({})).await;
     let templates = hub["templates"].as_array().expect("templates");
-    assert_eq!(templates.len(), 16, "the hub ships sixteen templates");
+    assert_eq!(templates.len(), 18, "the hub ships eighteen templates");
     let ids: Vec<&str> = templates
         .iter()
         .filter_map(|template| template["id"].as_str())
@@ -1477,7 +1477,7 @@ async fn the_remote_connection_token_is_redacted_round_tripped_and_clearable() {
         .expect("update_settings is advertised");
     assert_eq!(
         schema["properties"]["connection"]["properties"]["mode"]["enum"],
-        json!(["usb", "remote"])
+        json!(["usb", "remote", "gadget"])
     );
     assert!(schema["properties"]["connection"]["properties"]["token"].is_object());
 }
@@ -1645,4 +1645,251 @@ async fn a_saved_remote_connection_answers_without_repeating_the_endpoint() {
         .find(|call| call.contains("frida-ps"))
         .expect("the remote server was asked");
     assert!(call.contains("--token saved-tok"), "{call}");
+}
+
+/// A `frida-ps -ai` listing with the CJK names a real iPhone reports.
+const IOS_APPS: &str = " PID  Name             Identifier\n\
+ ----  ---------------  --------------------------------------------\n\
+  620  Chrome           com.google.chrome.ios\n\
+  614  地图               com.apple.Maps\n\
+  700  微信               com.tencent.xin\n";
+
+/// The one process a `frida-gadget` endpoint exposes.
+const GADGET_PROCESSES: &str = "     PID  Name\n    ----  ----\n     0  Gadget\n";
+
+/// A fixture whose `frida-ps` resolves and whose `frida` CLI is the stub, so a
+/// Gadget endpoint can be asked everything it actually answers.
+async fn gadget_fixture() -> Fixture {
+    let stub = super::cli_stub();
+    Fixture::configured(false, move |platform| {
+        let _ = platform.write_executable("bin", "frida-ps");
+        platform.set_probe(
+            "frida-ps",
+            ProbeResponse::Ok(crate::state::test_support::FRIDA_VERSION.to_owned()),
+        );
+        let _ = platform.set_command_script("frida", &stub);
+    })
+    .await
+}
+
+#[tokio::test]
+async fn gadget_mode_is_persisted_reported_and_answered_without_a_device() {
+    let fixture = gadget_fixture().await;
+    fixture
+        .executor
+        .reply("frida-ps", Reply::ok(GADGET_PROCESSES));
+
+    let saved = fixture
+        .tool("update_settings", json!({"connection": {"mode": "gadget"}}))
+        .await;
+    assert_eq!(saved["isError"], json!(false), "{saved}");
+    assert_eq!(
+        saved["structuredContent"]["settings"]["connection"]["mode"],
+        json!("gadget")
+    );
+
+    let status = fixture.tool("get_workbench_status", json!({})).await;
+    assert_eq!(
+        status["structuredContent"]["settings"]["connectionMode"],
+        json!("gadget"),
+        "the status panel reports the saved Gadget mode"
+    );
+
+    let before = fixture.executor.calls().len();
+    let server = fixture.call("get_server_status", json!({})).await;
+    assert_eq!(server["ok"], json!(true), "{server}");
+    assert_eq!(server["path"], json!("gadget://127.0.0.1:27042"));
+    assert_eq!(server["state"], json!("running"));
+
+    let report = fixture.call("run_preflight", json!({})).await;
+    assert_eq!(report["ok"], json!(true), "{report}");
+    assert_eq!(report["deviceSerial"], json!("gadget:127.0.0.1:27042"));
+    assert_eq!(
+        report["checks"].as_array().map(Vec::len),
+        Some(7),
+        "a Gadget run reports the same seven checks: {report}"
+    );
+
+    let new_calls = &fixture.executor.calls()[before..];
+    assert!(
+        new_calls.iter().any(|call| call.contains("frida-ps")),
+        "the gadget was asked over Frida: {new_calls:?}"
+    );
+    assert!(
+        new_calls.iter().all(|call| !call.contains("adb")),
+        "a gadget needs no adb channel: {new_calls:?}"
+    );
+
+    // The catalog says so too, so a client that validates its payload does not
+    // have to guess how a Gadget is addressed.
+    let catalog = fixture.rpc("tools/list", json!({})).await;
+    for name in [
+        "list_apps",
+        "get_server_status",
+        "run_preflight",
+        "start_session",
+    ] {
+        let schema = catalog["tools"]
+            .as_array()
+            .expect("tools")
+            .iter()
+            .find(|tool| tool["name"] == json!(name))
+            .and_then(|tool| tool.get("inputSchema"))
+            .unwrap_or_else(|| panic!("{name} is advertised"));
+        assert!(
+            schema["properties"]["isGadget"].is_object(),
+            "{name} advertises isGadget: {schema}"
+        );
+    }
+}
+
+#[tokio::test]
+async fn a_remote_app_list_needs_no_serial_and_keeps_cjk_names() {
+    let fixture = Fixture::configured(false, |platform| {
+        let _ = platform.write_executable("bin", "frida-ps");
+        platform.set_probe(
+            "frida-ps",
+            ProbeResponse::Ok(crate::state::test_support::FRIDA_VERSION.to_owned()),
+        );
+    })
+    .await;
+    fixture.executor.reply("frida-ps", Reply::ok(IOS_APPS));
+
+    let apps = fixture
+        .call(
+            "list_apps",
+            json!({
+                "remoteHost": "127.0.0.1:7891",
+                "token": "tok-ios",
+                "includeSystem": true,
+            }),
+        )
+        .await;
+
+    assert_eq!(apps["ok"], json!(true), "{apps}");
+    assert_eq!(apps["serial"], json!("remote:127.0.0.1:7891"));
+    assert_eq!(apps["total"], json!(3), "{apps}");
+    assert_eq!(
+        apps["apps"].as_array().map(|rows| rows
+            .iter()
+            .map(|row| row["name"].clone())
+            .collect::<Vec<_>>()),
+        Some(vec![json!("Chrome"), json!("地图"), json!("微信")]),
+        "a CJK display name is kept and a double-width one does not shift the id"
+    );
+
+    let call = fixture
+        .executor
+        .calls()
+        .into_iter()
+        .find(|call| call.contains("frida-ps"))
+        .expect("frida-ps was asked");
+    assert!(call.contains("-H 127.0.0.1:7891"), "{call}");
+    assert!(call.contains("-ai"), "{call}");
+    assert!(call.contains("--token tok-ios"), "{call}");
+    assert!(
+        !apps.to_string().contains("tok-ios"),
+        "the token is never echoed: {apps}"
+    );
+}
+
+#[tokio::test]
+async fn a_gadget_session_omits_serial_and_target() {
+    let fixture = Fixture::with_cli(false).await;
+    let saved = fixture
+        .tool("update_settings", json!({"connection": {"mode": "gadget"}}))
+        .await;
+    assert_eq!(saved["isError"], json!(false), "{saved}");
+
+    let started = fixture
+        .call(
+            "start_session",
+            json!({
+                "mode": "attach",
+                "scriptSource": "console.log('hi');",
+                "checkServerReady": false,
+                "waitForReadyMs": 0,
+            }),
+        )
+        .await;
+
+    assert_eq!(started["ok"], json!(true), "{started}");
+    assert_eq!(
+        started["session"]["serial"],
+        json!("gadget:127.0.0.1:27042"),
+        "a gadget session is filed under its endpoint"
+    );
+    assert_eq!(
+        started["session"]["target"],
+        json!("Gadget"),
+        "the one process a gadget exposes is the default target"
+    );
+    assert_eq!(started["session"]["targetKind"], json!("name"));
+
+    fixture
+        .call("stop_session", json!({"sessionId": started["sessionId"]}))
+        .await;
+}
+
+#[tokio::test]
+async fn restart_session_can_move_a_session_onto_a_gadget() {
+    let fixture = Fixture::with_cli(false).await;
+
+    let started = fixture
+        .call(
+            "start_session",
+            json!({
+                "serial": DEVICE_SERIAL,
+                "mode": "attach",
+                "targetKind": "name",
+                "target": "demo",
+                "scriptSource": "console.log('hi');",
+                "checkServerReady": false,
+                "waitForReadyMs": 0,
+            }),
+        )
+        .await;
+    assert_eq!(started["ok"], json!(true), "{started}");
+
+    let restarted = fixture
+        .call(
+            "restart_session",
+            json!({
+                "sessionId": started["sessionId"],
+                "isGadget": true,
+                "waitForReadyMs": 0,
+            }),
+        )
+        .await;
+    assert_eq!(restarted["ok"], json!(true), "{restarted}");
+    assert_eq!(
+        restarted["session"]["target"],
+        json!("demo"),
+        "a restart keeps the process the session already targets"
+    );
+
+    let logs = fixture
+        .call(
+            "read_session_logs",
+            json!({
+                "sessionId": restarted["sessionId"],
+                "query": "-H 127.0.0.1:27042",
+                "waitMs": 5000,
+            }),
+        )
+        .await;
+    let messages = logs["entries"]
+        .as_array()
+        .map(|entries| {
+            entries
+                .iter()
+                .filter_map(|entry| entry["message"].as_str())
+                .collect::<Vec<_>>()
+                .join("\n")
+        })
+        .unwrap_or_default();
+    assert!(
+        messages.contains("-H 127.0.0.1:27042"),
+        "the restart was moved onto the gadget endpoint: {messages}"
+    );
 }

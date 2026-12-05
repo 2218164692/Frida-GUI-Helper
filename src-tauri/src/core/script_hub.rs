@@ -109,7 +109,7 @@ impl ScriptHub {
     ///
     /// Parsing the schema here — rather than caching a count in the table — is
     /// what keeps `parameterCount` from drifting away from the `@frida-gui`
-    /// block it describes. Sixteen short sources are cheap to read.
+    /// block it describes. Eighteen short sources are cheap to read.
     #[must_use]
     pub fn list() -> Vec<ScriptTemplate> {
         CATALOG.iter().map(Entry::template).collect()
@@ -494,6 +494,17 @@ const CATALOG: &[Entry] = &[
         loader: false,
     },
     Entry {
+        id: "ios-probe",
+        safety_tier: "moderate",
+        safety_notes: "Enumerates every loaded module to answer which dylibs are mapped, which is slow on a process with hundreds of libraries.",
+        name: "iOS runtime & ObjC probe",
+        category: "Info",
+        description: "Print the iOS process, Frida, and Objective-C runtime facts, then list the loaded dylibs that match a filter.",
+        tags: &["ios", "probe", "objc", "modules"],
+        body: include_str!("script_hub/templates/ios-probe.js"),
+        loader: false,
+    },
+    Entry {
         id: "java-method-hook",
         safety_tier: "moderate",
         safety_notes: "Hooks one Java method for the whole process and prints each call.",
@@ -582,6 +593,17 @@ const CATALOG: &[Entry] = &[
         loader: false,
     },
     Entry {
+        id: "ios-objc-hook",
+        safety_tier: "moderate",
+        safety_notes: "Installs one Interceptor hook on an Objective-C method, so the hooked selector runs script callbacks.",
+        name: "iOS ObjC method & dyld hook",
+        category: "Native",
+        description: "Hook one Objective-C selector, and optionally watch what dyld loads, on a runtime that may or may not expose the ObjC bridge.",
+        tags: &["ios", "objc", "hook", "dyld"],
+        body: include_str!("script_hub/templates/ios-objc-hook.js"),
+        loader: false,
+    },
+    Entry {
         id: "stalker-native-trace",
         safety_tier: "invasive",
         safety_notes: "Follows a thread with Stalker, which slows the target by an order of magnitude while it runs.",
@@ -646,13 +668,15 @@ mod tests {
         "loaded-classes",
     ];
 
-    /// The five templates 2.0 adds on top of the legacy set.
+    /// The seven templates 2.0 adds on top of the legacy set.
     const MODERN_IDS: &[&str] = &[
         "java-method-hook",
         "native-hook-deferred",
         "crypto-monitor",
         "jni-hook",
         "dlopen-hook",
+        "ios-probe",
+        "ios-objc-hook",
     ];
 
     /// Frida 16 API that Frida 17 removed, as a substring of the source.
@@ -672,7 +696,7 @@ mod tests {
     #[test]
     fn the_catalog_ships_the_legacy_and_modern_template_sets() {
         let all = templates();
-        assert_eq!(all.len(), 16, "the hub ships sixteen curated templates");
+        assert_eq!(all.len(), 18, "the hub ships eighteen curated templates");
 
         let ids: Vec<&str> = all.iter().map(|template| template.id).collect();
         for expected in LEGACY_IDS.iter().chain(MODERN_IDS) {

@@ -156,6 +156,37 @@ fn a_matching_error_line_carries_its_finding_into_history_and_the_event() {
 }
 
 #[test]
+fn the_two_new_rules_reach_history_with_their_recovery() {
+    let (logs, _sink) = buffer(small_limits(10));
+
+    logs.push(
+        LogLevel::Error,
+        "frida",
+        "Failed to communicate with remote frida-server; please ensure that major versions match",
+    );
+    logs.push(
+        LogLevel::Error,
+        "session",
+        "TransportError: timeout was reached",
+    );
+
+    let stored = logs.entries(None);
+    let mismatch = stored[0]
+        .finding
+        .as_ref()
+        .expect("the mismatch is classified");
+    assert_eq!(mismatch.code, DiagnosticCode::ProtocolMismatch);
+    assert_eq!(mismatch.recovery.target.as_deref(), Some("toolchain"));
+
+    let timeout = stored[1]
+        .finding
+        .as_ref()
+        .expect("the timeout is classified");
+    assert_eq!(timeout.code, DiagnosticCode::TransportTimeout);
+    assert_eq!(timeout.recovery.kind, crate::error::RecoveryKind::Retry);
+}
+
+#[test]
 fn a_healthy_line_carries_no_finding() {
     let (logs, sink) = buffer(small_limits(10));
 

@@ -11,7 +11,7 @@
 //! **no** child process. Nothing touches a device until the user asks.
 
 use std::path::PathBuf;
-use std::sync::Arc;
+use std::sync::{Arc, RwLock};
 
 use crate::bridge::LogBridge;
 use crate::core::adb::Adb;
@@ -23,7 +23,7 @@ use crate::core::frida::Frida;
 use crate::core::mcp::{McpConfig, McpDeps, McpServer, SaveSettings};
 use crate::core::operations::Operations;
 use crate::core::preflight::Preflight;
-use crate::core::storage::{Settings, Storage};
+use crate::core::storage::{Settings, Storage, Theme};
 use crate::core::toolchain::{Tool, Toolchain, ToolchainConfig, ToolchainSnapshot};
 use crate::core::updater::Updater;
 use crate::error::AppError;
@@ -38,6 +38,49 @@ const SETTINGS_SOURCE: &str = "settings";
 
 /// The marker the UI sends in place of a secret it did not round-trip.
 const REDACTED_SECRET: &str = "[redacted]";
+
+/// The window-theme hook the shell registers, and every settings write fires.
+///
+/// A theme is a preference the shell applies to the OS title bar, not a value it
+/// reads back, so the state owns one callback instead of the shell polling for
+/// changes. It is empty until [`AppState::set_theme_sync`] registers one, which
+/// is what keeps a test that builds state — and never opens a window — working
+/// with the same constructor production uses.
+#[derive(Default)]
+pub struct ThemeSync {
+    callback: RwLock<Option<ThemeCallback>>,
+}
+
+/// The callback a [`ThemeSync`] holds.
+type ThemeCallback = Arc<dyn Fn(Theme) + Send + Sync>;
+
+impl ThemeSync {
+    /// Registers the callback every future save calls with the saved theme.
+    pub fn set(&self, callback: ThemeCallback) {
+        let mut slot = self
+            .callback
+            .write()
+            .unwrap_or_else(std::sync::PoisonError::into_inner);
+        *slot = Some(callback);
+    }
+
+    /// Applies `theme` through the registered callback, when there is one.
+    ///
+    /// Best effort by design: the theme is already persisted at this point, and
+    /// a window that cannot be re-themed (closed, or a headless test build) must
+    /// not turn a successful save into a failure.
+    pub fn apply(&self, theme: Theme) {
+        let callback = self
+            .callback
+            .read()
+            .unwrap_or_else(std::sync::PoisonError::into_inner)
+            .clone();
+
+        if let Some(callback) = callback {
+            callback(theme);
+        }
+    }
+}
 
 /// Every collaborator the IPC commands delegate to.
 ///
@@ -71,6 +114,8 @@ pub struct AppState {
     pub mcp: Arc<McpServer>,
     /// The online updater: check, download, verify, launch.
     pub updater: Arc<Updater>,
+    /// The window-theme hook the shell registers; empty in a headless test.
+    theme_sync: Arc<ThemeSync>,
 }
 
 impl AppState {
@@ -124,6 +169,7 @@ impl AppState {
     ) -> Result<Self, AppError> {
         let adb = Arc::new(Adb::production(Arc::clone(&toolchain), Arc::clone(&sink)));
         let frida = Arc::new(Frida::production(Arc::clone(&toolchain), Arc::clone(&sink)));
+        let theme_sync = Arc::new(ThemeSync::default());
         let preflight = Arc::new(Preflight::new(Arc::clone(&adb), Arc::clone(&toolchain)));
         let diagnostics = Arc::new(Diagnostics::with_logs(Arc::clone(&platform), logs));
         let updater = Arc::new(Updater::new(Arc::clone(&platform), Arc::clone(&sink))?);
@@ -151,7 +197,9 @@ impl AppState {
         let mut settings = storage.settings().get();
         if settings.mcp.auth_token.trim().is_empty() {
             settings.mcp.auth_token = McpServer::generate_token();
-            if let Err(error) = persist_settings(&storage, &toolchain, &diagnostics, &settings) {
+            if let Err(error) =
+                persist_settings(&storage, &toolchain, &diagnostics, &theme_sync, &settings)
+            {
                 diagnostics.logs().push(
                     LogLevel::Warn,
                     SETTINGS_SOURCE,
@@ -177,7 +225,7 @@ impl AppState {
                 codeshare: Arc::clone(&codeshare),
                 app_version: env!("CARGO_PKG_VERSION").to_owned(),
                 frida_target_version: crate::frida_target_version().to_owned(),
-                save_settings: settings_persister(&storage, &toolchain, &diagnostics),
+                save_settings: settings_persister(&storage, &toolchain, &diagnostics, &theme_sync),
             },
             McpConfig::from_settings(&settings),
         ));
@@ -194,12 +242,22 @@ impl AppState {
             codeshare,
             mcp,
             updater,
+            theme_sync,
         };
         // A tool path the user chose is an absolute local path: it must be
         // redacted out of every log line and bundle, including the first one.
         state.register_override_secrets(&state.settings());
 
         Ok(state)
+    }
+
+    /// Registers the callback that re-themes the native window title bar.
+    ///
+    /// The shell owns the window, so it hands the state a closure instead of the
+    /// state reaching into Tauri: `AppState::production` therefore stays buildable
+    /// in a test that has no window.
+    pub fn set_theme_sync(&self, callback: Arc<dyn Fn(Theme) + Send + Sync>) {
+        self.theme_sync.set(callback);
     }
 
     /// The preferences that are in force right now.
@@ -253,6 +311,7 @@ impl AppState {
             &self.storage,
             &self.toolchain,
             &self.diagnostics,
+            &self.theme_sync,
             &candidate,
         ) {
             Ok(saved) => saved,
@@ -379,6 +438,7 @@ fn persist_settings(
     storage: &Storage,
     toolchain: &Toolchain,
     diagnostics: &Diagnostics,
+    theme_sync: &ThemeSync,
     settings: &Settings,
 ) -> Result<Settings, AppError> {
     let store = storage.settings();
@@ -390,6 +450,9 @@ fn persist_settings(
     match store.save(&candidate) {
         Ok(saved) => {
             register_secrets(diagnostics, &saved);
+            // Applied after the write, never before: a save that failed must not
+            // leave the window on a theme the next launch will not restore.
+            theme_sync.apply(saved.theme);
             Ok(saved)
         }
         Err(error) => {
@@ -406,13 +469,15 @@ fn settings_persister(
     storage: &Arc<Storage>,
     toolchain: &Arc<Toolchain>,
     diagnostics: &Arc<Diagnostics>,
+    theme_sync: &Arc<ThemeSync>,
 ) -> SaveSettings {
     let storage = Arc::clone(storage);
     let toolchain = Arc::clone(toolchain);
     let diagnostics = Arc::clone(diagnostics);
+    let theme_sync = Arc::clone(theme_sync);
 
     Arc::new(move |settings: &Settings| {
-        persist_settings(&storage, &toolchain, &diagnostics, settings)
+        persist_settings(&storage, &toolchain, &diagnostics, &theme_sync, settings)
     })
 }
 
@@ -531,6 +596,7 @@ pub(crate) mod test_support {
         let share_http = Arc::new(CodeShareTransport::new());
         let share: Arc<dyn ShareTransport> = share_http.clone();
         let executor = Arc::new(FakeExecutor::new());
+        let theme_sync = Arc::new(ThemeSync::default());
         let storage = Arc::new(Storage::open(Arc::clone(&dynamic)).expect("storage opens"));
         let toolchain = Arc::new(match resolver {
             Resolver::Offline => Toolchain::new(Arc::clone(&dynamic), ToolchainConfig::default())
@@ -578,7 +644,7 @@ pub(crate) mod test_support {
                 codeshare: Arc::clone(&codeshare),
                 app_version: env!("CARGO_PKG_VERSION").to_owned(),
                 frida_target_version: crate::frida_target_version().to_owned(),
-                save_settings: settings_persister(&storage, &toolchain, &diagnostics),
+                save_settings: settings_persister(&storage, &toolchain, &diagnostics, &theme_sync),
             },
             McpConfig::from_settings(&storage.settings().get()),
         ));
@@ -602,6 +668,7 @@ pub(crate) mod test_support {
             codeshare,
             mcp,
             updater,
+            theme_sync,
         };
         state.register_override_secrets(&state.settings());
 
@@ -620,7 +687,7 @@ pub(crate) mod test_support {
 #[cfg(test)]
 mod tests {
     use super::*;
-    use crate::core::storage::{ConnectionMode, ConnectionSettings};
+    use crate::core::storage::{ConnectionMode, ConnectionSettings, Theme};
     use crate::core::toolchain::{Tool, ToolSource};
 
     #[test]
@@ -749,7 +816,7 @@ mod tests {
             managed_dir: "/opt/frida-managed".to_owned(),
             mirror_base_url: "https://mirror.test/frida".to_owned(),
             proxy_url: "http://127.0.0.1:7890".to_owned(),
-            theme: crate::core::storage::Theme::Light,
+            theme: Theme::Light,
             terminal_height: 400,
             auto_preflight_before_inject: true,
             mcp: crate::core::storage::McpSettings::default(),
@@ -777,7 +844,7 @@ mod tests {
             config.managed_dir.as_deref(),
             Some(std::path::Path::new("/opt/frida-managed"))
         );
-        assert_eq!(state.settings().theme, crate::core::storage::Theme::Light);
+        assert_eq!(state.settings().theme, Theme::Light);
         assert!(
             platform.command_calls().is_empty(),
             "loading settings probes nothing: {:?}",
@@ -823,6 +890,73 @@ mod tests {
         cleared.connection.token.clear();
         let saved = fakes.state.save_settings(&cleared).expect("settings save");
         assert!(saved.connection.token.is_empty());
+    }
+
+    #[test]
+    fn a_saved_theme_reaches_the_registered_window_hook() {
+        let fakes = test_support::fakes();
+        let seen: Arc<std::sync::Mutex<Vec<crate::core::storage::Theme>>> =
+            Arc::new(std::sync::Mutex::new(Vec::new()));
+        let recorder = Arc::clone(&seen);
+        fakes.state.set_theme_sync(Arc::new(move |theme| {
+            recorder
+                .lock()
+                .unwrap_or_else(std::sync::PoisonError::into_inner)
+                .push(theme);
+        }));
+
+        let mut settings = fakes.state.settings();
+        settings.theme = Theme::Light;
+        let saved = fakes.state.save_settings(&settings).expect("settings save");
+
+        assert_eq!(saved.theme, Theme::Light);
+        assert_eq!(
+            seen.lock()
+                .unwrap_or_else(std::sync::PoisonError::into_inner)
+                .as_slice(),
+            [Theme::Light],
+            "the native title bar follows the theme that was just persisted"
+        );
+
+        // A save that fails before the write fires nothing: the window must not
+        // end up on a theme the next launch would not restore.
+        let mut broken = saved;
+        broken.theme = Theme::System;
+        broken.proxy_url = "http://".to_owned();
+        let fakes = test_support::fakes_with_owned_transport();
+        fakes.state.set_theme_sync({
+            let recorder = Arc::clone(&seen);
+            Arc::new(move |theme| {
+                recorder
+                    .lock()
+                    .unwrap_or_else(std::sync::PoisonError::into_inner)
+                    .push(theme);
+            })
+        });
+        fakes
+            .state
+            .save_settings(&broken)
+            .expect_err("the proxy cannot build a client");
+
+        assert_eq!(
+            seen.lock()
+                .unwrap_or_else(std::sync::PoisonError::into_inner)
+                .as_slice(),
+            [Theme::Light],
+            "a rejected save must not re-theme the window"
+        );
+    }
+
+    #[test]
+    fn a_state_without_a_registered_hook_saves_normally() {
+        let fakes = test_support::fakes();
+        let mut settings = fakes.state.settings();
+        settings.theme = Theme::System;
+
+        let saved = fakes.state.save_settings(&settings).expect("settings save");
+
+        assert_eq!(saved.theme, Theme::System);
+        assert_eq!(fakes.state.settings().theme, Theme::System);
     }
 
     #[test]

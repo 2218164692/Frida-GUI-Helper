@@ -36,7 +36,9 @@ tool_entries! {
          autoPreflightBeforeInject, the `mcp` block (enabled, port, requireAuth, \
          authToken), and the `connection` block (mode, remoteHost, token). Omitted fields \
          keep their current value, and a secret read back as \"[redacted]\" is kept rather \
-         than overwritten. Returns the saved, redacted settings.",
+         than overwritten. `connection.mode` is `usb`, `remote`, or `gadget`; a Gadget \
+         defaults to 127.0.0.1:27042 and needs no serial at all. Returns the saved, redacted \
+         settings.",
         json!({
             "type": "object",
             "properties": {
@@ -58,8 +60,8 @@ tool_entries! {
                 "connection": {
                     "type": "object",
                     "properties": {
-                        "mode": {"type": "string", "enum": ["usb", "remote"]},
-                        "remoteHost": {"type": "string", "description": "Remote frida-server host:port, e.g. 127.0.0.1:7891."},
+                        "mode": {"type": "string", "enum": ["usb", "remote", "gadget"], "description": "How sessions connect: a USB serial, a remote frida-server, or a frida-gadget embedded in the app (default endpoint 127.0.0.1:27042; no adb, no root, no server binary; attach only)."},
+                        "remoteHost": {"type": "string", "description": "Remote frida-server or Gadget host:port, e.g. 127.0.0.1:7891 or 127.0.0.1:27042."},
                         "token": {"type": "string", "description": "Optional Frida --token; pass empty string to clear."},
                     },
                     "additionalProperties": false,

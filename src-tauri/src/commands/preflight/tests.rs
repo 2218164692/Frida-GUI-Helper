@@ -211,3 +211,109 @@ fn a_remote_repair_reports_afresh_without_touching_a_device() {
         harness.executor.calls()
     );
 }
+
+/// The one process a `frida-gadget` endpoint exposes.
+const GADGET_PROCESSES: &str = "     PID  Name\n    ----  ----\n     0  Gadget\n";
+
+/// A harness whose `frida-ps` resolves, so a Gadget check can ask the endpoint.
+fn gadget_harness() -> Harness {
+    let harness = Harness::new();
+    let _ = harness.platform.write_executable("bin", "frida-ps");
+    harness.platform.set_probe(
+        "frida-ps",
+        crate::platform::fake::ProbeResponse::Ok(
+            crate::state::test_support::FRIDA_VERSION.to_owned(),
+        ),
+    );
+    harness.state().toolchain.invalidate();
+    harness
+}
+
+/// The check with one id, from the report's seven.
+fn check<'a>(checks: &'a [serde_json::Value], id: &str) -> &'a serde_json::Value {
+    checks
+        .iter()
+        .find(|check| field(check, "id") == &json!(id))
+        .unwrap_or_else(|| panic!("the report carries the {id} check: {checks:?}"))
+}
+
+#[test]
+fn a_gadget_run_names_the_endpoint_and_never_probes_adb() {
+    let harness = gadget_harness();
+    harness.executor.replies(
+        "frida-ps",
+        [Reply::ok(GADGET_PROCESSES), Reply::ok(GADGET_PROCESSES)],
+    );
+
+    let report = run(preflight_run(
+        harness.state(),
+        decode(json!({"isGadget": true})),
+    ))
+    .expect("a gadget run always produces a report");
+    let encoded = serde_json::to_value(&report).expect("the report serialises");
+
+    assert_eq!(
+        field(&encoded, "deviceSerial"),
+        &json!("gadget:127.0.0.1:27042"),
+        "a gadget report is filed under its endpoint, not an empty device"
+    );
+    let checks = field(&encoded, "checks").as_array().expect("checks array");
+    assert_eq!(checks.len(), 7, "the same seven checks are reported");
+    assert_eq!(field(check(checks, "device"), "status"), &json!("pass"));
+    assert_eq!(field(check(checks, "root"), "status"), &json!("pass"));
+    assert_eq!(
+        field(check(checks, "server-binary"), "status"),
+        &json!("pass")
+    );
+
+    let target = check(checks, "target");
+    assert_eq!(
+        field(target, "status"),
+        &json!("pass"),
+        "the default Gadget process answered: {target}"
+    );
+    assert!(
+        field(target, "message")
+            .as_str()
+            .is_some_and(|message| message.contains("Gadget")),
+        "the default target is the Gadget process: {target}"
+    );
+
+    assert!(
+        harness
+            .executor
+            .calls()
+            .iter()
+            .all(|call| !call.contains("adb")),
+        "a gadget needs no adb channel: {:?}",
+        harness.executor.calls()
+    );
+}
+
+#[test]
+fn a_gadget_spawn_check_refuses_and_names_attach() {
+    let harness = gadget_harness();
+
+    let report = run(preflight_run(
+        harness.state(),
+        decode(json!({"isGadget": true, "mode": "spawn"})),
+    ))
+    .expect("a refused check is a report, not an error");
+    let encoded = serde_json::to_value(&report).expect("the report serialises");
+    let checks = field(&encoded, "checks").as_array().expect("checks array");
+    let target = check(checks, "target");
+
+    assert_eq!(field(target, "status"), &json!("fail"));
+    assert!(
+        field(target, "message")
+            .as_str()
+            .is_some_and(|message| message.contains("cannot spawn")),
+        "{target}"
+    );
+    assert!(
+        field(target, "action").as_str().is_some_and(|action| {
+            action.to_ascii_lowercase().contains("attach") && action.contains("Gadget")
+        }),
+        "the action points at attaching to the Gadget process: {target}"
+    );
+}

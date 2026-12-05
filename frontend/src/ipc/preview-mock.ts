@@ -25,6 +25,7 @@ import type {
   CommandRequest,
   CommandResponse,
   Device,
+  DeviceAppsRequest,
   DiagnosticFinding,
   ImportedScript,
   LocalScript,
@@ -37,6 +38,7 @@ import type {
   ParameterSchema,
   PreflightCheck,
   PreflightReport,
+  PreflightRequest,
   ProcessInfo,
   Profile,
   ProfileSaveRequest,
@@ -47,6 +49,7 @@ import type {
   ServerArtifact,
   ServerStatus,
   SessionInfo,
+  SessionStartRequest,
   Settings,
   SharedProject,
   ToolState,
@@ -54,7 +57,8 @@ import type {
   TrustState,
   UpdateCheckResult,
   UpdateInstallOutcome,
-  UpdateInstallRequest
+  UpdateInstallRequest,
+  ConnectionSettings
 } from "./types";
 
 /** Prefix every preview-generated line carries. */
@@ -65,6 +69,18 @@ export const PREVIEW_NOTICE = `${PREVIEW_PREFIX} no Tauri host — commands reso
 
 const AT = "2025-01-01T00:00:00.000Z";
 const SERIAL = "PREVIEW0001";
+
+/**
+ * The Gadget endpoint a preview assumes when none was saved.
+ *
+ * A copy of `stores/DEFAULT_GADGET_HOST` rather than an import: `ipc/` sits below
+ * the stores, and a fixture that reached up into one would invert the layering
+ * the whole module map rests on.
+ */
+const GADGET_HOST = "127.0.0.1:27042";
+
+/** The one process a Gadget endpoint exposes. */
+const GADGET_TARGET = "Gadget";
 
 /**
  * The one event a preview emits: the subscription is real, the stream is not.
@@ -335,6 +351,48 @@ const SETTINGS: Settings = {
 };
 
 /**
+ * The connection a preview `settings_save` last wrote.
+ *
+ * A browser tab has no `settings.json`, so the fixture keeps the last saved block
+ * in memory: otherwise saving a remote or Gadget endpoint and then opening the
+ * target list would answer as if the workbench were still on USB.
+ */
+let savedConnection: ConnectionSettings = { ...(SETTINGS.connection as ConnectionSettings) };
+
+/** The endpoint a remote or Gadget answer should name. */
+function endpointHost(remoteHost: string | null | undefined): string {
+  const typed = (remoteHost ?? savedConnection.remoteHost).trim();
+  return typed === "" ? GADGET_HOST : typed;
+}
+
+/**
+ * True when a request addresses a Gadget.
+ *
+ * An explicit `isGadget` wins over the saved mode, exactly as it does at the Rust
+ * boundary, so one call can name a gadget without changing the saved setting.
+ */
+function gadgetRequested(isGadget: boolean | undefined): boolean {
+  return isGadget === true || savedConnection.mode === "gadget";
+}
+
+/**
+ * True when a device-list request has no device to read but an endpoint instead.
+ *
+ * A blank serial is correct for a remote server, a Gadget, and a USB iPhone: all
+ * three answer through `frida-ps`, so the fixture must not answer "no device"
+ * just because there is no Android serial in the payload.
+ */
+function addressedRemotely(request: { serial?: string; remoteHost?: string | null }): boolean {
+  const serial = (request.serial ?? "").trim();
+  return (
+    serial === "" &&
+    ((request.remoteHost ?? "").trim() !== "" ||
+      savedConnection.mode === "remote" ||
+      savedConnection.mode === "gadget")
+  );
+}
+
+/**
  * The update a browser tab pretends the release feed answered.
  *
  * The version is one patch ahead of this build, so the panel's "update available"
@@ -536,19 +594,74 @@ const RESPONDERS: Record<CommandName, Responder> = {
   server_ensure: () => SERVER_ARTIFACT,
 
   device_list: () => DEVICES,
-  device_apps: () => APPS,
+  device_apps: (request) => {
+    const payload = request as DeviceAppsRequest;
+    const serial = (payload.serial ?? "").trim();
+    return serial === "" && !addressedRemotely(payload) ? [] : APPS;
+  },
   device_processes: () => PROCESSES,
-  server_status: () => SERVER_STATUS,
+  server_status: (request) => {
+    const payload = request as { serial?: string; remoteHost?: string | null };
+    // The wire has no gadget flag here: only the saved mode can say what the
+    // endpoint is, which is exactly how the Rust side decides too.
+    if (savedConnection.mode === "gadget") {
+      return { ...SERVER_STATUS, path: `gadget://${endpointHost(payload.remoteHost)}` };
+    }
+
+    // A remote endpoint has no device path either, so the fixture names the
+    // transport rather than borrowing the Android one.
+    return addressedRemotely(payload)
+      ? { ...SERVER_STATUS, path: `remote://${endpointHost(payload.remoteHost)}` }
+      : SERVER_STATUS;
+  },
   server_start: () => SERVER_STATUS,
   server_stop: () => ({ wasRunning: false, detail: `${PREVIEW_PREFIX} nothing to stop` }),
 
-  session_start: () => SESSION,
+  session_start: (request) => {
+    const payload = request as SessionStartRequest;
+    if (!gadgetRequested(payload.isGadget)) {
+      return SESSION;
+    }
+
+    const target = payload.target?.trim() ?? "";
+    return {
+      ...SESSION,
+      serial: `gadget:${endpointHost(payload.remoteHost)}`,
+      mode: "attach",
+      targetKind: target === "" ? "name" : payload.targetKind,
+      target: target === "" ? GADGET_TARGET : target
+    };
+  },
   session_stop: () => ({ ...SESSION, state: "exited", exitReason: "stopped", durationMs: 1 }),
   session_restart: () => SESSION,
   session_list: () => [],
   session_logs: () => [],
 
-  preflight_run: () => PREFLIGHT,
+  preflight_run: (request) => {
+    const payload = request as PreflightRequest;
+    if (!gadgetRequested(payload.isGadget)) {
+      return PREFLIGHT;
+    }
+
+    // A Gadget needs no root, no `adb`, and no pushed binary: the checks that
+    // only an Android device can answer are reported as such rather than
+    // invented, so the dialog does not claim a probe that never ran.
+    return {
+      ...PREFLIGHT,
+      deviceSerial: `gadget:${endpointHost(payload.remoteHost)}`,
+      checks: PREFLIGHT.checks.map((entry) =>
+        entry.id === "root"
+          ? { ...entry, status: "pass" as const, message: `${PREVIEW_PREFIX} no root needed` }
+          : entry.id === "device"
+            ? {
+                ...entry,
+                status: "pass" as const,
+                message: `${PREVIEW_PREFIX} gadget endpoint, no adb`
+              }
+            : entry
+      )
+    };
+  },
   preflight_repair: () => REPAIRED_PREFLIGHT,
 
   script_parse: (request) =>
@@ -575,7 +688,11 @@ const RESPONDERS: Record<CommandName, Responder> = {
   profile_mark_run: () => PROFILE,
 
   settings_get: () => SETTINGS,
-  settings_save: (request) => request as Settings,
+  settings_save: (request): Settings => {
+    const saved = request as Settings;
+    savedConnection = { ...(saved.connection ?? savedConnection) };
+    return saved;
+  },
 
   mcp_status: () => MCP_STATUS,
   mcp_start: (request): McpStatus => {

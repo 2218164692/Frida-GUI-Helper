@@ -10,7 +10,7 @@ use std::path::PathBuf;
 
 use serde_json::{json, Value};
 
-use crate::core::adb::{CrashEvidence, ServerStartRequest};
+use crate::core::adb::{CrashEvidence, DevicePlatform, ServerStartRequest};
 use crate::core::operations::OperationId;
 use crate::core::preflight::{
     CheckId, InjectionMode, PreflightContext, Target, TargetKind as PreflightTargetKind,
@@ -39,14 +39,17 @@ tool_entries! {
          answer with `limit` (default 100, max 1000). Use this to find a `name` target or \
          a `pid` to attach to. Name either a `serial` from list_devices or a `remoteHost` \
          (`host:port`) frida-server; with neither, the saved remote connection is used. \
+         Set `isGadget` to address a frida-gadget endpoint (default `127.0.0.1:27042`). \
          A remote list is what the server itself reports, so it works where a restricted \
-         `adb shell` cannot run `ps`.",
+         `adb shell` cannot run `ps`; a USB iPhone is listed over Frida's own transport, \
+         which needs no `adb` at all.",
         json!({
             "type": "object",
             "properties": {
-                "serial": {"type": "string", "description": "Device serial from list_devices; omit in remote mode."},
-                "remoteHost": {"type": "string", "description": "Remote frida-server host:port, e.g. 127.0.0.1:7891; overrides the saved connection."},
+                "serial": {"type": "string", "description": "Device serial from list_devices; omit in remote or Gadget mode."},
+                "remoteHost": {"type": "string", "description": "Remote frida-server or gadget host:port, e.g. 127.0.0.1:7891; overrides the saved connection."},
                 "token": {"type": "string", "description": "Bearer token the remote server requires; a secret, never echoed."},
+                "isGadget": {"type": "boolean", "default": false, "description": "Address a frida-gadget endpoint instead of a frida-server."},
                 "query": {"type": "string", "description": "Case-insensitive substring of the name or pid."},
                 "limit": {"type": "integer", "minimum": 1, "maximum": 1000, "default": 100},
             },
@@ -55,19 +58,23 @@ tool_entries! {
         list_processes
     ),
     "list_apps" => (
-        "List the packages installed on one device. Third-party packages only unless \
-         `includeSystem` is true. Filter with `query` (a case-insensitive substring of the \
-         package or display name) and cap the answer with `limit` (default 100, max 1000). \
-         A package name is a valid `package` target for spawn or attach.",
+        "List the packages installed on one device, or the bundles one remote endpoint or \
+         frida-gadget reports. Third-party entries only unless `includeSystem` is true. Filter \
+         with `query` (a case-insensitive substring of the package or display name) and cap the \
+         answer with `limit` (default 100, max 1000). A package name is a valid `package` target \
+         for spawn or attach. Name either a `serial` or a `remoteHost`; a USB iPhone and a Gadget \
+         are listed with `frida-ps`, so neither needs an `adb` channel.",
         json!({
             "type": "object",
             "properties": {
-                "serial": {"type": "string", "description": "Device serial from list_devices."},
+                "serial": {"type": "string", "description": "Device serial from list_devices; omit in remote or Gadget mode."},
+                "remoteHost": {"type": "string", "description": "Remote frida-server or gadget host:port; overrides the saved connection."},
+                "token": {"type": "string", "description": "Bearer token the remote server requires; a secret, never echoed."},
+                "isGadget": {"type": "boolean", "default": false, "description": "Address a frida-gadget endpoint instead of a frida-server."},
                 "includeSystem": {"type": "boolean", "default": false},
                 "query": {"type": "string"},
                 "limit": {"type": "integer", "minimum": 1, "maximum": 1000, "default": 100},
             },
-            "required": ["serial"],
             "additionalProperties": false,
         }),
         list_apps
@@ -81,13 +88,15 @@ tool_entries! {
          `versionMatch` true only when injection can work: that is the cheapest precondition \
          check before start_session. Name either a `serial` or a `remoteHost`; in remote \
          mode the answer describes the endpoint (`path` is `remote://host:port`) and the \
-         token is used but never echoed.",
+         token is used but never echoed. With `isGadget` the path is `gadget://host:port`, \
+         and a USB iPhone reports `usb-frida://ios` from Frida's own transport.",
         json!({
             "type": "object",
             "properties": {
-                "serial": {"type": "string", "description": "Device serial; omit in remote mode."},
-                "remoteHost": {"type": "string", "description": "Remote frida-server host:port; overrides the saved connection."},
+                "serial": {"type": "string", "description": "Device serial; omit in remote or Gadget mode."},
+                "remoteHost": {"type": "string", "description": "Remote frida-server or gadget host:port; overrides the saved connection."},
                 "token": {"type": "string", "description": "Bearer token the remote server requires; a secret, never echoed."},
+                "isGadget": {"type": "boolean", "default": false, "description": "Read a frida-gadget endpoint instead of a frida-server."},
                 "remotePath": {"type": "string", "description": "Remote path to inspect; omit to use /data/local/tmp/frida-server and auto-discover the matching on-device frida-server* binary. Ignored in remote mode."},
             },
             "additionalProperties": false,
@@ -130,13 +139,17 @@ tool_entries! {
          server binary, server, and (when a target is given) target. Reports `ready`, every \
          check with its status, and the one action that fixes each failure. The run never \
          changes the device. Name either a `serial` or a `remoteHost`; in remote mode the \
-         checks that need an `adb` channel describe the endpoint instead of a device.",
+         checks that need an `adb` channel describe the endpoint instead of a device. With \
+         `isGadget` the endpoint is a frida-gadget, which needs no root, no ABI probe, and no \
+         server binary; a USB iPhone is recognised from the device list and checked over \
+         Frida's own transport.",
         json!({
             "type": "object",
             "properties": {
-                "serial": {"type": "string", "description": "Device serial; omit in remote mode."},
-                "remoteHost": {"type": "string", "description": "Remote frida-server host:port; overrides the saved connection."},
+                "serial": {"type": "string", "description": "Device serial; omit in remote or Gadget mode."},
+                "remoteHost": {"type": "string", "description": "Remote frida-server or gadget host:port; overrides the saved connection."},
                 "token": {"type": "string", "description": "Bearer token the remote server requires; a secret, never echoed."},
+                "isGadget": {"type": "boolean", "default": false, "description": "Check a frida-gadget endpoint instead of a frida-server."},
                 "mode": {"type": "string", "enum": ["attach", "spawn"]},
                 "targetKind": {"type": "string", "enum": ["pid", "package", "name"]},
                 "target": {"type": "string"},
@@ -155,9 +168,10 @@ tool_entries! {
             "type": "object",
             "properties": {
                 "checkId": {"type": "string", "description": "The check id reported by run_preflight."},
-                "serial": {"type": "string", "description": "Device serial; omit in remote mode."},
-                "remoteHost": {"type": "string", "description": "Remote frida-server host:port; overrides the saved connection."},
+                "serial": {"type": "string", "description": "Device serial; omit in remote or Gadget mode."},
+                "remoteHost": {"type": "string", "description": "Remote frida-server or gadget host:port; overrides the saved connection."},
                 "token": {"type": "string", "description": "Bearer token the remote server requires; a secret, never echoed."},
+                "isGadget": {"type": "boolean", "default": false, "description": "Repair a frida-gadget endpoint instead of a frida-server."},
                 "mode": {"type": "string", "enum": ["attach", "spawn"]},
                 "targetKind": {"type": "string", "enum": ["pid", "package", "name"]},
                 "target": {"type": "string"},
@@ -275,9 +289,14 @@ fn list_processes<'a>(shared: &'a Shared, arguments: &'a Value) -> ToolFuture<'a
                     .await?
             }
             None => {
-                deps.adb
-                    .processes(serial.as_deref().unwrap_or_default())
-                    .await?
+                let device = serial.as_deref().unwrap_or_default();
+                // A USB iPhone has no `adb` channel: `ps` does not exist there, and
+                // `frida-ps -D` is the only list that does.
+                if deps.adb.is_ios_serial(device) {
+                    deps.adb.frida_processes(Some(device), None, None).await?
+                } else {
+                    deps.adb.processes(device).await?
+                }
             }
         };
         let total = processes.len();
@@ -306,12 +325,36 @@ fn list_processes<'a>(shared: &'a Shared, arguments: &'a Value) -> ToolFuture<'a
 /// `list_apps`.
 fn list_apps<'a>(shared: &'a Shared, arguments: &'a Value) -> ToolFuture<'a> {
     Box::pin(async move {
-        let serial = require_str(arguments, "serial")?;
+        let deps = shared.deps();
+        let connection = connection(shared, arguments);
+        let serial = serial_argument(arguments, &connection)?;
         let include_system = flag(arguments, "includeSystem", false);
         let limit = bounded(arguments, "limit", 100, 1000);
         let query = optional_str(arguments, "query");
+        let label = connection_label(serial.clone(), &connection);
 
-        let apps = shared.deps().adb.apps(serial, include_system).await?;
+        let apps = match connection.remote_host.as_deref() {
+            Some(host) => {
+                deps.adb
+                    .frida_apps(
+                        None,
+                        Some(host),
+                        connection.token.as_deref(),
+                        include_system,
+                    )
+                    .await?
+            }
+            None => {
+                let device = serial.as_deref().unwrap_or_default();
+                if deps.adb.is_ios_serial(device) {
+                    deps.adb
+                        .frida_apps(Some(device), None, None, include_system)
+                        .await?
+                } else {
+                    deps.adb.apps(device, include_system).await?
+                }
+            }
+        };
         let total = apps.len();
         let matching: Vec<&crate::core::adb::AppEntry> = apps
             .iter()
@@ -325,7 +368,8 @@ fn list_apps<'a>(shared: &'a Shared, arguments: &'a Value) -> ToolFuture<'a> {
             .collect();
 
         ok(json!({
-            "serial": serial,
+            "serial": label,
+            "remoteHost": connection.remote_host,
             "includeSystem": include_system,
             "total": total,
             "returned": matching.len(),
@@ -343,15 +387,23 @@ fn server_status<'a>(shared: &'a Shared, arguments: &'a Value) -> ToolFuture<'a>
         let remote = optional_str(arguments, "remotePath");
 
         let status = match connection.remote_host.as_deref() {
+            Some(host) if connection.is_gadget => {
+                deps.adb
+                    .gadget_server_status(host, connection.token.as_deref())
+                    .await?
+            }
             Some(host) => {
                 deps.adb
                     .remote_server_status(host, connection.token.as_deref())
                     .await?
             }
             None => {
-                deps.adb
-                    .server_status(&serial.unwrap_or_default(), remote.as_deref())
-                    .await?
+                let device = serial.as_deref().unwrap_or_default();
+                if deps.adb.is_ios_serial(device) {
+                    deps.adb.usb_frida_server_status(device).await?
+                } else {
+                    deps.adb.server_status(device, remote.as_deref()).await?
+                }
             }
         };
 
@@ -629,9 +681,19 @@ fn operation_ids() -> Vec<&'static str> {
 fn context(shared: &Shared, arguments: &Value) -> Result<PreflightContext, AppError> {
     let connection = connection(shared, arguments);
     let serial = serial_argument(arguments, &connection)?;
-    let mut context = PreflightContext::new(serial.unwrap_or_default())
+    let mut context = PreflightContext::new(serial.as_deref().unwrap_or_default())
         .with_target_version(&shared.deps().frida_target_version);
 
+    // A USB iPhone has no `adb` channel, and a scan already cached which serials
+    // are iOS; saying so here skips every Android probe instead of failing them.
+    if let Some(device) = serial.as_deref() {
+        if shared.deps().adb.is_ios_serial(device) {
+            context = context.with_platform(DevicePlatform::Ios);
+        }
+    }
+    if connection.is_gadget {
+        context = context.with_gadget(true);
+    }
     if let Some(host) = connection.remote_host {
         context = context.with_remote_host(host);
     }

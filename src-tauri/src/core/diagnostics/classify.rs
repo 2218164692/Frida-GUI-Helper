@@ -34,6 +34,10 @@ pub enum DiagnosticCode {
     EarlyEndOfStream,
     /// `su`, the shell, or a pushed file was refused.
     PermissionDenied,
+    /// The desktop CLI and the device server speak different Frida generations.
+    ProtocolMismatch,
+    /// The attach handshake never completed inside Frida's transport deadline.
+    TransportTimeout,
     /// The desktop CLI and the device server disagree on the version.
     VersionMismatch,
     /// The attach target is not running (or not the process that was named).
@@ -48,8 +52,10 @@ pub enum DiagnosticCode {
 
 impl DiagnosticCode {
     /// Every code, in rule order.
-    pub const ALL: [Self; 9] = [
+    pub const ALL: [Self; 11] = [
         Self::SpawnTimeout,
+        Self::ProtocolMismatch,
+        Self::TransportTimeout,
         Self::GadgetRequired,
         Self::EarlyEndOfStream,
         Self::PermissionDenied,
@@ -65,6 +71,8 @@ impl DiagnosticCode {
     pub const fn as_str(self) -> &'static str {
         match self {
             Self::SpawnTimeout => "spawn-timeout",
+            Self::ProtocolMismatch => "protocol-mismatch",
+            Self::TransportTimeout => "transport-timeout",
             Self::GadgetRequired => "gadget-required",
             Self::EarlyEndOfStream => "early-end-of-stream",
             Self::PermissionDenied => "permission-denied",
@@ -110,10 +118,43 @@ struct Rule {
     reason: &'static str,
     action: &'static str,
     recovery: RecoveryKind,
+    /// Optional subject the recovery button acts on, e.g. `toolchain`.
+    recovery_target: Option<&'static str>,
 }
 
 /// The table, most specific first.
 const RULES: &[Rule] = &[
+    Rule {
+        code: DiagnosticCode::ProtocolMismatch,
+        requires_any: &[
+            "protocolerror",
+            "protocol error",
+            "major versions match",
+            "major version mismatch",
+        ],
+        requires_all: &[],
+        title: "Frida major version mismatch",
+        reason: "The desktop Frida CLI and the device-side server are different Frida major \
+                 versions, so every message between them is one the other cannot parse.",
+        action: "Install a frida-server whose major version matches the desktop CLI in Settings \
+                 → Toolchain, or install the CLI that matches the server, then run pre-flight \
+                 again.",
+        recovery: RecoveryKind::OpenSettings,
+        recovery_target: Some("toolchain"),
+    },
+    Rule {
+        code: DiagnosticCode::TransportTimeout,
+        requires_any: &["timeout was reached", "transporterror: timeout"],
+        requires_all: &[],
+        title: "Target timed out during attach",
+        reason: "The transport never completed the attach handshake: on iOS a backgrounded app \
+                 is suspended, so there is no live runtime to reach, and on Android a hung \
+                 process answers nothing.",
+        action: "Bring the app to the foreground and attach again, or use Spawn mode so Frida \
+                 starts it and attaches before it can be suspended.",
+        recovery: RecoveryKind::Retry,
+        recovery_target: None,
+    },
     Rule {
         code: DiagnosticCode::SpawnTimeout,
         requires_all: &["failed to spawn", "timed out"],
@@ -124,6 +165,7 @@ const RULES: &[Rule] = &[
         action: "Start the app by hand, wait for its first screen, then switch to Attach; check \
                  logcat for a crash or an ANR.",
         recovery: RecoveryKind::AttachInstead,
+        recovery_target: None,
     },
     Rule {
         code: DiagnosticCode::GadgetRequired,
@@ -135,6 +177,7 @@ const RULES: &[Rule] = &[
         action: "Check server state, version, and ABI, start it as root, then re-run the smoke \
                  test.",
         recovery: RecoveryKind::StartServer,
+        recovery_target: None,
     },
     Rule {
         code: DiagnosticCode::EarlyEndOfStream,
@@ -147,6 +190,7 @@ const RULES: &[Rule] = &[
         action: "Refresh the server status and export a diagnostic bundle; if only Spawn fails, \
                  start the app by hand and Attach instead.",
         recovery: RecoveryKind::RunPreflight,
+        recovery_target: None,
     },
     Rule {
         code: DiagnosticCode::PermissionDenied,
@@ -157,6 +201,7 @@ const RULES: &[Rule] = &[
         action: "Accept the ADB host key, grant shell superuser rights in the root manager, and \
                  confirm frida-server is `chmod 755`.",
         recovery: RecoveryKind::RunPreflight,
+        recovery_target: None,
     },
     Rule {
         code: DiagnosticCode::VersionMismatch,
@@ -172,6 +217,7 @@ const RULES: &[Rule] = &[
         action: "Use a frida-server that exactly matches the CLI version and the device ABI, then \
                  stop the old process and start the new one.",
         recovery: RecoveryKind::FetchServer,
+        recovery_target: None,
     },
     Rule {
         code: DiagnosticCode::AttachTargetMissing,
@@ -187,6 +233,7 @@ const RULES: &[Rule] = &[
         action: "Refresh the process list, start the app, then pick the process again — or use \
                  Spawn.",
         recovery: RecoveryKind::RunPreflight,
+        recovery_target: None,
     },
     Rule {
         code: DiagnosticCode::DeviceUnavailable,
@@ -202,6 +249,7 @@ const RULES: &[Rule] = &[
         action: "Reconnect USB or Wi-Fi, approve the host key on the device, then refresh the \
                  device list.",
         recovery: RecoveryKind::Redetect,
+        recovery_target: None,
         requires_all: &[],
     },
     Rule {
@@ -218,6 +266,7 @@ const RULES: &[Rule] = &[
                  previous run that did not exit.",
         action: "Stop the stale session or forwarding rule, then retry.",
         recovery: RecoveryKind::Retry,
+        recovery_target: None,
     },
     Rule {
         code: DiagnosticCode::ScriptError,
@@ -235,6 +284,7 @@ const RULES: &[Rule] = &[
         action: "Review the offending line against the Frida version and the target's classes, \
                  then inject again.",
         recovery: RecoveryKind::ReviewScript,
+        recovery_target: None,
     },
 ];
 
@@ -274,7 +324,10 @@ fn finding_for(rule: &Rule) -> DiagnosticFinding {
         title: rule.title.to_owned(),
         reason: rule.reason.to_owned(),
         action: rule.action.to_owned(),
-        recovery: RecoveryAction::new(rule.recovery),
+        recovery: match rule.recovery_target {
+            Some(target) => RecoveryAction::new(rule.recovery).with_target(target),
+            None => RecoveryAction::new(rule.recovery),
+        },
         recoverable: true,
     }
 }
@@ -432,6 +485,68 @@ mod tests {
             .map(|f| f.code),
             Some(DiagnosticCode::SpawnTimeout)
         );
+    }
+
+    #[test]
+    fn a_protocol_generation_mismatch_names_the_fix_and_opens_the_toolchain() {
+        for message in [
+            "Failed to communicate with remote frida-server; please ensure that major versions \
+             match and that the remote Frida has the feature you are trying to use",
+            "Failed to load script: Error: ProtocolError: invalid message type",
+            "frida.ProtocolError: unable to communicate with the device",
+        ] {
+            let finding = classify("frida", message)
+                .unwrap_or_else(|| panic!("unrecognised mismatch: {message}"));
+
+            assert_eq!(finding.code, DiagnosticCode::ProtocolMismatch, "{message}");
+            assert!(
+                finding.title.to_lowercase().contains("version mismatch")
+                    && finding.reason.to_lowercase().contains("major"),
+                "the summary must name the major-version mismatch: {}",
+                finding.reason
+            );
+            assert_eq!(finding.recovery.kind, RecoveryKind::OpenSettings);
+            assert_eq!(finding.recovery.target.as_deref(), Some("toolchain"));
+            assert!(finding.recoverable);
+        }
+    }
+
+    #[test]
+    fn an_attach_timeout_explains_the_ios_suspension_and_offers_a_retry() {
+        for message in [
+            "TransportError: timeout was reached",
+            "frida.TransportError: timeout was reached",
+        ] {
+            let finding = classify("frida", message)
+                .unwrap_or_else(|| panic!("unrecognised timeout: {message}"));
+
+            assert_eq!(finding.code, DiagnosticCode::TransportTimeout, "{message}");
+            assert!(
+                finding.reason.contains("backgrounded app") && finding.reason.contains("suspended"),
+                "the reason must explain the iOS suspension: {}",
+                finding.reason
+            );
+            assert!(
+                finding.action.contains("foreground") && finding.action.contains("Spawn"),
+                "the action must name both ways out: {}",
+                finding.action
+            );
+            assert_eq!(finding.recovery.kind, RecoveryKind::Retry);
+        }
+    }
+
+    #[test]
+    fn a_spawn_timeout_is_still_reported_as_a_spawn_timeout() {
+        // The two timeouts are different bugs with different fixes, so the more
+        // specific rule must win even though both mention a deadline.
+        let finding = classify(
+            "frida",
+            "Failed to spawn: unexpectedly timed out while waiting for signal from process",
+        )
+        .expect("classified");
+
+        assert_eq!(finding.code, DiagnosticCode::SpawnTimeout);
+        assert_eq!(finding.recovery.kind, RecoveryKind::AttachInstead);
     }
 
     #[test]

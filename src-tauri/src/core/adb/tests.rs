@@ -7,8 +7,8 @@ use std::path::{Path, PathBuf};
 
 use super::test_support::{Harness, Reply, FRIDA_VERSION, SERIAL};
 use super::{
-    validate_remote_host, versions_match, Adb, RootProbe, ServerStartRequest, ServerState,
-    DEFAULT_SERVER_PATH, SERVER_LOG_PATH,
+    validate_remote_host, versions_match, Adb, DevicePlatform, RootProbe, ServerStartRequest,
+    ServerState, DEFAULT_SERVER_PATH, SERVER_LOG_PATH,
 };
 use crate::error::{AppError, ErrorCode, RecoveryKind};
 use crate::events::EventName;
@@ -1931,5 +1931,391 @@ async fn crash_evidence_never_names_an_unsafe_app_directory() {
             .all(|call| !call.contains("etc")),
         "an unsafe package must not be interpolated into a path: {:?}",
         harness.executor().calls()
+    );
+}
+
+// ---------------------------------------------------------------------------
+// Multi-platform discovery, Frida's own app list, and USB iOS server probing
+// ---------------------------------------------------------------------------
+
+/// The `frida-ls-devices` table a USB iPhone shows up in.
+fn frida_ls_devices_listing(with_android: bool) -> Reply {
+    let divider = "------------------  ----  -----------------  --------------------";
+    let mut output = format!("Id                  Type  Name               OS\n{divider}\n");
+    output.push_str(&format!(
+        "{:<18}  {:<4}  {:<17}  {}\n",
+        "local", "local", "Local System", "Windows 11"
+    ));
+    if with_android {
+        output.push_str(&format!(
+            "{:<18}  {:<4}  {:<17}  {}\n",
+            SERIAL, "usb", "SM_G973F", "Android 11"
+        ));
+    }
+    output.push_str(&format!(
+        "{:<18}  {:<4}  {:<17}  {}\n",
+        "3c2f9e8b1a2b3c4d", "usb", "iPhone 14 Pro Max", "iPhone OS 16.5.1"
+    ));
+
+    Reply::ok(output)
+}
+
+/// A `frida-ps -ai` listing with the CJK names a real iPhone reports.
+fn frida_apps_listing() -> Reply {
+    Reply::ok(
+        " PID  Name             Identifier\n\
+         ----  ---------------  --------------------------------------------\n\
+          620  Chrome           com.google.chrome.ios\n\
+          614  地图               com.apple.Maps\n\
+            -  备忘录              com.apple.mobilenotes\n\
+          700  微信               com.tencent.xin\n",
+    )
+}
+
+/// Adds `frida-ls-devices` to the harness PATH and resolves it.
+fn with_frida_ls_devices(harness: &Harness) {
+    let _ = harness
+        .platform()
+        .write_executable("bin", "frida-ls-devices");
+    harness.toolchain().invalidate();
+}
+
+/// Removes `adb` from the harness PATH while keeping the Frida tools resolvable.
+fn without_adb_but_with_frida(harness: &Harness) {
+    let bin = harness.platform().root().join("bin");
+    for name in ["adb", "adb.exe"] {
+        let _ = std::fs::remove_file(bin.join(name));
+    }
+    harness.toolchain().invalidate();
+}
+
+#[tokio::test]
+async fn a_usb_ios_device_is_found_without_adb_and_remembers_its_platform() {
+    let harness = Harness::new();
+    without_adb_but_with_frida(&harness);
+    with_frida_ls_devices(&harness);
+    harness
+        .executor()
+        .reply("frida-ls-devices", frida_ls_devices_listing(false));
+
+    let adb = harness.adb();
+    let devices = adb
+        .devices()
+        .await
+        .expect("Frida finds the phone even though adb does not");
+
+    assert_eq!(devices.len(), 1);
+    let phone = &devices[0];
+    assert_eq!(phone.serial, "3c2f9e8b1a2b3c4d");
+    assert_eq!(phone.platform, DevicePlatform::Ios);
+    assert_eq!(phone.label(), "iPhone 14 Pro Max");
+    assert_eq!(phone.os_version.as_deref(), Some("iPhone OS 16.5.1"));
+    assert!(phone.is_authorized);
+
+    assert!(
+        adb.is_ios_serial("3c2f9e8b1a2b3c4d"),
+        "the last scan is cached, so a command needs no second frida-ls-devices"
+    );
+    assert!(!adb.is_ios_serial(SERIAL), "an unseen serial is not iOS");
+    assert!(!adb.is_ios_serial("   "));
+
+    let calls = harness.executor().calls();
+    assert_eq!(harness.executor().count("frida-ls-devices"), 1);
+    assert!(
+        calls.iter().all(|call| !call.starts_with("adb ")),
+        "a host with no adb must not have tried to spawn one: {calls:?}"
+    );
+    assert!(
+        adb.is_ios_serial("3c2f9e8b1a2b3c4d"),
+        "the cache answers a second question without a new scan"
+    );
+    assert_eq!(harness.executor().count("frida-ls-devices"), 1);
+}
+
+#[tokio::test]
+async fn a_usb_ios_device_is_merged_into_the_adb_list() {
+    let harness = Harness::new();
+    with_frida_ls_devices(&harness);
+    harness.executor().reply("devices -l", device_listing());
+    harness
+        .executor()
+        .reply("frida-ls-devices", frida_ls_devices_listing(true));
+
+    let adb = harness.adb();
+    let devices = adb.devices().await.expect("the listing is read");
+
+    let serials: Vec<&str> = devices.iter().map(|d| d.serial.as_str()).collect();
+    assert_eq!(
+        serials,
+        ["192.168.1.31:5555", "3c2f9e8b1a2b3c4d", SERIAL],
+        "the iPhone is appended and the list stays sorted, without a duplicate"
+    );
+    assert_eq!(
+        devices
+            .iter()
+            .find(|d| d.serial == "3c2f9e8b1a2b3c4d")
+            .map(|d| d.platform),
+        Some(DevicePlatform::Ios)
+    );
+    assert_eq!(
+        devices
+            .iter()
+            .find(|d| d.serial == SERIAL)
+            .map(|d| d.platform),
+        Some(DevicePlatform::Android),
+        "the adb row keeps its own platform"
+    );
+    assert!(
+        !adb.is_ios_serial(SERIAL),
+        "an Android serial is not an iOS one"
+    );
+}
+
+#[tokio::test]
+async fn an_adb_failure_still_reports_a_device_frida_can_see() {
+    let harness = Harness::new();
+    with_frida_ls_devices(&harness);
+    harness
+        .executor()
+        .reply("devices -l", Reply::fail("error: cannot connect to daemon"));
+    harness
+        .executor()
+        .reply("frida-ls-devices", frida_ls_devices_listing(false));
+
+    let devices = harness.adb().devices().await.expect("Frida answers");
+
+    assert_eq!(devices.len(), 1);
+    assert_eq!(devices[0].platform, DevicePlatform::Ios);
+}
+
+#[tokio::test]
+async fn an_adb_failure_with_no_usb_device_still_reports_the_adb_error() {
+    let harness = Harness::new();
+    with_frida_ls_devices(&harness);
+    harness
+        .executor()
+        .reply("devices -l", Reply::fail("error: cannot connect to daemon"));
+    harness
+        .executor()
+        .reply("frida-ls-devices", Reply::ok("Id  Type  Name  OS\n"));
+
+    let error = harness.adb().devices().await.unwrap_err();
+
+    assert_eq!(error.code, ErrorCode::AdbUnavailable);
+}
+
+#[tokio::test]
+async fn frida_apps_parses_the_iphone_listing_and_filters_system_bundles() {
+    let harness = Harness::new();
+    with_frida_ps(&harness);
+    harness.executor().reply("frida-ps", frida_apps_listing());
+
+    let apps = harness
+        .adb()
+        .frida_apps(Some(SERIAL), None, None, false)
+        .await
+        .expect("the app list is read");
+
+    assert_eq!(
+        apps.iter()
+            .map(|app| (app.name.as_str(), app.package.as_str()))
+            .collect::<Vec<_>>(),
+        [
+            ("Chrome", "com.google.chrome.ios"),
+            ("微信", "com.tencent.xin"),
+        ]
+    );
+    assert!(
+        harness.executor().saw("frida-ps -D R58M1234AB -ai"),
+        "a USB device is addressed with -D and asked for identifiers: {:?}",
+        harness.executor().calls()
+    );
+}
+
+#[tokio::test]
+async fn frida_apps_sends_the_token_beside_the_host_and_never_logs_it() {
+    let harness = Harness::new();
+    with_frida_ps(&harness);
+    harness.executor().reply("frida-ps", frida_apps_listing());
+
+    let apps = harness
+        .adb()
+        .frida_apps(None, Some("127.0.0.1:7891"), Some("secret"), true)
+        .await
+        .expect("the endpoint answers");
+
+    assert_eq!(apps.len(), 4, "include_system keeps the Apple bundles");
+    let calls = harness.executor().calls();
+    assert!(calls
+        .iter()
+        .any(|call| call.contains("frida-ps -H 127.0.0.1:7891 --token secret -ai")));
+    for event in harness.sink().events() {
+        let encoded = serde_json::to_string(event.body()).expect("the event serialises");
+        assert!(
+            !encoded.contains("secret"),
+            "a token must never be logged: {encoded}"
+        );
+    }
+}
+
+#[tokio::test]
+async fn frida_apps_reports_a_protocol_mismatch_as_a_version_error() {
+    let harness = Harness::new();
+    with_frida_ps(&harness);
+    harness.executor().reply(
+        "frida-ps",
+        Reply::fail(
+            "Failed to communicate with remote frida-server; please ensure that major versions \
+             match and that the remote Frida has the feature you are trying to use",
+        ),
+    );
+
+    let error = harness
+        .adb()
+        .frida_apps(Some(SERIAL), None, None, false)
+        .await
+        .unwrap_err();
+
+    assert_eq!(error.code, ErrorCode::ServerVersionMismatch);
+}
+
+#[tokio::test]
+async fn a_usb_ios_server_reports_running_when_frida_ps_answers() {
+    let harness = Harness::new();
+    with_frida_ps(&harness);
+    harness.executor().reply(
+        "frida-ps",
+        Reply::ok("     PID  Name\n    ----  ----\n     1  SpringBoard\n"),
+    );
+
+    let status = harness
+        .adb()
+        .usb_frida_server_status("3c2f9e8b1a2b3c4d")
+        .await
+        .expect("the probe answers");
+
+    assert_eq!(status.state, ServerState::Running);
+    assert_eq!(status.path.as_deref(), Some("usb-frida://ios"));
+    assert!(status.version_match);
+    assert_eq!(status.server_version.as_deref(), Some(FRIDA_VERSION));
+    assert!(status.is_ready());
+    assert!(harness.executor().saw("frida-ps -D 3c2f9e8b1a2b3c4d"));
+}
+
+#[tokio::test]
+async fn a_usb_ios_server_reports_mismatch_on_a_protocol_error() {
+    let harness = Harness::new();
+    with_frida_ps(&harness);
+    harness.executor().reply(
+        "frida-ps",
+        Reply::fail("ProtocolError: invalid message type"),
+    );
+
+    let status = harness
+        .adb()
+        .usb_frida_server_status("3c2f9e8b1a2b3c4d")
+        .await
+        .expect("a mismatch is a report, not an error");
+
+    assert_eq!(status.state, ServerState::Mismatch);
+    assert_eq!(status.path.as_deref(), Some("usb-frida://ios"));
+    assert!(!status.version_match);
+    let error = status.error.expect("the mismatch is explained");
+    assert!(
+        error.contains("major version") && error.contains("Toolchain"),
+        "the message must name the fix: {error}"
+    );
+}
+
+#[tokio::test]
+async fn a_usb_ios_server_with_no_answer_is_stopped() {
+    let harness = Harness::new();
+    with_frida_ps(&harness);
+    harness.executor().reply(
+        "frida-ps",
+        Reply::fail("unable to connect to remote frida-server"),
+    );
+
+    let status = harness
+        .adb()
+        .usb_frida_server_status("3c2f9e8b1a2b3c4d")
+        .await
+        .expect("the probe answers");
+
+    assert_eq!(status.state, ServerState::Stopped);
+    assert!(
+        status
+            .error
+            .as_deref()
+            .is_some_and(|error| error.contains("No Frida server answered")),
+        "{:?}",
+        status.error
+    );
+}
+
+#[tokio::test]
+async fn a_gadget_endpoint_reports_its_own_path_and_a_mismatch() {
+    let harness = Harness::new();
+    with_frida_ps(&harness);
+    harness.executor().replies(
+        "frida-ps",
+        [
+            Reply::ok("     PID  Name\n    ----  ----\n     0  Gadget\n"),
+            Reply::fail("Failed to load script: Error: ProtocolError: unexpected message type"),
+        ],
+    );
+
+    let adb = harness.adb();
+    let status = adb
+        .gadget_server_status("127.0.0.1:27042", None)
+        .await
+        .expect("the gadget answers");
+    assert_eq!(status.state, ServerState::Running);
+    assert_eq!(status.path.as_deref(), Some("gadget://127.0.0.1:27042"));
+    assert!(status.is_ready());
+
+    let status = adb
+        .gadget_server_status("127.0.0.1:27042", None)
+        .await
+        .expect("the gadget answers");
+    assert_eq!(status.state, ServerState::Mismatch);
+    assert_eq!(status.path.as_deref(), Some("gadget://127.0.0.1:27042"));
+    assert!(
+        status
+            .error
+            .as_deref()
+            .is_some_and(|error| error.contains("major version")),
+        "{:?}",
+        status.error
+    );
+}
+
+#[tokio::test]
+async fn a_remote_server_reports_mismatch_instead_of_stopped() {
+    let harness = Harness::new();
+    with_frida_ps(&harness);
+    harness.executor().reply(
+        "frida-ps",
+        Reply::fail(
+            "Failed to communicate with remote frida-server; please ensure that major versions \
+             match and that the remote Frida has the feature you are trying to use",
+        ),
+    );
+
+    let status = harness
+        .adb()
+        .remote_server_status("127.0.0.1:7891", None)
+        .await
+        .expect("a mismatch is a report, not an error");
+
+    assert_eq!(status.state, ServerState::Mismatch);
+    assert_eq!(status.path.as_deref(), Some("remote://127.0.0.1:7891"));
+    assert!(
+        status
+            .error
+            .as_deref()
+            .is_some_and(|error| error.contains("major version")),
+        "{:?}",
+        status.error
     );
 }

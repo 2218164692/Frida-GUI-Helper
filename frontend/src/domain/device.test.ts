@@ -11,6 +11,7 @@ import {
   deviceDisplayName,
   deviceSubtitle,
   deviceTransport,
+  isIosDevice,
   rootCapsule,
   serverCapsule,
   serverStateLabel
@@ -83,6 +84,25 @@ describe("device labels", () => {
     assert.equal(deviceDisplayName(device({ model: null })), "SERIAL");
     assert.match(deviceSubtitle(device({ isAuthorized: false })), /unauthorized/);
     assert.match(deviceSubtitle(device({ state: "offline" })), /offline/);
+  });
+
+  it("recognises an iOS device from its platform, and treats an absent one as Android", () => {
+    assert.equal(isIosDevice(null), false);
+    assert.equal(isIosDevice(device()), false);
+    assert.equal(isIosDevice(device({ platform: "android" })), false);
+    assert.equal(isIosDevice(device({ platform: "ios" })), true);
+  });
+
+  it("leads the subtitle with the OS version the transport reported", () => {
+    assert.equal(
+      deviceSubtitle(device({ platform: "ios", osVersion: "iPhone OS 16.3.1" })),
+      "iPhone OS 16.3.1 · SERIAL"
+    );
+    assert.equal(
+      deviceSubtitle(device({ platform: "ios", osVersion: "iPhone OS 16.3.1", isAuthorized: false })),
+      "iPhone OS 16.3.1 · SERIAL · unauthorized"
+    );
+    assert.equal(deviceSubtitle(device({ osVersion: "   " })), "SERIAL");
   });
 });
 

@@ -13,6 +13,7 @@ import { beforeEach, describe, it, mock } from "node:test";
 import type {
   AppEntry,
   Device,
+  DeviceAppsRequest,
   DeviceProcessesRequest,
   ProcessInfo,
   ServerStatus,
@@ -46,7 +47,7 @@ function serverStatus(serial: string): ServerStatus {
 /** Mutable transport: each test swaps in the behaviour it needs. */
 const transport = {
   list: async (): Promise<Device[]> => [device("A"), device("B")],
-  apps: async (_request: { serial: string }): Promise<AppEntry[]> => [],
+  apps: async (_request: DeviceAppsRequest): Promise<AppEntry[]> => [],
   processes: async (_request: DeviceProcessesRequest): Promise<ProcessInfo[]> => [],
   status: async (_request: ServerStatusRequest): Promise<ServerStatus> => serverStatus(""),
   start: async (_request: { serial: string }): Promise<ServerStatus> => serverStatus(""),
@@ -75,7 +76,7 @@ let served: Settings = document();
 mock.module("../ipc/client.ts", {
   namedExports: {
     deviceList: () => transport.list(),
-    deviceApps: (request: { serial: string }) => transport.apps(request),
+    deviceApps: (request: DeviceAppsRequest) => transport.apps(request),
     deviceProcesses: (request: DeviceProcessesRequest) => transport.processes(request),
     serverStatus: (request: ServerStatusRequest) => transport.status(request),
     serverStart: (request: { serial: string }) => transport.start(request),
@@ -266,5 +267,113 @@ describe("remote connection", () => {
 
     assert.equal(workspace.isRemoteConnection.value, false);
     assert.deepEqual(await store.refreshProcesses(), []);
+  });
+
+  it("lists apps from the endpoint with no device selected", async () => {
+    workspace.applySettings(REMOTE);
+    store.selectDevice(null);
+
+    const requests: DeviceAppsRequest[] = [];
+    transport.apps = async (request) => {
+      requests.push(request);
+      return [APP];
+    };
+
+    const list = await store.refreshApps();
+
+    assert.deepEqual(list, [APP]);
+    assert.deepEqual(requests, [{ serial: "", includeSystem: false }]);
+    assert.deepEqual(store.deviceAppsState.value, [APP]);
+  });
+
+  it("drops an app list that arrives after a remote selection became a device", async () => {
+    workspace.applySettings(REMOTE);
+    store.selectDevice(null);
+
+    const pending = deferred<AppEntry[]>();
+    transport.apps = () => pending.promise;
+
+    const refresh = store.refreshApps();
+    store.selectDevice("A");
+    pending.resolve([APP]);
+
+    await refresh;
+
+    assert.deepEqual(store.deviceAppsState.value, []);
+  });
+});
+
+describe("gadget connection", () => {
+  const GADGET = document({
+    connection: { mode: "gadget", remoteHost: "", token: "" }
+  });
+
+  it("lists apps for a saved gadget with no device", async () => {
+    workspace.applySettings(GADGET);
+    store.selectDevice(null);
+
+    const requests: DeviceAppsRequest[] = [];
+    transport.apps = async (request) => {
+      requests.push(request);
+      return [APP];
+    };
+
+    const list = await store.refreshApps(true);
+
+    assert.deepEqual(list, [APP]);
+    assert.deepEqual(requests, [{ serial: "", includeSystem: true }]);
+    assert.equal(store.deviceAppsIncludeSystem.value, true);
+  });
+
+  it("still answers no device in USB mode without a serial", async () => {
+    workspace.applySettings(document());
+    store.selectDevice(null);
+
+    let calls = 0;
+    transport.apps = async () => {
+      calls += 1;
+      return [APP];
+    };
+
+    assert.deepEqual(await store.refreshApps(), []);
+    assert.equal(calls, 0);
+  });
+});
+
+describe("device platform", () => {
+  it("marks a selected iOS device and forgets it on a switch", async () => {
+    transport.list = async () => [
+      device("A"),
+      { ...device("B"), platform: "ios", osVersion: "iPhone OS 16.3.1" }
+    ];
+    await store.refreshDevices();
+
+    assert.equal(store.deviceIsIos.value, false, "an absent platform is Android");
+
+    store.selectDevice("B");
+    assert.equal(store.deviceIsIos.value, true);
+
+    store.selectDevice(null);
+    assert.equal(store.deviceIsIos.value, false);
+  });
+
+  it("keeps remote server, process, and app state when refreshDevices returns empty", async () => {
+    workspace.applySettings(
+      document({ connection: { mode: "remote", remoteHost: "192.168.50.113", token: "" } })
+    );
+    store.selectDevice(null);
+    transport.status = async () => serverStatus("17.31.0");
+    transport.processes = async () => [{ pid: 348, user: null, name: "SpringBoard", package: null }];
+    transport.apps = async () => [{ package: "com.google.gemini", path: null, name: "Gemini", system: false }];
+    transport.list = async () => [];
+
+    await store.refreshServerStatus();
+    await store.refreshProcesses();
+    await store.refreshApps();
+    await store.refreshDevices();
+
+    assert.equal(store.deviceServerRunning.value, true);
+    assert.equal(store.deviceProcessesState.value.length, 1);
+    assert.equal(store.deviceAppsState.value.length, 1);
   });
 });

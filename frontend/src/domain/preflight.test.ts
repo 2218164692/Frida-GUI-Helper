@@ -110,6 +110,24 @@ describe("pre-flight context key", () => {
     assert.notEqual(key, preflightContextKey({ ...base, target: { kind: "pid", value: "2" } }));
     assert.notEqual(key, preflightContextKey({ ...base, serverPath: "/tmp/server" }));
   });
+
+  it("separates a gadget from a server on the same endpoint, and one platform from another", () => {
+    const remote = { serial: "", remoteHost: "127.0.0.1:27042" };
+
+    assert.notEqual(
+      preflightContextKey(remote),
+      preflightContextKey({ ...remote, isGadget: true })
+    );
+    assert.notEqual(
+      preflightContextKey({ ...remote, platform: "android" }),
+      preflightContextKey({ ...remote, platform: "ios" })
+    );
+    // An absent flag and a null platform are the defaults, not a third state.
+    assert.equal(
+      preflightContextKey(remote),
+      preflightContextKey({ ...remote, isGadget: false, platform: null })
+    );
+  });
 });
 
 describe("pre-flight badge", () => {

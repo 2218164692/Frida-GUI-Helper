@@ -20,13 +20,14 @@
 //! and the server lifecycle are all tested offline: the tests replay scripted
 //! answers instead of needing a rooted phone on the desk.
 
+use std::collections::HashMap;
 use std::fmt;
 use std::path::{Path, PathBuf};
-use std::sync::Arc;
+use std::sync::{Arc, RwLock};
 use std::time::Duration;
 
 use chrono::{SecondsFormat, Utc};
-use serde::Serialize;
+use serde::{Deserialize, Serialize};
 
 use crate::core::toolchain::{Tool, Toolchain};
 use crate::error::{AppError, ErrorCode, RecoveryAction, RecoveryKind};
@@ -86,6 +87,62 @@ pub const MAX_LOGCAT_ENTRIES: usize = 400;
 /// nothing can find again.
 const FRIDA_SERVER_NAME: &str = "frida-server";
 
+/// Host tool that can enumerate devices without `adb`.
+const FRIDA_LS_DEVICES: &str = "frida-ls-devices";
+
+/// Path a USB iOS `frida-server` is reported under.
+///
+/// A jailbroken device runs the server as a LaunchDaemon, so there is no file
+/// path to inspect and no `adb` to inspect it with; the marker identifies the
+/// transport that answered instead.
+const USB_IOS_SERVER_PATH: &str = "usb-frida://ios";
+
+/// Short deadline for best-effort `frida-ls-devices` scans during `devices()`.
+///
+/// On Windows hosts with Frida 17 and no active `usbmuxd` daemon,
+/// `frida-ls-devices` can block for 30+ seconds inside `enumerate_devices()`.
+/// A local USB scan answers in well under a second when a device is present, so
+/// capping it keeps cold startup snappy without dropping real USB iPhones.
+const FRIDA_LS_DEVICES_TIMEOUT: Duration = Duration::from_secs(3);
+
+/// Fast remote process probe using the sibling Python's `add_remote_device()`.
+///
+/// `frida-ps -H <host>` calls `DeviceManager.enumerate_devices()`, which blocks
+/// for ~30 seconds on Windows Frida 17. Connecting directly to the remote
+/// endpoint skips device discovery and answers in under a second.
+const PY_REMOTE_PROCESSES: &str = r#"import os, sys, frida
+if hasattr(sys.stdout, "reconfigure"):
+    sys.stdout.reconfigure(encoding="utf-8", errors="replace")
+host = os.environ["FG_REMOTE_HOST"]
+token = os.environ.get("FG_REMOTE_TOKEN", "").strip()
+kw = {"token": token} if token else {}
+dev = frida.get_device_manager().add_remote_device(host, **kw)
+print("PID  Name")
+print("---  ----")
+for p in dev.enumerate_processes():
+    print(f"{p.pid}  {p.name}")
+"#;
+
+/// Fast remote application probe using the sibling Python's `add_remote_device()`.
+const PY_REMOTE_APPS: &str = r#"import os, sys, frida
+if hasattr(sys.stdout, "reconfigure"):
+    sys.stdout.reconfigure(encoding="utf-8", errors="replace")
+host = os.environ["FG_REMOTE_HOST"]
+token = os.environ.get("FG_REMOTE_TOKEN", "").strip()
+kw = {"token": token} if token else {}
+dev = frida.get_device_manager().add_remote_device(host, **kw)
+print("PID  Name  Identifier")
+print("---  ----  ----------")
+try:
+    apps = dev.enumerate_applications(scope="minimal")
+except TypeError:
+    apps = dev.enumerate_applications()
+for a in apps:
+    pid = a.pid if getattr(a, "pid", 0) else "-"
+    name = (getattr(a, "name", "") or a.identifier).replace("\r", " ").replace("\n", " ")
+    print(f"{pid}  {name}  {a.identifier}")
+"#;
+
 /// Log source for transport chatter.
 const SOURCE: &str = "adb";
 
@@ -107,7 +164,22 @@ const TRANSIENT_MARKERS: [&str; 6] = [
     "connection refused",
 ];
 
-/// One transport reported by `adb devices -l`.
+/// Which OS a transport speaks, so one workbench can drive both families.
+///
+/// Android is the default because every pre-2.0.2 code path, parser, and test
+/// assumed it: a device whose platform was never probed keeps behaving exactly
+/// as before.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Default, Serialize, Deserialize)]
+#[serde(rename_all = "snake_case")]
+pub enum DevicePlatform {
+    /// An Android device driven through `adb`.
+    #[default]
+    Android,
+    /// A USB iOS device driven by Frida's own transport, with no `adb` at all.
+    Ios,
+}
+
+/// One transport reported by `adb devices -l` or `frida-ls-devices`.
 #[derive(Debug, Clone, PartialEq, Eq, Serialize)]
 #[serde(rename_all = "camelCase")]
 pub struct Device {
@@ -123,6 +195,12 @@ pub struct Device {
     pub transport_id: Option<String>,
     /// Whether this transport is in the one state that allows commands.
     pub is_authorized: bool,
+    /// Which OS family the transport speaks.
+    #[serde(default)]
+    pub platform: DevicePlatform,
+    /// OS version string the transport reported, e.g. `iOS 16.5.1`.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub os_version: Option<String>,
 }
 
 impl Device {
@@ -132,7 +210,10 @@ impl Device {
         self.model
             .as_deref()
             .or(self.product.as_deref())
-            .unwrap_or("Android device")
+            .unwrap_or(match self.platform {
+                DevicePlatform::Android => "Android device",
+                DevicePlatform::Ios => "iOS device",
+            })
     }
 }
 
@@ -452,6 +533,11 @@ pub struct Adb {
     sink: Arc<dyn EventSink>,
     executor: Arc<dyn CommandExecutor>,
     timing: Timing,
+    /// Platform of every serial the last device scan reported.
+    ///
+    /// Cached so a command, a pre-flight report, and an MCP tool can ask "is this
+    /// a USB iPhone?" without spawning `frida-ls-devices` again on every call.
+    platforms: RwLock<HashMap<String, DevicePlatform>>,
 }
 
 impl Adb {
@@ -467,6 +553,7 @@ impl Adb {
             sink,
             executor,
             timing: Timing::default(),
+            platforms: RwLock::new(HashMap::new()),
         }
     }
 
@@ -503,16 +590,57 @@ impl Adb {
 
     /// Lists the attached transports, sorted by serial.
     ///
+    /// Two sources answer, and the answer is the union. `adb devices -l` is the
+    /// Android view; `frida-ls-devices` is the only one that can see a USB iPhone,
+    /// which has no `adb` channel at all. Either source alone is enough for the
+    /// picker to open, which is why a host with no `adb` still discovers a phone.
+    ///
     /// # Errors
     ///
     /// [`ErrorCode::AdbUnavailable`] when `adb` cannot be resolved or its server
-    /// is not answering.
+    /// is not answering *and* Frida reports no USB device either.
     pub async fn devices(&self) -> Result<Vec<Device>, AppError> {
-        let output = self
+        let mut devices = match self
             .invoke(None, vec!["devices".to_owned(), "-l".to_owned()], true)
-            .await?;
-        let devices = parse::parse_devices(&output.stdout);
+            .await
+        {
+            Ok(output) => parse::parse_devices(&output.stdout),
+            Err(error) => {
+                // A USB iPhone needs no `adb` at all, so the Frida device list is
+                // consulted before the failure is reported. An empty answer keeps
+                // the original adb error, which says more about a host with no
+                // device attached than "nothing found" would.
+                let usb = self.frida_usb_devices().await.unwrap_or_default();
+                if usb.is_empty() {
+                    return Err(error);
+                }
 
+                self.log(
+                    LogLevel::Info,
+                    SOURCE,
+                    format!(
+                        "adb is unavailable; {} device(s) found through Frida",
+                        usb.len()
+                    ),
+                );
+                self.cache_platforms(&usb);
+                return Ok(usb);
+            }
+        };
+
+        // Best effort: a missing `frida-ls-devices` is not a reason to hide the
+        // devices adb already named.
+        if let Ok(usb) = self.frida_usb_devices().await {
+            for device in usb {
+                if devices.iter().any(|known| known.serial == device.serial) {
+                    continue;
+                }
+                devices.push(device);
+            }
+            devices.sort_by(|left, right| left.serial.cmp(&right.serial));
+        }
+
+        self.cache_platforms(&devices);
         self.log(
             LogLevel::Info,
             SOURCE,
@@ -520,6 +648,37 @@ impl Adb {
         );
 
         Ok(devices)
+    }
+
+    /// Whether the last device scan reported `serial` as a USB iOS device.
+    ///
+    /// Answers `false` for a serial that was never seen: a device whose platform
+    /// is unknown keeps getting the Android probes, which is exactly the
+    /// behaviour every earlier build had.
+    #[must_use]
+    pub fn is_ios_serial(&self, serial: &str) -> bool {
+        let serial = serial.trim();
+        if serial.is_empty() {
+            return false;
+        }
+
+        self.platforms
+            .read()
+            .unwrap_or_else(std::sync::PoisonError::into_inner)
+            .get(serial)
+            .is_some_and(|platform| *platform == DevicePlatform::Ios)
+    }
+
+    /// Remembers the platform of every device a scan reported.
+    fn cache_platforms(&self, devices: &[Device]) {
+        let mut cache = self
+            .platforms
+            .write()
+            .unwrap_or_else(std::sync::PoisonError::into_inner);
+
+        for device in devices {
+            cache.insert(device.serial.clone(), device.platform);
+        }
     }
 
     /// Lists installed applications, sorted by package.
@@ -663,18 +822,40 @@ impl Adb {
             (None, None) => "frida-ps -U".to_owned(),
         };
 
-        let program = self.frida_ps_program()?;
-        let spec = CommandSpec::new(program, argv, self.timing.command_timeout)
-            .with_env("PYTHONIOENCODING", "utf-8")
-            .with_env("PYTHONUTF8", "1");
-        let output = self.executor.execute(spec).await?;
+        let output = if let Some(host) = remote.as_deref() {
+            if let Some(fast) = self
+                .try_remote_python_probe(host, token, PY_REMOTE_PROCESSES)
+                .await?
+            {
+                fast
+            } else {
+                let program = self.frida_ps_program()?;
+                let spec = CommandSpec::new(program, argv, self.timing.command_timeout)
+                    .with_env("PYTHONIOENCODING", "utf-8")
+                    .with_env("PYTHONUTF8", "1");
+                self.executor.execute(spec).await?
+            }
+        } else {
+            let program = self.frida_ps_program()?;
+            let spec = CommandSpec::new(program, argv, self.timing.command_timeout)
+                .with_env("PYTHONIOENCODING", "utf-8")
+                .with_env("PYTHONUTF8", "1");
+            self.executor.execute(spec).await?
+        };
 
         if !output.is_success() {
+            let detail = redact(output.failure_text(), token);
+            let code = if is_protocol_mismatch(&detail) {
+                ErrorCode::ServerVersionMismatch
+            } else {
+                ErrorCode::ServerNotRunning
+            };
+
             return Err(AppError::new(
-                ErrorCode::ServerNotRunning,
+                code,
                 format!("{label} did not answer: no Frida server is reachable"),
             )
-            .with_detail(redact(output.failure_text(), token)));
+            .with_detail(detail));
         }
 
         let processes = parse::parse_frida_ps(&output.stdout);
@@ -687,6 +868,164 @@ impl Adb {
         Ok(processes)
     }
 
+    /// Lists the applications `frida-ps -ai` reports for a device, an endpoint,
+    /// or the only attached USB device.
+    ///
+    /// This is the only application list that exists for a USB iPhone: there is
+    /// no `pm list packages` without `adb`, and Frida's own transport already
+    /// knows every installed bundle identifier. On Android it is the
+    /// `frida-server`'s view, which also works on a build whose `adb shell` is
+    /// restricted.
+    ///
+    /// `serial` and `remote_host` are mutually exclusive in practice: `-H` is
+    /// emitted whenever a host is given, otherwise `-D <serial>`, and `-U` when a
+    /// caller named neither. `token` is only ever sent next to `-H`, never
+    /// logged, and never echoed in an error.
+    ///
+    /// # Errors
+    ///
+    /// [`ErrorCode::ToolchainMissing`] when `frida-ps` does not resolve,
+    /// [`ErrorCode::DeviceNotFound`] for a malformed remote endpoint,
+    /// [`ErrorCode::ServerVersionMismatch`] when the endpoint answered with a
+    /// different protocol generation, and [`ErrorCode::ServerNotRunning`] when no
+    /// Frida server answered at all.
+    pub async fn frida_apps(
+        &self,
+        serial: Option<&str>,
+        remote_host: Option<&str>,
+        token: Option<&str>,
+        include_system: bool,
+    ) -> Result<Vec<AppEntry>, AppError> {
+        let remote = remote_host.map(validate_remote_host).transpose()?;
+        let serial = serial.map(str::trim).filter(|serial| !serial.is_empty());
+        let token = token.map(str::trim).filter(|token| !token.is_empty());
+
+        let mut argv = match (remote.as_deref(), serial) {
+            (Some(host), _) => vec!["-H".to_owned(), host.to_owned()],
+            (None, Some(serial)) => vec!["-D".to_owned(), serial.to_owned()],
+            (None, None) => vec!["-U".to_owned()],
+        };
+        if let Some(token) = token {
+            argv.push("--token".to_owned());
+            argv.push(token.to_owned());
+        }
+        argv.push("-ai".to_owned());
+
+        // The label is built without the token: a log line, an error detail, and
+        // a support bundle all quote it.
+        let label = match (remote.as_deref(), serial) {
+            (Some(host), _) => format!("frida-ps -H {host} -ai"),
+            (None, Some(serial)) => format!("frida-ps -D {serial} -ai"),
+            (None, None) => "frida-ps -U -ai".to_owned(),
+        };
+
+        let output = if let Some(host) = remote.as_deref() {
+            if let Some(fast) = self
+                .try_remote_python_probe(host, token, PY_REMOTE_APPS)
+                .await?
+            {
+                fast
+            } else {
+                let program = self.frida_ps_program()?;
+                let spec = CommandSpec::new(program, argv, self.timing.command_timeout)
+                    .with_env("PYTHONIOENCODING", "utf-8")
+                    .with_env("PYTHONUTF8", "1");
+                self.executor.execute(spec).await?
+            }
+        } else {
+            let program = self.frida_ps_program()?;
+            let spec = CommandSpec::new(program, argv, self.timing.command_timeout)
+                .with_env("PYTHONIOENCODING", "utf-8")
+                .with_env("PYTHONUTF8", "1");
+            self.executor.execute(spec).await?
+        };
+
+        if !output.is_success() {
+            let detail = redact(output.failure_text(), token);
+            let code = if is_protocol_mismatch(&detail) {
+                ErrorCode::ServerVersionMismatch
+            } else {
+                ErrorCode::ServerNotRunning
+            };
+
+            return Err(AppError::new(
+                code,
+                format!("{label} did not answer: no Frida server is reachable"),
+            )
+            .with_detail(detail));
+        }
+
+        let apps = parse::parse_frida_apps(&output.stdout, include_system);
+        self.log(
+            LogLevel::Info,
+            SOURCE,
+            format!("{} app(s) reported by {label}", apps.len()),
+        );
+
+        Ok(apps)
+    }
+
+    /// Reports whether a USB iOS device's LaunchDaemon `frida-server` answers.
+    ///
+    /// A USB iPhone has no `adb` channel, so `frida-ps -D <serial>` *is* the
+    /// probe: it succeeds only when the jailbroken device is running a server the
+    /// desktop CLI can talk to. A protocol error is reported as
+    /// [`ServerState::Mismatch`] rather than as "not running", because the fix is
+    /// a matching server build, not a restart.
+    ///
+    /// # Errors
+    ///
+    /// [`ErrorCode::DeviceNotFound`] for an empty serial.
+    pub async fn usb_frida_server_status(&self, serial: &str) -> Result<ServerStatus, AppError> {
+        let serial = require_serial(serial)?;
+        let cli_version = self.cli_version();
+
+        let mut status = ServerStatus {
+            state: ServerState::Stopped,
+            pid: None,
+            path: Some(USB_IOS_SERVER_PATH.to_owned()),
+            server_version: None,
+            cli_version: cli_version.clone(),
+            version_match: false,
+            error: None,
+        };
+
+        match self.frida_processes(Some(serial), None, None).await {
+            Ok(processes) => {
+                // A USB server is whatever generation the device runs; the CLI
+                // that just listed its processes therefore agrees with it. The
+                // list is only the liveness proof.
+                status.state = ServerState::Running;
+                status.server_version = cli_version;
+                status.version_match = status.server_version.is_some();
+                self.log(
+                    LogLevel::Info,
+                    SOURCE,
+                    format!("USB device answered with {} process(es)", processes.len()),
+                );
+            }
+            Err(error) => {
+                let detail = error.detail.clone().unwrap_or_default();
+                if is_protocol_mismatch(&detail) || is_protocol_mismatch(&error.message) {
+                    status.state = ServerState::Mismatch;
+                    status.error = Some(mismatch_message("the USB device"));
+                    self.log(
+                        LogLevel::Warn,
+                        SOURCE,
+                        "the USB device runs a Frida server of a different major version",
+                    );
+                } else {
+                    status.error = Some(format!(
+                        "No Frida server answered over USB: {}",
+                        error.message
+                    ));
+                }
+            }
+        }
+
+        Ok(status)
+    }
+
     /// Probes a remote `frida-server` and reports it in the same shape as a
     /// device's [`ServerStatus`].
     ///
@@ -697,6 +1036,10 @@ impl Adb {
     /// the non-fatal reporting [`Adb::server_status`] uses — a pre-flight report
     /// that cannot be produced is worse than one that says "not running".
     ///
+    /// A protocol error is the exception: it means something *did* answer, just in
+    /// a different Frida generation, so it is reported as
+    /// [`ServerState::Mismatch`] with the fix instead of as a dead endpoint.
+    ///
     /// # Errors
     ///
     /// [`ErrorCode::DeviceNotFound`] for a malformed endpoint.
@@ -705,14 +1048,46 @@ impl Adb {
         host: &str,
         token: Option<&str>,
     ) -> Result<ServerStatus, AppError> {
+        self.endpoint_server_status(host, token, false).await
+    }
+
+    /// Probes a `frida-gadget` endpoint and reports it like any other server.
+    ///
+    /// A gadget needs no `frida-server` binary, so "is it running?" is the same
+    /// question as "is the app running with the gadget loaded?". The reported
+    /// path makes the answer unambiguous: `gadget://<host>`, never a device path.
+    ///
+    /// # Errors
+    ///
+    /// [`ErrorCode::DeviceNotFound`] for a malformed endpoint.
+    pub async fn gadget_server_status(
+        &self,
+        host: &str,
+        token: Option<&str>,
+    ) -> Result<ServerStatus, AppError> {
+        self.endpoint_server_status(host, token, true).await
+    }
+
+    /// The shared body of the remote and gadget probes.
+    async fn endpoint_server_status(
+        &self,
+        host: &str,
+        token: Option<&str>,
+        is_gadget: bool,
+    ) -> Result<ServerStatus, AppError> {
         let host = validate_remote_host(host)?;
         let token = token.map(str::trim).filter(|token| !token.is_empty());
         let cli_version = self.cli_version();
+        let label = if is_gadget { "gadget" } else { "remote server" };
 
         let mut status = ServerStatus {
             state: ServerState::Stopped,
             pid: None,
-            path: Some(format!("remote://{host}")),
+            path: Some(if is_gadget {
+                format!("gadget://{host}")
+            } else {
+                format!("remote://{host}")
+            }),
             server_version: None,
             cli_version: cli_version.clone(),
             version_match: false,
@@ -721,7 +1096,7 @@ impl Adb {
 
         match self.frida_processes(None, Some(&host), token).await {
             Ok(processes) => {
-                // A remote server is whatever version the host runs; the CLI that
+                // The endpoint is whatever version its host runs; the CLI that
                 // just talked to it therefore agrees with it by construction. The
                 // list is only used as the liveness proof.
                 status.state = ServerState::Running;
@@ -731,28 +1106,142 @@ impl Adb {
                     LogLevel::Info,
                     SOURCE,
                     format!(
-                        "remote server {host} answered with {} process(es)",
+                        "{label} {host} answered with {} process(es)",
                         processes.len()
                     ),
                 );
             }
             Err(error) => {
-                // The hint is the redacted message only: the token never reaches
-                // the log ring, and the host is echoed back as the endpoint the
-                // user configured.
-                status.error = Some(format!(
-                    "The remote server {host} did not answer: {}",
-                    error.message
-                ));
-                self.log(
-                    LogLevel::Warn,
-                    SOURCE,
-                    format!("remote server {host} is not reachable"),
-                );
+                let detail = error.detail.clone().unwrap_or_default();
+                if is_protocol_mismatch(&detail) || is_protocol_mismatch(&error.message) {
+                    status.state = ServerState::Mismatch;
+                    status.error = Some(mismatch_message(&format!("the {label} at {host}")));
+                    self.log(
+                        LogLevel::Warn,
+                        SOURCE,
+                        format!("{label} {host} answered with a different Frida major version"),
+                    );
+                } else {
+                    // The hint is the redacted message only: the token never
+                    // reaches the log ring, and the host is echoed back as the
+                    // endpoint the user configured.
+                    status.error = Some(format!(
+                        "The {label} {host} did not answer: {}",
+                        error.message
+                    ));
+                    self.log(
+                        LogLevel::Warn,
+                        SOURCE,
+                        format!("{label} {host} is not reachable"),
+                    );
+                }
             }
         }
 
         Ok(status)
+    }
+
+    /// Resolves `frida-ls-devices`, the one host tool that can name a USB iPhone.
+    ///
+    /// The Frida wheel installs it beside the CLI, so the CLI's own directory is
+    /// searched first, then `PATH` — which covers the case where only the consol
+    /// script was added to `PATH`.
+    fn frida_ls_devices_program(&self) -> Result<PathBuf, AppError> {
+        let platform = self.toolchain.platform();
+
+        if let Ok(cli) = self.toolchain.resolve(Tool::Frida) {
+            if let Some(directory) = cli.path.parent() {
+                if let Some(found) = platform.find_in(&[directory.to_path_buf()], FRIDA_LS_DEVICES)
+                {
+                    return Ok(found);
+                }
+            }
+        }
+
+        platform
+            .find_on_path(FRIDA_LS_DEVICES)
+            .ok_or_else(|| AppError::toolchain_missing(FRIDA_LS_DEVICES))
+    }
+
+    /// Runs `frida-ls-devices` and keeps the USB devices it reports.
+    ///
+    /// Not a public probe: [`Adb::devices`] is the only caller, and a failure
+    /// here must stay a best-effort detail of a larger answer rather than a
+    /// second device-discovery API.
+    async fn frida_usb_devices(&self) -> Result<Vec<Device>, AppError> {
+        let program = self.frida_ls_devices_program()?;
+        let timeout = self.timing.command_timeout.min(FRIDA_LS_DEVICES_TIMEOUT);
+        let spec = CommandSpec::new(program, Vec::new(), timeout)
+            .with_env("PYTHONIOENCODING", "utf-8")
+            .with_env("PYTHONUTF8", "1");
+        let output = self.executor.execute(spec).await?;
+
+        if !output.is_success() {
+            return Err(AppError::new(
+                ErrorCode::ServerNotRunning,
+                "frida-ls-devices did not answer",
+            )
+            .with_detail(redact(output.failure_text(), None)));
+        }
+
+        Ok(parse::parse_frida_ls_devices(&output.stdout))
+    }
+
+    /// Finds the Python interpreter installed beside the resolved `frida` or
+    /// `frida-ps` executable, never guessing from `PATH`.
+    fn remote_python_program(&self) -> Option<PathBuf> {
+        let platform = self.toolchain.platform();
+        let cli_path = self
+            .toolchain
+            .resolve(Tool::Frida)
+            .or_else(|_| self.toolchain.resolve(Tool::FridaPs))
+            .ok()?
+            .path;
+        let dir = cli_path.parent()?;
+        let mut dirs = vec![dir.to_path_buf()];
+        if let Some(parent) = dir.parent() {
+            dirs.push(parent.to_path_buf());
+        }
+        platform.find_in(&dirs, "python")
+    }
+
+    /// Runs a direct `add_remote_device` probe through the sibling Python
+    /// interpreter when one exists beside `frida`, avoiding `frida-ps`'s 30s
+    /// `enumerate_devices()` stall on Windows. Falls back to `None` if no
+    /// sibling interpreter exists or it lacks the `frida` module.
+    async fn try_remote_python_probe(
+        &self,
+        host: &str,
+        token: Option<&str>,
+        script: &str,
+    ) -> Result<Option<CommandOutput>, AppError> {
+        let Some(python) = self.remote_python_program() else {
+            return Ok(None);
+        };
+
+        let mut spec = CommandSpec::new(
+            python,
+            vec!["-u".to_owned(), "-c".to_owned(), script.to_owned()],
+            self.timing.command_timeout,
+        )
+        .with_env("PYTHONIOENCODING", "utf-8")
+        .with_env("PYTHONUTF8", "1")
+        .with_env("FG_REMOTE_HOST", host);
+        if let Some(token) = token {
+            spec = spec.with_env("FG_REMOTE_TOKEN", token);
+        }
+
+        let output = self.executor.execute(spec).await?;
+        if !output.is_success()
+            && output
+                .failure_text()
+                .to_ascii_lowercase()
+                .contains("no module named")
+        {
+            return Ok(None);
+        }
+
+        Ok(Some(output))
     }
 
     /// Resolves `frida-ps`, which the Frida wheel installs beside the CLI.
@@ -2642,6 +3131,32 @@ fn redact(text: &str, secret: Option<&str>) -> String {
         Some(secret) => text.replace(secret, "[redacted]"),
         None => text.to_owned(),
     }
+}
+
+/// Whether a failure text says the two Frida generations speak different
+/// protocols, rather than that nothing answered.
+///
+/// Frida 17's own wording is "please ensure that major versions match", and a
+/// typed `frida.ProtocolError` is what a Python client raises when it does not.
+/// Both mean the same thing and both have the same fix, so they are recognised
+/// in one place.
+fn is_protocol_mismatch(text: &str) -> bool {
+    let lowered = text.to_ascii_lowercase();
+
+    lowered.contains("major versions match")
+        || lowered.contains("major version mismatch")
+        || lowered.contains("protocolerror")
+        || lowered.contains("protocol error")
+}
+
+/// The actionable explanation a protocol-generation mismatch earns.
+fn mismatch_message(subject: &str) -> String {
+    format!(
+        "{subject} answered with a different Frida major version, so the desktop CLI and the server \
+         cannot speak to each other (a Frida 16 CLI cannot drive a Frida 17 server, or the other \
+         way round). Install the frida-server build that matches the desktop CLI in Settings → \
+         Toolchain, or install the CLI that matches the server."
+    )
 }
 
 /// Rejects an empty serial before any process is spawned.

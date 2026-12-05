@@ -78,7 +78,12 @@ import {
   stopSession
 } from "./sessions";
 import { openPreflight, recordNote, toggleTerminal } from "./workbench";
-import { isRemoteConnection, remoteHostLabel } from "./workspace";
+import {
+  DEFAULT_GADGET_TARGET,
+  isGadgetConnection,
+  isRemoteConnection,
+  remoteHostLabel
+} from "./workspace";
 
 export type RunOutcome =
   | { status: "started"; session: SessionInfo }
@@ -122,9 +127,28 @@ const injecting = ref(false);
 const lastError = ref<AppError | null>(null);
 const guardNotice = ref<RunGuardNotice | null>(null);
 
-/** Rejects a target that is only whitespace or a pid that is not a number. */
+/**
+ * Rejects a target the engine cannot use, or `null` when it can.
+ *
+ * Gadget mode is the one place a blank target is valid: the endpoint exposes a
+ * single process named `Gadget`, which the boundary substitutes, so refusing a
+ * blank field would block the default run. The same mode cannot spawn at all —
+ * a gadget is already loaded inside the app — so a spawn there is refused with
+ * the reason instead of a boundary error the user cannot act on.
+ */
 function targetProblem(value: string, kind: SessionTargetKind): string | null {
   const trimmed = value.trim();
+
+  if (isGadgetConnection.value) {
+    if (mode.value === "spawn") {
+      return "A Frida Gadget only supports Attach: the gadget is already loaded inside the app.";
+    }
+
+    if (trimmed === "") {
+      return null;
+    }
+  }
+
   if (trimmed === "") {
     return "Choose a target process, package, or name first.";
   }
@@ -166,6 +190,8 @@ export function preflightContext(): PreflightRequest | null {
   return {
     serial: serial ?? "",
     ...remoteEndpoint(),
+    isGadget: isGadgetConnection.value || undefined,
+    platform: deviceSelected.value?.platform ?? null,
     mode: mode.value,
     target: value === "" ? null : { kind: targetKind.value, value },
     serverPath: serverPath()
@@ -202,24 +228,51 @@ function activeProfile(): Profile | null {
   return profileListState.value.find((profile) => profile.id === id) ?? null;
 }
 
-/** The `session_start` request for the current context, or `null` when incomplete. */
+/**
+ * The `session_start` request for the current context, or `null` when incomplete.
+ *
+ * Gadget mode fills in the endpoint's one target, so an empty field is a
+ * complete request there: the gadget exposes exactly one process, named
+ * `Gadget`, and the boundary would substitute the same value.
+ */
 export function sessionRequest(): SessionStartRequest | null {
   const serial = deviceSelectedSerial.value;
+  const gadget = isGadgetConnection.value;
   const value = targetValue.value.trim();
-  if ((serial === null && !isRemoteConnection.value) || value === "") {
+  if ((serial === null && !isRemoteConnection.value) || (value === "" && !gadget)) {
     return null;
   }
+
+  const target =
+    value === "" && gadget
+      ? { kind: "name" as const, value: DEFAULT_GADGET_TARGET }
+      : { kind: targetKind.value, value };
 
   return {
     serial: serial ?? "",
     ...remoteEndpoint(),
+    isGadget: gadget || undefined,
     mode: mode.value,
-    targetKind: targetKind.value,
-    target: value,
+    targetKind: target.kind,
+    target: target.value,
     scriptName: editorScriptName.value,
     scriptSource: editorSource.value,
     values: parameterValues.value
   };
+}
+
+/**
+ * Points the run at the one process a Gadget exposes.
+ *
+ * One click, because the values are not guessable from the UI: a Gadget is
+ * attached to by name, and that name is always `Gadget`. Attach is set too,
+ * since a gadget cannot be spawned.
+ */
+export function applyGadgetTarget(): void {
+  mode.value = "attach";
+  targetKind.value = "name";
+  targetValue.value = DEFAULT_GADGET_TARGET;
+  forgetActiveProfile();
 }
 
 /** Writes the outcome's one line and raises the dialog a block calls for. */
@@ -461,12 +514,17 @@ export async function applyProfile(profile: Profile): Promise<void> {
   applyStoredValues(profile.variables ?? {});
 }
 
-/** Injects the current document into the current target. */
+/**
+ * Injects the current document into the current target.
+ *
+ * A blank target is a complete request in Gadget mode — the endpoint's one
+ * process is the default — so only the context has to exist there.
+ */
 export async function inject(): Promise<RunOutcome> {
   const context = preflightContext();
   const value = targetValue.value.trim();
 
-  if (context === null || value === "") {
+  if (context === null || (value === "" && !isGadgetConnection.value)) {
     return announce({
       status: "unavailable",
       reason: "Select a device and a target before injecting."
@@ -582,6 +640,8 @@ function reinjectContext(): PreflightRequest | null {
   return {
     serial: session.serial,
     ...remoteEndpoint(),
+    isGadget: isGadgetConnection.value || undefined,
+    platform: deviceSelected.value?.platform ?? null,
     mode: session.mode,
     target: { kind: session.targetKind, value: session.target },
     serverPath:
@@ -778,7 +838,7 @@ watch(runFridaReady, (ready) => {
 export const runCanInject = computed(
   () =>
     (deviceSelectedSerial.value !== null || isRemoteConnection.value) &&
-    targetValue.value.trim() !== "" &&
+    (targetValue.value.trim() !== "" || isGadgetConnection.value) &&
     parametersReady.value &&
     !parametersParsing.value
 );

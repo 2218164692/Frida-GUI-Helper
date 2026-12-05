@@ -45,6 +45,9 @@ import traceback
 EVENT_PREFIX = "__FG_EVENT__:"
 MAX_DATA_BYTES = 65536
 
+# The single process a Frida Gadget endpoint exposes when it has no better name.
+GADGET_TARGET = "Gadget"
+
 _LOCK = threading.Lock()
 
 
@@ -186,6 +189,24 @@ def _app_pid(app):
         return None
 
 
+def _resolve_gadget_pid(device):
+    """The pid a Gadget endpoint reports for its own process, or `None`.
+
+    A Gadget device implements `enumerate_processes()` and nothing else, so the
+    pid is read from there instead of from `enumerate_applications()`, which a
+    Gadget does not implement at all. `None` means the endpoint would rather be
+    addressed by name; `attach("Gadget")` still works.
+    """
+    for process in _enumerate_processes(device):
+        if getattr(process, "name", None) != GADGET_TARGET:
+            continue
+        try:
+            return int(getattr(process, "pid", 0) or 0)
+        except (TypeError, ValueError):
+            return None
+    return None
+
+
 def _resolve_pid(device, target_kind, target):
     """Find the pid behind a package or process name, or `None`."""
     applications = _enumerate_applications(device)
@@ -297,6 +318,7 @@ def _attach(device, config, stop_event):
     target_kind = str(config.get("targetKind") or "name").strip().lower()
     target = str(config.get("target") or "").strip()
     runtime = _normalise_runtime(config.get("runtime"))
+    is_gadget = bool(config.get("isGadget"))
 
     script_path = config.get("scriptPath")
     with open(script_path, "r", encoding="utf-8") as handle:
@@ -307,18 +329,35 @@ def _attach(device, config, stop_event):
         pid = device.spawn([target])
     elif target_kind == "pid":
         pid = int(target)
+    elif is_gadget and target == GADGET_TARGET:
+        # A Gadget endpoint has one process and no application table, so the pid
+        # comes from its process list and never from `enumerate_applications()`.
+        pid = _resolve_gadget_pid(device)
     else:
         pid = _resolve_pid(device, target_kind, target)
 
-    if pid is not None:
+    if pid is not None and not (is_gadget and target == GADGET_TARGET):
         session = device.attach(pid)
     elif mode == "spawn":
         raise RuntimeError("frida could not spawn %s" % (target,))
+    elif is_gadget and target == GADGET_TARGET:
+        # The documented Gadget path is `attach("Gadget")`; the pid its process
+        # table reports is only a display detail and the fallback, because a
+        # Gadget device implements no `enumerate_applications()` at all.
+        try:
+            session = device.attach(target)
+        except Exception:
+            if pid is None:
+                raise
+            session = device.attach(pid)
     else:
         # Frida can resolve a package or process name itself; the explicit
-        # lookup above only exists to report the pid it landed on.
+        # lookup above only exists to report the pid it landed on. A Gadget is
+        # addressed by name when its process list was empty, and is never asked
+        # for its applications.
         session = device.attach(target)
-        pid = _resolve_pid(device, target_kind, target)
+        if not is_gadget:
+            pid = _resolve_pid(device, target_kind, target)
 
     script = session.create_script(full_source, runtime=runtime) if runtime else session.create_script(full_source)
 

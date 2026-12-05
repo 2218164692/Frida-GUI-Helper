@@ -36,10 +36,17 @@ export function preflightContextKey(request: PreflightRequest): string {
   // `127.0.0.1:7891` must not answer a run for another host, and a blank serial
   // alone cannot tell the two apart.
   const remoteHost = request.remoteHost?.trim() ?? "";
+  // A gadget and a `frida-server` can listen on the same `host:port`, and the
+  // probe each one needs is different, so the mode belongs to the question. So
+  // does the platform: an iPhone is asked without `adb` at all.
+  const isGadget = request.isGadget === true;
+  const platform = request.platform ?? "";
 
   return JSON.stringify([
     (request.serial ?? "").trim(),
     remoteHost,
+    isGadget,
+    platform,
     mode,
     target,
     serverPath

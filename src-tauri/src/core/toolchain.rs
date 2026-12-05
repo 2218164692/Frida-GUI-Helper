@@ -841,6 +841,36 @@ impl Toolchain {
             };
         }
 
+        // `frida-ps` ships beside `frida` in the same Scripts/bin directory and
+        // has no separate override control in Settings. When `frida` is pinned
+        // to a custom path (e.g. a Frida 17 venv while PATH still holds 16.x),
+        // probe the sibling directory first so `frida-ps` moves with `frida`.
+        if tool == Tool::FridaPs {
+            if let Some(frida_dir) = config
+                .override_for(Tool::Frida)
+                .and_then(|path| path.parent())
+                .filter(|dir| !dir.as_os_str().is_empty())
+            {
+                let dir = frida_dir.to_path_buf();
+                if let Some(sibling) = self
+                    .platform
+                    .find_in(std::slice::from_ref(&dir), tool.name())
+                {
+                    if let Some(binding) =
+                        self.probe_path(tool, ToolSource::Custom, &sibling, &mut attempts)
+                    {
+                        return ToolState::ready(binding, attempts);
+                    }
+                } else {
+                    attempts.push(ProbeAttempt {
+                        source: ToolSource::Custom,
+                        path: Some(dir),
+                        failure: ProbeFailure::NotFound,
+                    });
+                }
+            }
+        }
+
         for (source, candidate) in self.ladder(tool, &config) {
             let found = match candidate {
                 Candidate::PathLookup => {

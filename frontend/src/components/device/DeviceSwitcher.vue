@@ -10,13 +10,14 @@
 
 import { computed, ref, watch } from "vue";
 import { ChevronDown, Loader2, Play, RefreshCw, RotateCw, Server, Smartphone, Square, Usb, Wifi } from "@lucide/vue";
-import { abiCapsule, deviceDisplayName, deviceSubtitle, deviceTransport, rootCapsule, serverCapsule, type StatusTone } from "../../domain/device";
+import { abiCapsule, deviceDisplayName, deviceSubtitle, deviceTransport, isIosDevice, rootCapsule, serverCapsule, type StatusTone } from "../../domain/device";
 import type { Device } from "../../ipc/types";
 import { deviceBusy, deviceError, deviceListState, deviceSelected, deviceSelectedSerial, deviceServer, deviceServerRunning, refreshDevices, refreshServerStatus, selectDevice, startServer, stopServer } from "../../stores/device";
 import { t } from "../../stores/locale";
 import { ensurePreflight, preflightReport, preflightRunning, runPreflight } from "../../stores/preflight";
 import { preflightContext } from "../../stores/run";
 import { openPreflight, recordNote, toggleSidebar } from "../../stores/workbench";
+import { isGadgetConnection, isRemoteConnection, remoteHostLabel } from "../../stores/workspace";
 
 defineProps<{ collapsed: boolean }>();
 
@@ -38,18 +39,27 @@ const CAPSULE_TEXT: Record<StatusTone, string> = {
 };
 
 function localizedDeviceName(device: Device | null): string {
-  return device === null ? t("device.none") : deviceDisplayName(device);
+  if (device !== null) return deviceDisplayName(device);
+  if (!isRemoteConnection.value) return t("device.none");
+  const mode = t(isGadgetConnection.value ? "settings.connection.gadgetBadge" : "settings.connection.badge");
+  return `${mode} · ${remoteHostLabel.value}`;
 }
 
 function localizedDeviceSubtitle(device: Device | null): string {
   if (device === null) {
-    return t("device.noneSubtitle");
+    return isRemoteConnection.value
+      ? t(isGadgetConnection.value ? "settings.connection.gadgetBadgeTitle" : "settings.connection.badgeTitle", { host: remoteHostLabel.value })
+      : t("device.noneSubtitle");
   }
-  if (!device.isAuthorized) {
-    return t("device.unauthorized", { serial: device.serial });
-  }
-  return deviceSubtitle(device);
+  return device.isAuthorized ? deviceSubtitle(device) : t("device.unauthorized", { serial: device.serial });
 }
+
+const deviceIconClass = computed(() => {
+  if (deviceSelected.value !== null) {
+    return deviceSelected.value.isAuthorized ? "text-success" : "text-warning";
+  }
+  return isRemoteConnection.value ? (deviceServerRunning.value ? "text-success" : "text-accent") : "text-text-muted";
+});
 
 const currentReport = computed(() => {
   const report = preflightReport.value;
@@ -91,10 +101,13 @@ const server = computed(() => {
 });
 const transport = computed(() => deviceTransport(deviceSelected.value));
 const hasDevice = computed(() => deviceSelectedSerial.value !== null);
+/** An iPhone is driven by Frida itself: no `adb`, so no `frida-server` to start. */
+const iosDevice = computed(() => isIosDevice(deviceSelected.value));
 const canStop = computed(
   () =>
     hasDevice.value &&
     !deviceBusy.value &&
+    !iosDevice.value &&
     deviceServer.value !== null &&
     deviceServer.value.state !== "stopped"
 );
@@ -103,6 +116,9 @@ const canStop = computed(
 async function syncDevice(): Promise<void> {
   const serial = deviceSelectedSerial.value;
   if (serial === null) {
+    if (isRemoteConnection.value) {
+      await refreshServerStatus();
+    }
     return;
   }
 
@@ -115,6 +131,7 @@ async function syncDevice(): Promise<void> {
 
   const report = await ensurePreflight(context);
   if (
+    iosDevice.value ||
     report === null ||
     deviceSelectedSerial.value !== serial ||
     deviceServer.value?.state !== "stopped" ||
@@ -241,17 +258,11 @@ watch(
         @click="pickerOpen = !pickerOpen"
       >
         <component
-          :is="transport === 'wifi' ? Wifi : Usb"
+          :is="transport === 'wifi' || (deviceSelected === null && isRemoteConnection) ? Wifi : Usb"
           :size="13"
           :stroke-width="1.5"
           class="shrink-0"
-          :class="
-            deviceSelected === null
-              ? 'text-text-muted'
-              : deviceSelected.isAuthorized
-                ? 'text-success'
-                : 'text-warning'
-          "
+          :class="deviceIconClass"
         />
         <span class="min-w-0 flex-1">
           <span class="block truncate text-[12px] leading-tight">
@@ -338,8 +349,8 @@ watch(
       <button
         type="button"
         class="flex flex-1 items-center justify-center gap-1 rounded border border-border px-1 py-1 text-[10.5px] transition-colors duration-150 hover:bg-surface hover:text-text disabled:text-text-disabled"
-        :disabled="!hasDevice || deviceBusy"
-        :title="t('device.serverStartTitle')"
+        :disabled="!hasDevice || deviceBusy || iosDevice"
+        :title="iosDevice ? t('device.iosServerManaged') : t('device.serverStartTitle')"
         @click="start(false)"
       >
         <Play :size="11" :stroke-width="1.5" />
@@ -348,8 +359,8 @@ watch(
       <button
         type="button"
         class="flex flex-1 items-center justify-center gap-1 rounded border border-border px-1 py-1 text-[10.5px] transition-colors duration-150 hover:bg-surface hover:text-text disabled:text-text-disabled"
-        :disabled="!hasDevice || deviceBusy"
-        :title="t('device.serverRestartTitle')"
+        :disabled="!hasDevice || deviceBusy || iosDevice"
+        :title="iosDevice ? t('device.iosServerManaged') : t('device.serverRestartTitle')"
         @click="start(true)"
       >
         <RotateCw :size="11" :stroke-width="1.5" />
@@ -359,7 +370,7 @@ watch(
         type="button"
         class="flex flex-1 items-center justify-center gap-1 rounded border border-border px-1 py-1 text-[10.5px] text-text-muted transition-colors duration-150 hover:bg-destructive-surface hover:text-destructive disabled:text-text-disabled"
         :disabled="!canStop"
-        :title="t('device.serverStopTitle')"
+        :title="iosDevice ? t('device.iosServerManaged') : t('device.serverStopTitle')"
         @click="stop()"
       >
         <Square :size="11" :stroke-width="1.5" />

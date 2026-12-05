@@ -150,6 +150,12 @@ pub struct StartRequest {
     /// Applied on top of the UTF-8 variables the engine always sets, so a caller
     /// can override them deliberately but never silently loses them.
     pub env: BTreeMap<String, String>,
+    /// Whether the endpoint is a `frida-gadget` embedded in the app.
+    ///
+    /// A gadget needs no `adb`, no root, and no `frida-server` binary, and it
+    /// cannot spawn: the process it lives in is already running. `false` keeps
+    /// every existing request on the `frida-server` path unchanged.
+    pub is_gadget: bool,
 }
 
 impl StartRequest {
@@ -175,6 +181,7 @@ impl StartRequest {
             script_id: None,
             extra_args: Vec::new(),
             env: BTreeMap::new(),
+            is_gadget: false,
         }
     }
 }

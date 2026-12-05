@@ -22,6 +22,7 @@ import {
 } from "../../stores/device";
 import { t, type MessageKey } from "../../stores/locale";
 import { chooseTarget, runTargetKind, runTargetValue } from "../../stores/run";
+import { isRemoteConnection } from "../../stores/workspace";
 import { recordNote } from "../../stores/workbench";
 
 type TargetTab = "processes" | "apps";
@@ -41,10 +42,19 @@ const activeRows = computed(() =>
   tab.value === "processes" ? processRows.value : appRows.value
 );
 
-const hasDevice = computed(() => deviceSelectedSerial.value !== null);
+/**
+ * Whether a list can be read at all.
+ *
+ * A remote endpoint and a Gadget answer with no USB device — a Wi-Fi iPhone
+ * with no cable is the ordinary case there — so requiring a serial would leave
+ * both tabs permanently empty.
+ */
+const hasSource = computed(
+  () => deviceSelectedSerial.value !== null || isRemoteConnection.value
+);
 
 async function load(): Promise<void> {
-  if (!hasDevice.value) {
+  if (!hasSource.value) {
     return;
   }
 
@@ -75,11 +85,9 @@ function processTarget(pid: number): string {
 }
 
 watch(
-  () => deviceSelectedSerial.value,
-  (serial) => {
-    if (serial !== null) {
-      void load();
-    }
+  () => [deviceSelectedSerial.value, isRemoteConnection.value] as const,
+  () => {
+    void load();
   },
   { immediate: true }
 );
@@ -107,7 +115,7 @@ watch(
       <button
         type="button"
         class="flex h-6 w-6 items-center justify-center rounded text-text-muted transition-colors duration-150 hover:bg-surface hover:text-text disabled:text-text-disabled"
-        :disabled="!hasDevice || deviceBusy"
+        :disabled="!hasSource || deviceBusy"
         :title="t('target.refreshTitle')"
         :aria-label="t('target.refreshTitle')"
         @click="load()"
@@ -142,7 +150,7 @@ watch(
       {{ t("target.includeSystem") }}
     </label>
 
-    <p v-if="!hasDevice" class="px-1 py-2 text-[11.5px] text-text-muted">
+    <p v-if="!hasSource" class="px-1 py-2 text-[11.5px] text-text-muted">
       {{ t("target.selectDeviceFirst") }}
     </p>
 

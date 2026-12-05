@@ -245,7 +245,7 @@ fn script_hub_list_answers_the_catalog_over_the_wire() {
 
     let templates: Vec<Value> = ipc.invoke("script_hub_list", json!({}));
 
-    assert_eq!(templates.len(), 16, "the hub ships sixteen templates");
+    assert_eq!(templates.len(), 18, "the hub ships eighteen templates");
     assert_eq!(
         wire_keys(&templates[0]),
         [

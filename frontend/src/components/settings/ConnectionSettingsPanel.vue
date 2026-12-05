@@ -1,9 +1,13 @@
 <script setup lang="ts">
 /**
- * Connection panel: USB through `adb` (`-D`) or a remote `frida-server` (`-H`).
+ * Connection panel: USB through `adb` (`-D`), a remote `frida-server` (`-H`), or a
+ * `frida-gadget` endpoint embedded in the app itself.
  *
  * v1.0.9 assumed a cable. A remote endpoint is the same product with a different
  * address: a server on another port, a renamed binary, or an `adb`-forwarded one.
+ * A Gadget is that idea taken one step further — the endpoint lives inside the
+ * app, so there is no `adb`, no root, and no `frida-server` binary, which is the
+ * only option a non-root Android app or a sideloaded iOS IPA offers.
  * The saved block lives in `settings.json` and every command resolves it
  * (`ConnectionSettings::resolve`), so this panel writes it once instead of
  * threading a host through every call.
@@ -14,15 +18,19 @@
  *   the form describes, and Save sends one whole block, because half an endpoint
  *   would be an address the user never typed.
  * - **A saved connection is visible immediately.** The sidebar's server strip and
- *   the process list are re-read after the write, so a remote endpoint does not
- *   appear to do nothing until the next manual refresh.
+ *   both target lists are re-read after the write, so an endpoint does not appear
+ *   to do nothing until the next manual refresh.
+ *
+ * Gadget mode is attach-only, so the panel offers the one target it can inject
+ * into (`Gadget`) as a button rather than making the user type a magic name.
  */
 
 import { computed, ref, watch, type Component } from "vue";
-import { Eye, EyeOff, Link2, Loader2, Save, Usb } from "@lucide/vue";
+import { Cpu, Eye, EyeOff, Link2, Loader2, Save, Usb } from "@lucide/vue";
 import type { ConnectionMode } from "../../ipc/types";
-import { refreshProcesses, refreshServerStatus } from "../../stores/device";
+import { refreshApps, refreshProcesses, refreshServerStatus } from "../../stores/device";
 import { t, type MessageKey } from "../../stores/locale";
+import { applyGadgetTarget } from "../../stores/run";
 import { updateSettings, workspaceConnection } from "../../stores/workspace";
 
 interface ModeChoice {
@@ -33,7 +41,8 @@ interface ModeChoice {
 
 const MODES: readonly ModeChoice[] = [
   { id: "usb", labelKey: "settings.connection.modeUsb", icon: Usb },
-  { id: "remote", labelKey: "settings.connection.modeRemote", icon: Link2 }
+  { id: "remote", labelKey: "settings.connection.modeRemote", icon: Link2 },
+  { id: "gadget", labelKey: "settings.connection.modeGadget", icon: Cpu }
 ];
 
 const mode = ref<ConnectionMode>(workspaceConnection.value.mode);
@@ -59,22 +68,39 @@ watch(
   { deep: true }
 );
 
-const remote = computed(() => mode.value === "remote");
-const canSave = computed(() => !saving.value && (!remote.value || remoteHost.value.trim() !== ""));
+/** True for both networked modes: an endpoint field is meaningful in each. */
+const networked = computed(() => mode.value !== "usb");
+const gadget = computed(() => mode.value === "gadget");
+const canSave = computed(
+  () => !saving.value && !(mode.value === "remote" && remoteHost.value.trim() === "")
+);
+const hostPlaceholder = computed(() =>
+  gadget.value
+    ? t("settings.connection.gadgetHostPlaceholder")
+    : t("settings.connection.hostPlaceholder")
+);
 const tokenToggleLabel = computed(() =>
   tokenVisible.value ? t("settings.connection.hideToken") : t("settings.connection.showToken")
 );
-const savedMode = computed(() =>
-  workspaceConnection.value.mode === "remote"
-    ? t("settings.connection.remoteSaved")
-    : t("settings.connection.usbSaved")
-);
+const savedMode = computed(() => {
+  const keys: Record<ConnectionMode, MessageKey> = {
+    usb: "settings.connection.usbSaved",
+    remote: "settings.connection.remoteSaved",
+    gadget: "settings.connection.gadgetSaved"
+  };
+  return t(keys[workspaceConnection.value.mode]);
+});
 
 function chooseMode(next: ConnectionMode): void {
   touched = true;
   mode.value = next;
   saved.value = false;
   error.value = null;
+}
+
+function useGadgetTarget(): void {
+  applyGadgetTarget();
+  saved.value = false;
 }
 
 function onHost(event: Event): void {
@@ -101,10 +127,12 @@ async function save(): Promise<void> {
 
     if (outcome.status === "saved") {
       saved.value = true;
-      // The sidebar and the target list read these two stores, so a saved
-      // endpoint shows up without a second click.
+      // The sidebar and the two target lists read these stores, so a saved
+      // endpoint shows up without a second click. `device_apps` answers for a
+      // remote endpoint and a Gadget too, hence the app list is refreshed here.
       void refreshServerStatus();
       void refreshProcesses();
+      void refreshApps();
     } else {
       error.value = outcome.error.message;
     }
@@ -155,8 +183,8 @@ async function save(): Promise<void> {
           spellcheck="false"
           autocomplete="off"
           class="h-7 rounded-md border border-border bg-surface px-2 font-mono text-[11px] outline-none placeholder:text-text-disabled focus-visible:border-accent disabled:text-text-disabled"
-          :disabled="!remote"
-          :placeholder="t('settings.connection.hostPlaceholder')"
+          :disabled="!networked"
+          :placeholder="hostPlaceholder"
           @input="onHost"
         />
       </label>
@@ -172,14 +200,14 @@ async function save(): Promise<void> {
             spellcheck="false"
             autocomplete="off"
             class="h-7 min-w-0 flex-1 rounded-md border border-border bg-surface px-2 font-mono text-[11px] outline-none placeholder:text-text-disabled focus-visible:border-accent disabled:text-text-disabled"
-            :disabled="!remote"
+            :disabled="!networked"
             :placeholder="t('settings.connection.tokenPlaceholder')"
             @input="onToken"
           />
           <button
             type="button"
             class="flex h-7 w-7 shrink-0 items-center justify-center rounded-md border border-border text-text-muted transition-colors duration-150 hover:bg-surface hover:text-text disabled:text-text-disabled"
-            :disabled="!remote"
+            :disabled="!networked"
             :aria-label="tokenToggleLabel"
             :title="tokenToggleLabel"
             @click="tokenVisible = !tokenVisible"
@@ -192,6 +220,24 @@ async function save(): Promise<void> {
     </div>
 
     <p class="text-[11px] leading-relaxed text-text-muted">{{ t("settings.connection.hint") }}</p>
+
+    <div
+      v-if="gadget"
+      class="space-y-1.5 rounded-md border border-border bg-surface px-2.5 py-1.5"
+    >
+      <p class="text-[11px] leading-relaxed text-text-muted">
+        {{ t("settings.connection.gadgetHint") }}
+      </p>
+      <button
+        type="button"
+        class="flex items-center gap-1.5 rounded-md border border-border px-2 py-0.5 text-[11px] transition-colors duration-150 hover:bg-surface-hover hover:text-text"
+        :title="t('settings.connection.useGadgetTargetTitle')"
+        @click="useGadgetTarget()"
+      >
+        <Cpu :size="11" :stroke-width="1.5" />
+        {{ t("settings.connection.useGadgetTarget") }}
+      </button>
+    </div>
 
     <div class="flex flex-wrap items-center gap-2">
       <button

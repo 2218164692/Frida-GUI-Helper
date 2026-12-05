@@ -1032,6 +1032,19 @@ impl McpSettings {
     }
 }
 
+/// Loopback endpoint a `frida-gadget` listens on by default.
+///
+/// Gadget mode has no `adb` channel at all: the gadget is embedded in the app,
+/// so the only way in is the TCP endpoint it opens, and `27042` is the port
+/// Frida's own Gadget configuration names by default.
+pub const DEFAULT_GADGET_HOST: &str = "127.0.0.1:27042";
+
+/// Process name a Gadget endpoint exposes when it has no better one.
+///
+/// Frida's own Gadget device reports exactly one process, named `Gadget`, so a
+/// target left blank in Gadget mode resolves to this name instead of failing.
+pub const DEFAULT_GADGET_TARGET: &str = "Gadget";
+
 /// How a session reaches the device's `frida-server`.
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Default, Serialize, Deserialize)]
 #[serde(rename_all = "snake_case")]
@@ -1041,6 +1054,12 @@ pub enum ConnectionMode {
     Usb,
     /// Over the network, to a `frida-server` listening on `host:port`.
     Remote,
+    /// Over the network, to a `frida-gadget` embedded in the app itself.
+    ///
+    /// A Gadget needs no `adb`, no root, and no `frida-server` binary: it
+    /// listens inside the process it was built into, which is the only option a
+    /// jailed device or a USB iPhone offers.
+    Gadget,
 }
 
 impl ConnectionMode {
@@ -1050,6 +1069,7 @@ impl ConnectionMode {
         match self {
             Self::Usb => "usb",
             Self::Remote => "remote",
+            Self::Gadget => "gadget",
         }
     }
 }
@@ -1067,6 +1087,11 @@ pub struct ResolvedConnection {
     pub remote_host: Option<String>,
     /// Bearer token the remote server requires, when one is known.
     pub token: Option<String>,
+    /// Whether the endpoint is a `frida-gadget` rather than a `frida-server`.
+    ///
+    /// A gadget has no `adb`, no root, and no device-side binary, so every
+    /// consumer that would probe an Android device reads this flag first.
+    pub is_gadget: bool,
 }
 
 impl ResolvedConnection {
@@ -1080,6 +1105,12 @@ impl ResolvedConnection {
     #[must_use]
     pub fn is_remote(&self) -> bool {
         self.remote_host.is_some()
+    }
+
+    /// Whether the endpoint is a `frida-gadget` embedded in the app.
+    #[must_use]
+    pub fn is_gadget(&self) -> bool {
+        self.is_gadget
     }
 }
 
@@ -1139,9 +1170,35 @@ impl ConnectionSettings {
                 None => None,
             };
 
+            // An explicit endpoint is a gadget only when it *is* the saved one:
+            // another host may just as well be a real `frida-server`, and
+            // guessing would skip the `adb` probes the server needs.
+            let is_gadget = self.mode == ConnectionMode::Gadget
+                && (host == stored_host || (stored_host.is_empty() && host == DEFAULT_GADGET_HOST));
+
             return ResolvedConnection {
                 remote_host: Some(host.to_owned()),
                 token,
+                is_gadget,
+            };
+        }
+
+        if self.mode == ConnectionMode::Gadget {
+            // Gadget mode always has an endpoint, and never falls through to
+            // USB: a gadget is reached over TCP even when nothing is saved,
+            // which is what makes "attach to the Gadget" work on first use.
+            let host = if stored_host.is_empty() {
+                DEFAULT_GADGET_HOST
+            } else {
+                stored_host
+            };
+
+            return ResolvedConnection {
+                remote_host: Some(host.to_owned()),
+                token: requested_token
+                    .map(str::to_owned)
+                    .or_else(|| self.stored_token()),
+                is_gadget: true,
             };
         }
 
@@ -1151,6 +1208,7 @@ impl ConnectionSettings {
                 token: requested_token
                     .map(str::to_owned)
                     .or_else(|| self.stored_token()),
+                is_gadget: false,
             };
         }
 
@@ -2769,6 +2827,7 @@ mod tests {
             ResolvedConnection {
                 remote_host: Some("127.0.0.1:7891".to_owned()),
                 token: Some("saved-token".to_owned()),
+                is_gadget: false,
             }
         );
 
@@ -2778,6 +2837,7 @@ mod tests {
             ResolvedConnection {
                 remote_host: Some("127.0.0.1:7891".to_owned()),
                 token: Some("saved-token".to_owned()),
+                is_gadget: false,
             }
         );
 
@@ -2787,6 +2847,7 @@ mod tests {
             ResolvedConnection {
                 remote_host: Some("10.0.0.5:27042".to_owned()),
                 token: None,
+                is_gadget: false,
             }
         );
 
@@ -2806,9 +2867,95 @@ mod tests {
             ResolvedConnection {
                 remote_host: Some("127.0.0.1:7891".to_owned()),
                 token: None,
+                is_gadget: false,
             }
         );
         assert!(!usb.resolve(None, None).is_remote());
+    }
+
+    #[test]
+    fn gadget_mode_names_its_wire_value_and_its_defaults() {
+        assert_eq!(ConnectionMode::Gadget.as_str(), "gadget");
+        assert_eq!(
+            serde_json::to_value(ConnectionMode::Gadget).expect("the mode serialises"),
+            json!("gadget")
+        );
+        assert_eq!(DEFAULT_GADGET_HOST, "127.0.0.1:27042");
+        assert_eq!(DEFAULT_GADGET_TARGET, "Gadget");
+        assert_eq!(
+            ConnectionMode::default(),
+            ConnectionMode::Usb,
+            "USB stays the default so an old settings.json keeps working"
+        );
+    }
+
+    #[test]
+    fn gadget_mode_resolves_the_default_endpoint_and_token() {
+        let gadget = ConnectionSettings {
+            mode: ConnectionMode::Gadget,
+            remote_host: String::new(),
+            token: " gadget-secret ".to_owned(),
+        };
+
+        let resolved = gadget.resolve(None, None);
+        assert_eq!(resolved.remote_host.as_deref(), Some(DEFAULT_GADGET_HOST));
+        assert_eq!(resolved.token.as_deref(), Some("gadget-secret"));
+        assert!(resolved.is_gadget());
+        assert!(resolved.is_remote(), "a gadget is reached over TCP");
+
+        // A saved endpoint wins over the loopback default.
+        let saved = ConnectionSettings {
+            remote_host: "10.0.0.9:27042".to_owned(),
+            ..gadget.clone()
+        };
+        assert_eq!(
+            saved.resolve(None, None).remote_host.as_deref(),
+            Some("10.0.0.9:27042")
+        );
+
+        // An explicit token wins over the stored one.
+        assert_eq!(
+            gadget.resolve(None, Some(" pasted ")).token.as_deref(),
+            Some("pasted")
+        );
+    }
+
+    #[test]
+    fn an_explicit_endpoint_is_a_gadget_only_when_it_is_the_saved_one() {
+        let gadget = ConnectionSettings {
+            mode: ConnectionMode::Gadget,
+            remote_host: String::new(),
+            token: String::new(),
+        };
+
+        // No saved endpoint: the loopback default is still the gadget.
+        let resolved = gadget.resolve(Some(DEFAULT_GADGET_HOST), None);
+        assert!(resolved.is_gadget());
+        assert_eq!(resolved.remote_host.as_deref(), Some(DEFAULT_GADGET_HOST));
+
+        // Anywhere else may just as well be a real frida-server.
+        assert!(!gadget.resolve(Some("10.0.0.5:27042"), None).is_gadget());
+
+        // A saved endpoint makes exactly that host the gadget.
+        let saved = ConnectionSettings {
+            remote_host: "192.168.1.9:27042".to_owned(),
+            ..gadget
+        };
+        assert!(saved.resolve(Some("192.168.1.9:27042"), None).is_gadget());
+        assert!(!saved.resolve(Some("192.168.1.10:27042"), None).is_gadget());
+    }
+
+    #[test]
+    fn usb_and_remote_resolutions_are_never_gadgets() {
+        assert!(!ResolvedConnection::usb().is_gadget());
+
+        let remote = ConnectionSettings {
+            mode: ConnectionMode::Remote,
+            remote_host: "127.0.0.1:7891".to_owned(),
+            token: String::new(),
+        };
+        assert!(!remote.resolve(None, None).is_gadget());
+        assert!(!remote.resolve(Some(DEFAULT_GADGET_HOST), None).is_gadget());
     }
 
     #[test]

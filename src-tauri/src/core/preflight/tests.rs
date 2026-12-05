@@ -1116,3 +1116,241 @@ async fn a_malformed_remote_endpoint_fails_the_first_check_and_stops() {
         );
     }
 }
+
+// ---------------------------------------------------------------------------
+// Gadget endpoints and USB iOS devices: five checks that need no adb at all
+// ---------------------------------------------------------------------------
+
+/// The serial a USB iPhone reports; it is not an `adb` serial at all.
+const GADGET_IPHONE_SERIAL: &str = "3c2f9e8b1a2b3c4d";
+
+/// Every call a run made, as one list, so an assertion can name what it saw.
+fn calls(harness: &Harness) -> Vec<String> {
+    harness.executor().calls()
+}
+
+#[tokio::test]
+async fn a_gadget_reports_ready_without_a_single_adb_call() {
+    let harness = Harness::new();
+    with_frida_ps(&harness);
+    harness.executor().reply(
+        "frida-ps",
+        Reply::ok("     PID  Name\n    ----  ----\n     0  Gadget\n"),
+    );
+
+    let report = engine(&harness)
+        .run(&PreflightContext::new("").with_gadget(true))
+        .await;
+
+    assert!(
+        report.ready,
+        "a gadget needs no adb, root, or server binary: {report:?}"
+    );
+    assert_eq!(report.checks.len(), 7);
+    assert_eq!(
+        report.device_serial,
+        format!("gadget:{}", crate::core::storage::DEFAULT_GADGET_HOST)
+    );
+    for check in &report.checks {
+        assert_eq!(
+            check.status,
+            CheckStatus::Pass,
+            "{} failed: {}",
+            check.id.as_str(),
+            check.message
+        );
+    }
+    assert!(report.checks.iter().all(|check| check.action.is_none()));
+
+    let calls = calls(&harness);
+    assert!(
+        calls.iter().all(|call| !call.starts_with("adb ")),
+        "a gadget has no adb channel: {calls:?}"
+    );
+    assert!(
+        harness.executor().saw("frida-ps -H 127.0.0.1:27042"),
+        "the endpoint is probed over TCP: {calls:?}"
+    );
+}
+
+#[tokio::test]
+async fn a_gadget_refuses_spawn_and_names_the_target_to_attach_to() {
+    let harness = Harness::new();
+    with_frida_ps(&harness);
+    harness.executor().reply(
+        "frida-ps",
+        Reply::ok("     PID  Name\n    ----  ----\n     0  Gadget\n"),
+    );
+
+    let report = engine(&harness)
+        .run(
+            &PreflightContext::new("")
+                .with_gadget(true)
+                .with_mode(InjectionMode::Spawn),
+        )
+        .await;
+
+    assert!(!report.ready);
+    let target = report
+        .check(CheckId::Target)
+        .expect("the target check runs");
+    assert_eq!(target.status, CheckStatus::Fail);
+    assert!(
+        target.message.contains("cannot spawn"),
+        "{}",
+        target.message
+    );
+    let action = target.action.as_deref().expect("a failing check acts");
+    assert!(
+        action.contains("Attach instead") && action.contains("Gadget"),
+        "the action must name the gadget target: {action}"
+    );
+
+    // The server check still passed: a refused mode is not a dead endpoint.
+    assert_eq!(
+        report.check(CheckId::Server).map(|check| check.status),
+        Some(CheckStatus::Pass)
+    );
+}
+
+#[tokio::test]
+async fn a_gadget_protocol_mismatch_points_at_the_toolchain_settings() {
+    let harness = Harness::new();
+    with_frida_ps(&harness);
+    harness.executor().reply(
+        "frida-ps",
+        Reply::fail("Failed to load script: Error: ProtocolError: unexpected message type"),
+    );
+
+    let report = engine(&harness)
+        .run(&PreflightContext::new("").with_gadget(true))
+        .await;
+
+    assert!(!report.ready);
+    let server = report
+        .check(CheckId::Server)
+        .expect("the server check runs");
+    assert_eq!(server.status, CheckStatus::Fail);
+    assert!(
+        server.message.contains("major version"),
+        "{}",
+        server.message
+    );
+    let action = server.action.as_deref().expect("a failing check acts");
+    assert!(
+        action.contains("Open settings") && action.contains("matches the desktop Frida CLI"),
+        "the action must open the toolchain settings: {action}"
+    );
+    assert_eq!(
+        report.server_path.as_deref(),
+        Some("gadget://127.0.0.1:27042")
+    );
+}
+
+#[tokio::test]
+async fn a_usb_ios_device_runs_the_checks_without_any_adb_call() {
+    let harness = Harness::new();
+    with_frida_ps(&harness);
+    harness.executor().reply(
+        "frida-ps",
+        Reply::ok("     PID  Name\n    ----  ----\n     1  SpringBoard\n    42  WeChat\n"),
+    );
+
+    let report = engine(&harness)
+        .run(
+            &PreflightContext::new(GADGET_IPHONE_SERIAL)
+                .with_platform(crate::core::adb::DevicePlatform::Ios)
+                .with_target(Target::new(TargetKind::Name, "SpringBoard")),
+        )
+        .await;
+
+    assert!(report.ready, "a jailbroken device needs no adb: {report:?}");
+    assert_eq!(report.server_path.as_deref(), Some("usb-frida://ios"));
+    assert_eq!(report.server_version.as_deref(), Some(FRIDA_VERSION));
+
+    let calls = calls(&harness);
+    assert!(
+        calls.iter().all(|call| !call.starts_with("adb ")),
+        "a USB iPhone has no adb channel: {calls:?}"
+    );
+    assert!(
+        harness
+            .executor()
+            .saw(&format!("frida-ps -D {GADGET_IPHONE_SERIAL}")),
+        "the target list comes from Frida itself: {calls:?}"
+    );
+    for check in &report.checks {
+        assert!(!check.message.is_empty());
+    }
+}
+
+#[tokio::test]
+async fn a_usb_ios_device_is_recognised_from_the_last_device_scan() {
+    let harness = Harness::new();
+    with_frida_ps(&harness);
+    let _ = harness
+        .platform()
+        .write_executable("bin", "frida-ls-devices");
+    harness.toolchain().invalidate();
+    harness.executor().reply(
+        "frida-ls-devices",
+        Reply::ok(format!(
+            "Id                  Type  Name               OS\n\
+             ------------------  ----  -----------------  --------------------\n\
+             {:<18}  {:<4}  {:<17}  {}\n",
+            GADGET_IPHONE_SERIAL, "usb", "iPhone 14 Pro Max", "iPhone OS 16.5.1"
+        )),
+    );
+    harness.executor().reply(
+        "frida-ps",
+        Reply::ok("     PID  Name\n    ----  ----\n     1  SpringBoard\n"),
+    );
+
+    let adb = Arc::new(harness.adb());
+    adb.devices().await.expect("the scan caches the platform");
+    let preflight = Preflight::new(Arc::clone(&adb), Arc::clone(harness.toolchain()));
+
+    let report = preflight
+        .run(
+            &PreflightContext::new(GADGET_IPHONE_SERIAL)
+                .with_target(Target::new(TargetKind::Name, "SpringBoard")),
+        )
+        .await;
+
+    assert!(report.ready, "{report:?}");
+    assert_eq!(report.server_path.as_deref(), Some("usb-frida://ios"));
+    assert_eq!(
+        harness.executor().count("devices -l"),
+        1,
+        "the pre-flight run reuses the cached scan instead of asking adb again"
+    );
+}
+
+#[tokio::test]
+async fn a_usb_ios_server_mismatch_points_at_the_toolchain_settings() {
+    let harness = Harness::new();
+    with_frida_ps(&harness);
+    harness.executor().reply(
+        "frida-ps",
+        Reply::fail("ProtocolError: invalid message type"),
+    );
+
+    let report = engine(&harness)
+        .run(
+            &PreflightContext::new(GADGET_IPHONE_SERIAL)
+                .with_platform(crate::core::adb::DevicePlatform::Ios),
+        )
+        .await;
+
+    assert!(!report.ready);
+    let server = report
+        .check(CheckId::Server)
+        .expect("the server check runs");
+    assert_eq!(server.status, CheckStatus::Fail);
+    let action = server.action.as_deref().expect("a failing check acts");
+    assert!(
+        action.contains("Open settings"),
+        "a version skew is a settings fix: {action}"
+    );
+    assert_eq!(report.server_path.as_deref(), Some("usb-frida://ios"));
+}

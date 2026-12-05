@@ -221,6 +221,11 @@ pub struct RestartOverrides {
     /// A restart re-runs the original request, so a token the user just saved
     /// can be applied without rebuilding the request by hand.
     pub token: Option<String>,
+    /// Replacement gadget flag; `None` keeps the original transport.
+    ///
+    /// A restart against a gadget is the same re-injection with a different
+    /// endpoint kind, which the engine normalises exactly as a fresh start.
+    pub is_gadget: Option<bool>,
 }
 
 impl RestartOverrides {
@@ -249,6 +254,9 @@ impl RestartOverrides {
         }
         if let Some(env) = self.env {
             request.env = env;
+        }
+        if let Some(is_gadget) = self.is_gadget {
+            request.is_gadget = is_gadget;
         }
         if let Some(remote_host) = self.remote_host {
             request.remote_host = Some(remote_host);

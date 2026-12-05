@@ -59,12 +59,15 @@ fn device_list_reports_every_transport_with_its_camel_case_fields() {
         [
             "isAuthorized",
             "model",
+            "platform",
             "product",
             "serial",
             "state",
             "transportId"
-        ]
+        ],
+        "osVersion is omitted for an adb device, which never reports one"
     );
+    assert_eq!(field(online, "platform"), &json!("android"));
     assert_eq!(field(online, "model"), &json!("Pixel_7"));
     assert_eq!(field(online, "isAuthorized"), &json!(true));
     assert_eq!(field(offline, "isAuthorized"), &json!(false));
@@ -389,4 +392,278 @@ fn a_remote_request_without_a_serial_needs_no_device_and_refuses_a_bad_endpoint(
     .expect_err("an endpoint carrying a shell metacharacter is unusable");
     assert_eq!(error.code, ErrorCode::DeviceNotFound);
     assert!(harness.executor.calls().is_empty(), "nothing was spawned");
+}
+
+/// The serial a USB iPhone reports through Frida's own transport.
+const IOS_SERIAL: &str = "3c2f9e8b1a2b3c4d";
+
+/// A `frida-ps -ai` listing with the CJK names a real iPhone reports.
+const IOS_APPS: &str = " PID  Name             Identifier\n\
+ ----  ---------------  --------------------------------------------\n\
+  620  Chrome           com.google.chrome.ios\n\
+  614  地图               com.apple.Maps\n\
+  700  微信               com.tencent.xin\n";
+
+/// The one process a Gadget endpoint exposes.
+const GADGET_PROCESSES: &str = "     PID  Name\n    ----  ----\n     0  Gadget\n";
+
+/// A harness whose `frida-ps` resolves, so a Frida-native list is possible.
+fn frida_ps_harness() -> Harness {
+    let harness = Harness::new();
+    let _ = harness.platform.write_executable("bin", "frida-ps");
+    harness.platform.set_probe(
+        "frida-ps",
+        crate::platform::fake::ProbeResponse::Ok(
+            crate::state::test_support::FRIDA_VERSION.to_owned(),
+        ),
+    );
+    harness.state().toolchain.invalidate();
+    harness
+}
+
+/// The `frida-ls-devices` listing that names one USB iPhone.
+fn ios_devices() -> String {
+    let divider = "------------------  ----  -----------------  --------------------";
+    format!(
+        "Id                  Type  Name               OS\n{divider}\n\
+         {:<18}  {:<4}  {:<17}  {}\n",
+        IOS_SERIAL, "usb", "iPhone 14 Pro Max", "iPhone OS 16.5.1"
+    )
+}
+
+/// A harness whose device scan already cached `IOS_SERIAL` as a USB iPhone.
+///
+/// The cache is what every command reads (`Adb::is_ios_serial`), so the scan is
+/// the one shared step; everything after it must reach Frida, never `adb`.
+fn ios_harness(frida_ps: Reply) -> Harness {
+    let harness = frida_ps_harness();
+    let _ = harness.platform.write_executable("bin", "frida-ls-devices");
+    harness.state().toolchain.invalidate();
+    harness
+        .executor
+        .reply("devices -l", Reply::ok("List of devices attached\n"))
+        .reply("frida-ls-devices", Reply::ok(ios_devices()))
+        .reply("frida-ps", frida_ps);
+    run(device_list(harness.state())).expect("the shared device scan answers");
+    harness
+}
+
+/// Saves one connection mode so a command resolves it from the store.
+fn save_connection(harness: &Harness, mode: crate::core::storage::ConnectionMode, host: &str) {
+    let mut settings = harness.state().settings();
+    settings.connection = crate::core::storage::ConnectionSettings {
+        mode,
+        remote_host: host.to_owned(),
+        token: String::new(),
+    };
+    harness
+        .state()
+        .save_settings(&settings)
+        .expect("the connection is saved");
+}
+
+#[test]
+fn device_apps_uses_frida_ps_for_a_remote_endpoint_and_needs_no_serial() {
+    let host = "127.0.0.1:7891";
+    let harness = frida_ps_harness();
+    harness.executor.reply("frida-ps", Reply::ok(IOS_APPS));
+
+    let apps = run(device_apps(
+        harness.state(),
+        decode(json!({"remoteHost": host, "token": "s3cret", "includeSystem": true})),
+    ))
+    .expect("the remote endpoint answers");
+    let encoded = serde_json::to_value(&apps).expect("apps serialise");
+
+    assert_eq!(
+        encoded.as_array().map(|apps| apps
+            .iter()
+            .map(|app| field(app, "name"))
+            .collect::<Vec<_>>()),
+        Some(vec![&json!("Chrome"), &json!("地图"), &json!("微信"),]),
+        "a CJK display name is kept and a double-width one does not shift the id"
+    );
+
+    let call = harness
+        .executor
+        .calls()
+        .into_iter()
+        .find(|call| call.contains("frida-ps"))
+        .expect("frida-ps was asked");
+    assert!(call.contains(&format!("-H {host}")), "{call}");
+    assert!(
+        call.contains("-ai"),
+        "the application list is requested: {call}"
+    );
+    assert!(call.contains("--token s3cret"), "{call}");
+    assert!(
+        !harness.executor.saw("pm list packages"),
+        "a remote list never probes a device: {:?}",
+        harness.executor.calls()
+    );
+}
+
+#[test]
+fn device_apps_and_processes_use_frida_on_a_usb_iphone_and_never_adb() {
+    let harness = ios_harness(Reply::ok(IOS_APPS));
+
+    let apps = run(device_apps(
+        harness.state(),
+        decode(json!({"serial": IOS_SERIAL, "includeSystem": true})),
+    ))
+    .expect("the phone answers over USB");
+    let encoded = serde_json::to_value(&apps).expect("apps serialise");
+    assert_eq!(encoded.as_array().map(Vec::len), Some(3));
+
+    let call = harness
+        .executor
+        .calls()
+        .into_iter()
+        .find(|call| call.contains("frida-ps"))
+        .expect("frida-ps was asked");
+    assert!(call.contains(&format!("-D {IOS_SERIAL}")), "{call}");
+    assert!(call.contains("-ai"), "{call}");
+
+    let before = harness.executor.calls().len();
+    let processes = run(device_processes(
+        harness.state(),
+        decode(json!({"serial": IOS_SERIAL})),
+    ))
+    .expect("the phone's process list answers");
+    assert!(
+        !processes.is_empty(),
+        "the frida-ps listing is parsed into processes"
+    );
+
+    let new_calls = &harness.executor.calls()[before..];
+    assert!(
+        new_calls.iter().any(|call| call.contains("frida-ps")),
+        "the USB iPhone is listed through Frida: {new_calls:?}"
+    );
+    assert!(
+        new_calls.iter().all(|call| !call.contains("adb")),
+        "a USB iPhone has no adb channel to use: {new_calls:?}"
+    );
+}
+
+#[test]
+fn server_status_reports_a_gadget_endpoint_and_a_remote_protocol_mismatch() {
+    let gadget_host = "127.0.0.1:27042";
+    let harness = frida_ps_harness();
+    harness
+        .executor
+        .reply("frida-ps", Reply::ok(GADGET_PROCESSES));
+    save_connection(
+        &harness,
+        crate::core::storage::ConnectionMode::Gadget,
+        gadget_host,
+    );
+
+    let status =
+        run(server_status(harness.state(), decode(json!({})))).expect("the gadget answers");
+    let encoded = serde_json::to_value(&status).expect("the status serialises");
+    assert_eq!(field(&encoded, "path"), &json!("gadget://127.0.0.1:27042"));
+    assert_eq!(field(&encoded, "state"), &json!("running"));
+
+    let call = harness
+        .executor
+        .calls()
+        .into_iter()
+        .find(|call| call.contains("frida-ps"))
+        .expect("frida-ps was asked");
+    assert!(call.contains(&format!("-H {gadget_host}")), "{call}");
+    assert!(
+        harness
+            .executor
+            .calls()
+            .iter()
+            .all(|call| !call.contains("adb")),
+        "a gadget needs no adb: {:?}",
+        harness.executor.calls()
+    );
+
+    let remote = frida_ps_harness();
+    remote.executor.reply(
+        "frida-ps",
+        Reply::fail(
+            "Failed to communicate with remote frida-server; please ensure that major versions \
+             match",
+        ),
+    );
+    save_connection(
+        &remote,
+        crate::core::storage::ConnectionMode::Remote,
+        "127.0.0.1:7891",
+    );
+
+    let status =
+        run(server_status(remote.state(), decode(json!({})))).expect("a mismatch is a report");
+    let encoded = serde_json::to_value(&status).expect("the status serialises");
+    assert_eq!(field(&encoded, "state"), &json!("mismatch"));
+    assert_eq!(
+        field(&encoded, "path"),
+        &json!("remote://127.0.0.1:7891"),
+        "a mismatch still names the endpoint that answered"
+    );
+}
+
+#[test]
+fn server_status_on_a_usb_iphone_is_answered_over_frida() {
+    let harness = ios_harness(Reply::ok(GADGET_PROCESSES));
+    let before = harness.executor.calls().len();
+
+    let status = run(server_status(
+        harness.state(),
+        decode(json!({"serial": IOS_SERIAL})),
+    ))
+    .expect("the USB iPhone answers");
+    let encoded = serde_json::to_value(&status).expect("the status serialises");
+
+    assert_eq!(field(&encoded, "path"), &json!("usb-frida://ios"));
+    assert_eq!(field(&encoded, "state"), &json!("running"));
+
+    let new_calls = &harness.executor.calls()[before..];
+    assert!(
+        new_calls
+            .iter()
+            .any(|call| call.contains(&format!("frida-ps -D {IOS_SERIAL}"))),
+        "{new_calls:?}"
+    );
+    assert!(
+        new_calls.iter().all(|call| !call.contains("adb")),
+        "the USB transport replaces adb entirely: {new_calls:?}"
+    );
+}
+
+#[test]
+fn a_usb_iphone_server_lifecycle_is_refused_before_adb_is_touched() {
+    let harness = ios_harness(Reply::ok(GADGET_PROCESSES));
+    let before = harness.executor.calls().len();
+
+    for error in [
+        run(server_start(
+            harness.state(),
+            decode(json!({"serial": IOS_SERIAL})),
+        ))
+        .expect_err("a jailbroken iPhone's server is not pushed by adb"),
+        run(server_stop(
+            harness.state(),
+            decode(json!({"serial": IOS_SERIAL})),
+        ))
+        .expect_err("nothing adb can kill"),
+    ] {
+        assert_eq!(error.code, ErrorCode::ParamsInvalid);
+        assert!(
+            error.message.contains("jailbroken") && error.message.contains("Sileo"),
+            "the refusal names the mechanism that actually manages it: {}",
+            error.message
+        );
+    }
+
+    assert_eq!(
+        harness.executor.calls().len(),
+        before,
+        "the refusal happens before any process is spawned: {:?}",
+        harness.executor.calls()
+    );
 }

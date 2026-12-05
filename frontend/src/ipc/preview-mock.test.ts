@@ -158,3 +158,89 @@ describe("preview settings fixture", () => {
     });
   });
 });
+
+/** Saves a connection and leaves the fixture in that mode for the next call. */
+function saveConnection(mode: "usb" | "remote" | "gadget", remoteHost = ""): void {
+  const settings = previewResponse("settings_get", null);
+  previewResponse("settings_save", { ...settings, connection: { mode, remoteHost, token: "" } });
+}
+
+describe("preview remote and gadget fixtures", () => {
+  it("answers device_apps for an endpoint with no serial", () => {
+    saveConnection("remote", "10.0.0.5:7891");
+
+    const apps = previewResponse("device_apps", { serial: "", includeSystem: false });
+
+    assert.equal(apps.length, 2);
+    assert.ok(apps.every((entry) => entry.package.startsWith("com.example.")));
+    assert.equal(
+      previewResponse("server_status", { serial: "" }).path,
+      "remote://10.0.0.5:7891"
+    );
+  });
+
+  it("answers device_apps for a named endpoint even in USB mode", () => {
+    saveConnection("usb");
+
+    const apps = previewResponse("device_apps", {
+      serial: "",
+      remoteHost: "10.0.0.5:7891"
+    });
+
+    assert.equal(apps.length, 2);
+  });
+
+  it("still answers no device for a serial-less USB request", () => {
+    saveConnection("usb");
+
+    assert.deepEqual(previewResponse("device_apps", { serial: "" }), []);
+    assert.equal(previewResponse("device_apps", { serial: "PREVIEW0001" }).length, 2);
+  });
+
+  it("reports a saved gadget endpoint, its one process, and a gadget pre-flight", () => {
+    saveConnection("gadget");
+
+    const status = previewResponse("server_status", { serial: "" });
+    assert.equal(status.state, "running");
+    assert.equal(status.path, "gadget://127.0.0.1:27042");
+
+    const session = previewResponse("session_start", {
+      isGadget: true,
+      mode: "attach",
+      targetKind: "name",
+      target: "",
+      scriptSource: "console.log(1);\n"
+    });
+    assert.equal(session.serial, "gadget:127.0.0.1:27042");
+    assert.equal(session.mode, "attach");
+    assert.equal(session.target, "Gadget");
+
+    const report = previewResponse("preflight_run", { isGadget: true });
+    assert.equal(report.deviceSerial, "gadget:127.0.0.1:27042");
+    assert.ok(report.checks.some((check) => check.id === "device" && check.status === "pass"));
+  });
+
+  it("accepts an explicit gadget request without saving the mode", () => {
+    saveConnection("usb");
+
+    // An explicit `isGadget` is enough for the calls that carry one, and the
+    // endpoint falls back to the loopback port Frida's Gadget names.
+    const report = previewResponse("preflight_run", { isGadget: true });
+    assert.equal(report.deviceSerial, "gadget:127.0.0.1:27042");
+
+    const session = previewResponse("session_start", {
+      isGadget: true,
+      mode: "attach",
+      targetKind: "name",
+      target: "Gadget",
+      scriptSource: "console.log(1);\n"
+    });
+    assert.equal(session.serial, "gadget:127.0.0.1:27042");
+
+    // USB mode still answers as a device, so the gadget branch stays opt-in.
+    assert.equal(
+      previewResponse("server_status", { serial: "" }).path,
+      "/data/local/tmp/frida-server"
+    );
+  });
+});

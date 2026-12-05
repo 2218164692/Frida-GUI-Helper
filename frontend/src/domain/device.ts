@@ -29,6 +29,11 @@ export function deviceTransport(device: Device | null): "usb" | "wifi" | "none" 
   return device.serial.includes(":") ? "wifi" : "usb";
 }
 
+/** Whether a device speaks iOS (a USB iPhone driven by Frida, not `adb`). */
+export function isIosDevice(device: Device | null): boolean {
+  return device?.platform === "ios";
+}
+
 /** What the picker shows for a device: model when known, serial otherwise. */
 export function deviceDisplayName(device: Device | null): string {
   if (device === null) {
@@ -39,21 +44,30 @@ export function deviceDisplayName(device: Device | null): string {
   return model === "" ? device.serial : model;
 }
 
-/** The secondary line under the device name. */
+/**
+ * The secondary line under the device name.
+ *
+ * The OS version leads when the transport reported one (`iPhone OS 16.3.1`),
+ * because it is what tells two otherwise identical Apple phones apart. A device
+ * without one reads exactly as it did before 2.0.2.
+ */
 export function deviceSubtitle(device: Device | null): string {
   if (device === null) {
     return "Connect a device over USB or Wi-Fi";
   }
 
+  const version = device.osVersion?.trim() ?? "";
+  const identity = version === "" ? device.serial : `${version} · ${device.serial}`;
+
   if (!device.isAuthorized) {
-    return `${device.serial} · unauthorized`;
+    return `${identity} · unauthorized`;
   }
 
   if (device.state !== "device") {
-    return `${device.serial} · ${device.state}`;
+    return `${identity} · ${device.state}`;
   }
 
-  return device.serial;
+  return identity;
 }
 
 /** The server state's word, without the word "server" repeated in a capsule. */

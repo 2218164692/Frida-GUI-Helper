@@ -87,8 +87,9 @@ export async function refreshDevices(): Promise<Device[]> {
   const stillThere = list.some((device) => device.serial === selectedSerial.value);
   if (!stillThere) {
     const fallback = list.find((device) => device.isAuthorized) ?? list[0] ?? null;
-    if (fallback?.serial !== selectedSerial.value) {
-      selectedSerial.value = fallback?.serial ?? null;
+    const nextSerial = fallback?.serial ?? null;
+    if (nextSerial !== selectedSerial.value) {
+      selectedSerial.value = nextSerial;
       clearDeviceFacts();
     }
   }
@@ -106,16 +107,27 @@ export function selectDevice(serial: string | null): void {
   clearDeviceFacts();
 }
 
-/** Loads installed packages for the selected device. */
+/**
+ * Loads installed packages for the selected device, or for the endpoint.
+ *
+ * A remote `frida-server`, a Gadget, and a USB iPhone all answer through
+ * `frida-ps -ai`, so a blank serial is the correct payload there rather than a
+ * missing one — the same rule `refreshProcesses` follows. The staleness check
+ * keys on `serial ?? ""` for the same reason: "no device selected" and "remote"
+ * are one selection.
+ */
 export async function refreshApps(includeSystem = appsIncludeSystem.value): Promise<AppEntry[]> {
   const serial = selectedSerial.value;
-  if (serial === null) {
+  if (serial === null && !isRemoteConnection.value) {
     return [];
   }
 
   appsIncludeSystem.value = includeSystem;
-  const list = await track(() => deviceApps({ serial, includeSystem }));
-  if (list !== null && selectedSerial.value === serial) {
+  const key = selectionKey();
+  const list = await track(() =>
+    deviceApps({ serial: serial ?? "", includeSystem })
+  );
+  if (list !== null && selectionKey() === key) {
     apps.value = list;
   }
 
@@ -234,6 +246,7 @@ export const deviceListState = computed(() => devices.value);
 export const deviceOnline = onlineDevices;
 export const deviceSelectedSerial = computed(() => selectedSerial.value);
 export const deviceSelected = selectedDevice;
+export const deviceIsIos = computed(() => selectedDevice.value?.platform === "ios");
 export const deviceConnected = connected;
 export const deviceAppsState = computed(() => apps.value);
 export const deviceAppsIncludeSystem = computed(() => appsIncludeSystem.value);

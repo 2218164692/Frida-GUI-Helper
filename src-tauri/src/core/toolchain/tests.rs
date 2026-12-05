@@ -246,6 +246,36 @@ fn an_invalid_override_is_a_hard_error_that_never_falls_through_to_path() {
 }
 
 #[test]
+fn frida_ps_follows_a_custom_frida_override_directory_ahead_of_path() {
+    let harness = Harness::new();
+    let platform = harness.platform();
+
+    // Global PATH holds an older Frida 16 pair.
+    let path_frida = harness.fixture("system-bin", Tool::Frida, "16.5.5");
+    let _path_frida_ps = harness.fixture("system-bin", Tool::FridaPs, "16.5.5");
+    platform.set_path([path_frida.parent().expect("system-bin directory")]);
+
+    // A separate venv holds Frida 17.31.0 beside its matching frida-ps.
+    let venv_frida = harness.fixture("venv-bin", Tool::Frida, "17.31.0");
+    let venv_frida_ps = harness.fixture("venv-bin", Tool::FridaPs, "17.31.0");
+
+    let resolver = harness.toolchain();
+    resolver.set_override(Tool::Frida, Some(venv_frida.clone()));
+
+    let snapshot = resolver.snapshot();
+    let frida = snapshot.binding(Tool::Frida).expect("frida resolves");
+    let frida_ps = snapshot.binding(Tool::FridaPs).expect("frida-ps resolves");
+
+    assert_eq!(frida.source, ToolSource::Custom);
+    assert_eq!(frida.path, venv_frida);
+    assert_eq!(frida_ps.source, ToolSource::Custom);
+    assert_eq!(
+        frida_ps.path, venv_frida_ps,
+        "frida-ps must follow the pinned frida directory instead of falling back to PATH"
+    );
+}
+
+#[test]
 fn a_directory_override_is_not_executable_on_every_host() {
     let harness = Harness::new();
     let platform = harness.platform();

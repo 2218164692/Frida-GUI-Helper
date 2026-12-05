@@ -201,7 +201,8 @@ mock.module("../ipc/client.ts", {
         model: "Pixel",
         product: null,
         transportId: null,
-        isAuthorized: true
+        isAuthorized: true,
+        platform: "android"
       }
     ],
     deviceApps: async () => [],
@@ -1105,5 +1106,103 @@ describe("remote connection", () => {
     // No context is built at all, so the refusal is the request guard rather than
     // the server guard: there is nothing to address.
     assert.equal(run.preflightContext(), null);
+  });
+});
+
+describe("gadget connection", () => {
+  /**
+   * Puts the workbench on a Gadget.
+   *
+   * `withDevice` keeps a USB serial selected, which is a real state — the app
+   * under test is a repackaged build, and the phone it came from may still be
+   * plugged in — and is what lets the platform reach the pre-flight context.
+   */
+  function useGadget(withDevice = false): void {
+    workspace.applySettings(
+      settingsDocument({ mode: "gadget", remoteHost: "", token: "" })
+    );
+    if (!withDevice) {
+      device.clearDevices();
+      assert.equal(device.deviceSelectedSerial.value, null);
+    }
+  }
+
+  it("fills the one target a gadget exposes in a single action", () => {
+    run.chooseTarget("pid", "4242");
+    run.setRunMode("spawn");
+
+    run.applyGadgetTarget();
+
+    assert.equal(run.runMode.value, "attach");
+    assert.equal(run.runTargetKind.value, "name");
+    assert.equal(run.runTargetValue.value, "Gadget");
+  });
+
+  it("defaults a blank target to Gadget, attach, and the loopback endpoint", async () => {
+    useGadget();
+    run.chooseTarget("name", "   ");
+
+    const request = run.sessionRequest();
+
+    assert.equal(request?.serial, "");
+    assert.equal(request?.remoteHost, "127.0.0.1:27042");
+    assert.equal(request?.isGadget, true);
+    assert.equal(request?.mode, "attach");
+    assert.equal(request?.targetKind, "name");
+    assert.equal(request?.target, "Gadget");
+    assert.equal(run.runCanInject.value, true, "a blank target is complete here");
+
+    const outcome = await run.inject();
+
+    assert.equal(outcome.status, "started");
+    assert.equal(transport.starts.length, 1);
+    assert.equal(transport.starts[0]?.target, "Gadget");
+  });
+
+  it("refuses spawn, because the gadget is already loaded", async () => {
+    useGadget();
+    run.applyGadgetTarget();
+    run.setRunMode("spawn");
+
+    const outcome = await run.inject();
+
+    assert.equal(outcome.status, "unavailable");
+    assert.match(
+      outcome.status === "unavailable" ? outcome.reason : "",
+      /only supports Attach/
+    );
+    assert.equal(transport.starts.length, 0);
+  });
+
+  it("carries isGadget and the empty platform in the pre-flight context", () => {
+    useGadget();
+    run.applyGadgetTarget();
+
+    const context = run.preflightContext();
+
+    assert.equal(context?.serial, "");
+    assert.equal(context?.remoteHost, "127.0.0.1:27042");
+    assert.equal(context?.isGadget, true);
+    assert.equal(context?.platform, null);
+    assert.deepEqual(context?.target, { kind: "name", value: "Gadget" });
+  });
+
+  it("carries the platform of a device that is still plugged in", () => {
+    useGadget(true);
+    run.applyGadgetTarget();
+
+    assert.equal(run.preflightContext()?.platform, "android");
+  });
+
+  it("saves the default gadget target into a profile", async () => {
+    useGadget();
+    run.applyGadgetTarget();
+
+    await run.saveCurrentProfile("Gadget run");
+
+    assert.equal(transport.saves.length, 1);
+    assert.equal(transport.saves[0]?.target, "Gadget");
+    assert.equal(transport.saves[0]?.targetKind, "name");
+    assert.equal(transport.saves[0]?.deviceSerial, "");
   });
 });
