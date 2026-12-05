@@ -103,6 +103,20 @@ const moduleName = {{moduleName}};
 - A rooted device for `frida-server` workflows
 - Matching desktop Frida CLI and Android `frida-server` versions
 
+### NixOS / Home Manager
+
+NixOS users can build and run the Linux package with the repository flake:
+
+```bash
+nix run github:2218164692/Frida-GUI-Helper
+nix develop
+nix build
+```
+
+The flake also exports `homeManagerModules.default`, which installs the desktop
+package and can optionally add `adb`/`fastboot`. See
+[`nix/README.md`](nix/README.md) for module options and platform limits.
+
 ## Distribution
 
 Every release publishes two Windows x64 artifacts built from the same binary,
