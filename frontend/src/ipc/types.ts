@@ -314,14 +314,31 @@ export interface DeviceAppsRequest {
   includeSystem?: boolean;
 }
 
+/**
+ * A request that may resolve a remote endpoint instead of a USB serial.
+ *
+ * The Rust boundary defaults `serial` to `""` and accepts a blank one only when
+ * the request names a `remoteHost` or the saved connection is remote
+ * (`ConnectionSettings::resolve`), so the marker is optional rather than a
+ * required string a caller has to invent a value for.
+ */
+export interface RemoteEndpointFields {
+  /** Remote `frida-server` endpoint (`host:port`); overrides the saved one. */
+  remoteHost?: string | null;
+  /** Bearer token that endpoint requires. A secret: never logged, never echoed. */
+  token?: string | null;
+}
+
 /** `device_processes` request. */
-export interface DeviceProcessesRequest {
-  serial: string;
+export interface DeviceProcessesRequest extends RemoteEndpointFields {
+  /** Device serial; required unless a remote endpoint is resolved. */
+  serial?: string;
 }
 
 /** `server_status` request. */
-export interface ServerStatusRequest {
-  serial: string;
+export interface ServerStatusRequest extends RemoteEndpointFields {
+  /** Device serial; required unless a remote endpoint is resolved. */
+  serial?: string;
   remotePath?: string | null;
 }
 
@@ -359,7 +376,14 @@ export type ExitReason = "stopped" | "cancelled" | "completed" | "failed";
  */
 export interface SessionInfo {
   sessionId: string;
+  /** Device serial, or `remote:<host>` for a session that connects remotely. */
   serial: string;
+  /**
+   * Remote `frida-server` endpoint, when the session connects over the network.
+   *
+   * Omitted by the Rust side for a USB session; the token never appears here.
+   */
+  remoteHost?: string;
   mode: InjectMode;
   targetKind: SessionTargetKind;
   target: string;
@@ -411,8 +435,9 @@ export interface SessionLogEntry {
 }
 
 /** `session_start` request. */
-export interface SessionStartRequest {
-  serial: string;
+export interface SessionStartRequest extends RemoteEndpointFields {
+  /** Device serial; required unless a remote endpoint is resolved. */
+  serial?: string;
   mode: InjectMode;
   targetKind: SessionTargetKind;
   target: string;
@@ -513,8 +538,9 @@ export interface TargetRequest {
 }
 
 /** `preflight_run` request — also the `context` of a repair. */
-export interface PreflightRequest {
-  serial: string;
+export interface PreflightRequest extends RemoteEndpointFields {
+  /** Device serial; required unless a remote endpoint is resolved. */
+  serial?: string;
   mode?: "attach" | "spawn" | null;
   target?: TargetRequest | null;
   serverPath?: string | null;
@@ -686,6 +712,24 @@ export interface ToolchainSettings {
   fridaOverride?: string;
 }
 
+/** Mirrors `storage::ConnectionMode`. */
+export type ConnectionMode = "usb" | "remote";
+
+/**
+ * Mirrors `storage::ConnectionSettings` — where sessions connect.
+ *
+ * Both address fields are plain strings, not a parsed URL: the value is handed to
+ * the Frida CLI verbatim (`-H <host> --token <token>`), so a typo is rejected
+ * where it is used instead of being silently "fixed" here.
+ */
+export interface ConnectionSettings {
+  mode: ConnectionMode;
+  /** `host:port` of a remote `frida-server`; empty in USB mode. */
+  remoteHost: string;
+  /** Bearer token the remote server requires. Empty when it requires none. */
+  token: string;
+}
+
 /** Mirrors `storage::Settings`. */
 export interface Settings {
   toolchain: ToolchainSettings;
@@ -701,6 +745,12 @@ export interface Settings {
    * `stores/workspace.ts` preserves whatever it read on every save.
    */
   mcp?: McpSettings;
+  /**
+   * USB or remote connection. Optional for the same reason as `mcp`: an older
+   * fixture omits it, `stores/workspace.ts` normalises it to USB on read, and the
+   * Rust side defaults a missing block to USB.
+   */
+  connection?: ConnectionSettings;
 }
 
 /* -------------------------------------------------------------------------- */
@@ -939,6 +989,64 @@ export interface OperationRequest {
 }
 
 /* -------------------------------------------------------------------------- */
+/* Updater and external links                                                 */
+/* -------------------------------------------------------------------------- */
+
+/** `app_open_url` request — one of the updater's two allowlisted origins. */
+export interface OpenUrlRequest {
+  url: string;
+}
+
+/** Mirrors `core::updater::UpdateCheckResult` — the newest published release. */
+export interface UpdateCheckResult {
+  /** The version this build reports. */
+  currentVersion: string;
+  /** The newest published version, without its leading `v`. */
+  latestVersion: string;
+  updateAvailable: boolean;
+  releaseName: string;
+  /** The release's page on GitHub. */
+  releaseUrl: string;
+  /** RFC 3339 publication timestamp, verbatim from GitHub. */
+  publishedAt: string;
+  /** Release notes, as Markdown. Rendered as plain pre-wrapped text. */
+  notes: string;
+  installerName: string;
+  installerUrl: string;
+  /** Declared size of the installer asset, in bytes; zero when unknown. */
+  installerSize: number;
+  sha256SumsUrl: string;
+}
+
+/**
+ * Mirrors `core::updater::UpdateInstallRequest`.
+ *
+ * Every field is echoed from the {@link UpdateCheckResult} the user just saw, so
+ * the installer is identified by name and digest rather than by "the newest one".
+ */
+export interface UpdateInstallRequest {
+  version: string;
+  /** File name of the asset; also the digest list's key. */
+  installerName: string;
+  installerUrl: string;
+  sha256SumsUrl: string;
+  releaseUrl: string;
+}
+
+/** Mirrors `core::updater::UpdateInstallOutcome` — one verified download. */
+export interface UpdateInstallOutcome {
+  version: string;
+  /** Where the verified installer was written. */
+  installerPath: string;
+  /** The SHA-256 that was verified, lowercase hex. */
+  sha256: string;
+  /** Whether the installer was started. `false` where the user must run it. */
+  launched: boolean;
+  /** The release page, so the UI can offer it either way. */
+  releaseUrl: string;
+}
+
+/* -------------------------------------------------------------------------- */
 /* Command map                                                                */
 /* -------------------------------------------------------------------------- */
 
@@ -951,6 +1059,10 @@ export interface OperationRequest {
  */
 export interface Commands {
   get_app_info: { request: null; response: AppInfo };
+  app_open_url: { request: OpenUrlRequest; response: null };
+
+  update_check: { request: null; response: UpdateCheckResult };
+  update_install: { request: UpdateInstallRequest; response: UpdateInstallOutcome };
 
   toolchain_snapshot: { request: null; response: ToolchainSnapshot };
   toolchain_set_override: {

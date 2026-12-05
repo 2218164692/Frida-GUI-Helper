@@ -7,11 +7,21 @@ use std::path::{Path, PathBuf};
 
 use super::test_support::{Harness, Reply, FRIDA_VERSION, SERIAL};
 use super::{
-    versions_match, Adb, RootProbe, ServerStartRequest, ServerState, DEFAULT_SERVER_PATH,
-    SERVER_LOG_PATH,
+    validate_remote_host, versions_match, Adb, RootProbe, ServerStartRequest, ServerState,
+    DEFAULT_SERVER_PATH, SERVER_LOG_PATH,
 };
 use crate::error::{AppError, ErrorCode, RecoveryKind};
 use crate::events::EventName;
+use crate::platform::fake::ProbeResponse;
+
+/// Adds a `frida-ps` executable to the harness PATH and resolves it.
+fn with_frida_ps(harness: &Harness) {
+    let _ = harness.platform().write_executable("bin", "frida-ps");
+    harness
+        .platform()
+        .set_probe("frida-ps", ProbeResponse::Ok(FRIDA_VERSION.to_owned()));
+    harness.toolchain().invalidate();
+}
 
 /// The `adb devices -l` listing every device test starts from.
 fn device_listing() -> Reply {
@@ -292,6 +302,241 @@ async fn processes_report_the_first_failure_when_both_commands_fail() {
     let error = harness.adb().processes(SERIAL).await.unwrap_err();
 
     assert_eq!(error.code, ErrorCode::DeviceUnauthorized);
+}
+
+#[tokio::test]
+async fn a_restricted_ps_list_falls_back_to_the_frida_server_processes() {
+    let harness = Harness::new();
+    with_frida_ps(&harness);
+    harness
+        .executor()
+        .reply("shell ps -A", Reply::ok("USER PID NAME\nroot 1 init\n"))
+        .reply(
+            "frida-ps -D R58M1234AB",
+            Reply::ok(
+                "     PID  Name\n\
+                 ----  --------------------\n\
+                  1    init\n\
+                  4321 com.example.app\n\
+                  4322 com.example.app:worker\n",
+            ),
+        );
+
+    let processes = harness
+        .adb()
+        .processes(SERIAL)
+        .await
+        .expect("the server list is used");
+
+    assert_eq!(processes.len(), 3);
+    assert_eq!(
+        processes
+            .iter()
+            .map(|process| process.name.as_str())
+            .collect::<Vec<_>>(),
+        ["com.example.app", "com.example.app:worker", "init"]
+    );
+    assert!(harness.executor().saw("frida-ps -D R58M1234AB"));
+}
+
+#[tokio::test]
+async fn a_short_ps_list_is_kept_when_frida_ps_has_nothing_more() {
+    let harness = Harness::new();
+    with_frida_ps(&harness);
+    harness
+        .executor()
+        .reply(
+            "shell ps -A",
+            Reply::ok("USER PID NAME\nroot 1 init\nu0_a10 4321 com.example.app\n"),
+        )
+        .reply(
+            "frida-ps -D R58M1234AB",
+            Reply::ok("PID Name\n--- ----\n12 init\n"),
+        );
+
+    let processes = harness.adb().processes(SERIAL).await.expect("a list");
+
+    assert_eq!(
+        processes.len(),
+        2,
+        "the ADB answer is not replaced by a worse one"
+    );
+    assert!(processes
+        .iter()
+        .any(|process| process.name == "com.example.app"));
+}
+
+#[tokio::test]
+async fn a_host_without_frida_ps_keeps_the_adb_process_list() {
+    let harness = Harness::new();
+    harness
+        .executor()
+        .reply("shell ps -A", Reply::ok("USER PID NAME\nroot 1 init\n"));
+
+    let processes = harness.adb().processes(SERIAL).await.expect("a list");
+
+    assert_eq!(processes.len(), 1);
+    assert_eq!(processes[0].name, "init");
+    assert!(!harness.executor().saw("frida-ps"));
+}
+
+#[tokio::test]
+async fn frida_ps_lists_a_remote_endpoint_with_its_token() {
+    let harness = Harness::new();
+    with_frida_ps(&harness);
+    harness.executor().reply(
+        "frida-ps -H 127.0.0.1:7891",
+        Reply::ok("     PID  Name\n    ----  --------\n    1234  com.example.app\n"),
+    );
+
+    let processes = harness
+        .adb()
+        .frida_processes(None, Some(" 127.0.0.1:7891 "), Some(" secret "))
+        .await
+        .expect("the remote list answers");
+
+    assert_eq!(processes.len(), 1);
+    assert_eq!(processes[0].pid, 1234);
+    assert_eq!(processes[0].package.as_deref(), Some("com.example.app"));
+    assert!(
+        harness
+            .executor()
+            .saw("frida-ps -H 127.0.0.1:7891 --token secret"),
+        "the endpoint and the token are one argument each: {:?}",
+        harness.executor().calls()
+    );
+}
+
+#[tokio::test]
+async fn frida_ps_over_usb_uses_d_and_omits_a_blank_token() {
+    let harness = Harness::new();
+    with_frida_ps(&harness);
+    harness.executor().reply(
+        "frida-ps -D R58M1234AB",
+        Reply::ok("PID Name\n--- ----\n42 init\n"),
+    );
+
+    harness
+        .adb()
+        .frida_processes(Some(SERIAL), None, Some("   "))
+        .await
+        .expect("the USB list answers");
+
+    let calls = harness.executor().calls();
+    assert_eq!(calls, ["frida-ps -D R58M1234AB"], "{calls:?}");
+    assert!(!calls.iter().any(|call| call.contains("--token")));
+}
+
+#[tokio::test]
+async fn a_remote_endpoint_with_a_shell_metacharacter_never_reaches_a_child() {
+    let harness = Harness::new();
+    with_frida_ps(&harness);
+
+    for host in [
+        "127.0.0.1:7891;id",
+        "host|sh",
+        "host`id`",
+        "host$HOME",
+        "host name",
+    ] {
+        let error = harness
+            .adb()
+            .frida_processes(None, Some(host), None)
+            .await
+            .expect_err("the endpoint is refused");
+        assert_eq!(error.code, ErrorCode::DeviceNotFound, "{host}");
+    }
+
+    assert!(harness.executor().calls().is_empty());
+}
+
+#[tokio::test]
+async fn remote_server_status_reports_a_running_matching_server() {
+    let harness = Harness::new();
+    with_frida_ps(&harness);
+    harness.executor().reply(
+        "frida-ps -H 127.0.0.1:7891",
+        Reply::ok("PID Name\n--- ----\n42 com.example.app\n"),
+    );
+
+    let status = harness
+        .adb()
+        .remote_server_status("127.0.0.1:7891", Some("secret"))
+        .await
+        .expect("a status is always reported");
+
+    assert_eq!(status.state, ServerState::Running);
+    assert_eq!(status.path.as_deref(), Some("remote://127.0.0.1:7891"));
+    assert_eq!(status.cli_version.as_deref(), Some(FRIDA_VERSION));
+    assert_eq!(status.server_version.as_deref(), Some(FRIDA_VERSION));
+    assert!(status.version_match);
+    assert!(status.is_ready());
+    assert_eq!(status.error, None);
+}
+
+#[tokio::test]
+async fn remote_server_status_reports_stopped_without_leaking_the_token() {
+    let harness = Harness::new();
+    with_frida_ps(&harness);
+    harness.executor().reply(
+        "frida-ps -H 127.0.0.1:7891",
+        Reply::fail("Failed to connect: authentication rejected for token secret\n"),
+    );
+
+    let status = harness
+        .adb()
+        .remote_server_status("127.0.0.1:7891", Some("secret"))
+        .await
+        .expect("an unreachable endpoint is not an error");
+
+    assert_eq!(status.state, ServerState::Stopped);
+    assert_eq!(status.server_version, None);
+    assert!(!status.version_match);
+    let error = status.error.expect("the reason is reported");
+    assert!(
+        !error.contains("secret"),
+        "the token must never reach a status: {error}"
+    );
+    assert!(error.contains("127.0.0.1:7891"), "{error}");
+}
+
+#[test]
+fn validate_remote_host_trims_and_refuses_unsafe_values() {
+    assert_eq!(
+        validate_remote_host("  127.0.0.1:7891 ").expect("valid"),
+        "127.0.0.1:7891"
+    );
+    assert_eq!(
+        validate_remote_host("frida.example.com").expect("valid"),
+        "frida.example.com"
+    );
+
+    for host in [
+        "",
+        "   ",
+        "host name",
+        "host\ttab",
+        "host\u{0}nul",
+        "host;id",
+        "host&id",
+        "host|id",
+        "host$HOME",
+        "host`id`",
+        "host\"quoted\"",
+        "host'quoted'",
+        "host<redirect",
+        "host>redirect",
+    ] {
+        let error = validate_remote_host(host).expect_err("the endpoint is refused");
+        assert_eq!(error.code, ErrorCode::DeviceNotFound, "{host:?}");
+        if !host.trim().is_empty() {
+            assert!(
+                !error.message.contains(host.trim()),
+                "the rejected value is not echoed back: {}",
+                error.message
+            );
+        }
+    }
 }
 
 #[tokio::test]

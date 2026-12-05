@@ -81,6 +81,8 @@ pub struct FakePlatform {
     path_dirs: Mutex<Vec<PathBuf>>,
     terminated: Mutex<Vec<u32>>,
     revealed: Mutex<Vec<PathBuf>>,
+    opened_urls: Mutex<Vec<String>>,
+    launched_installers: Mutex<Vec<PathBuf>>,
     probes: Mutex<BTreeMap<String, PathBuf>>,
     commands: Mutex<Vec<PathBuf>>,
     refuse_private: AtomicBool,
@@ -123,6 +125,8 @@ impl FakePlatform {
             path_dirs: Mutex::new(Vec::new()),
             terminated: Mutex::new(Vec::new()),
             revealed: Mutex::new(Vec::new()),
+            opened_urls: Mutex::new(Vec::new()),
+            launched_installers: Mutex::new(Vec::new()),
             probes: Mutex::new(BTreeMap::new()),
             commands: Mutex::new(Vec::new()),
             refuse_private: AtomicBool::new(false),
@@ -299,6 +303,18 @@ impl FakePlatform {
     #[must_use]
     pub fn revealed_paths(&self) -> Vec<PathBuf> {
         self.lock(&self.revealed).clone()
+    }
+
+    /// Every URL this fake was asked to open, in request order.
+    #[must_use]
+    pub fn opened_urls(&self) -> Vec<String> {
+        self.lock(&self.opened_urls).clone()
+    }
+
+    /// Every installer path this fake was asked to launch, in request order.
+    #[must_use]
+    pub fn launched_installers(&self) -> Vec<PathBuf> {
+        self.lock(&self.launched_installers).clone()
     }
 
     fn env(&self) -> MutexGuard<'_, BTreeMap<String, String>> {
@@ -480,6 +496,21 @@ impl Platform for FakePlatform {
 
     fn reveal(&self, path: &Path) -> Result<(), AppError> {
         self.lock(&self.revealed).push(path.to_path_buf());
+        Ok(())
+    }
+
+    fn open_url(&self, url: &str) -> Result<(), AppError> {
+        // Recorded, never spawned: an updater test that really opened a browser
+        // would reach the network and take the developer's focus with it.
+        self.lock(&self.opened_urls).push(url.to_owned());
+        Ok(())
+    }
+
+    fn launch_installer(&self, path: &Path) -> Result<(), AppError> {
+        // Recorded, not executed: the assertion is which verified artifact was
+        // handed over, not what an installer would do to the host.
+        self.lock(&self.launched_installers)
+            .push(path.to_path_buf());
         Ok(())
     }
 

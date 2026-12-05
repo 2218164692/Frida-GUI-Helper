@@ -10,6 +10,7 @@ use crate::core::adb::test_support::{Harness, Reply, FRIDA_VERSION, SERIAL};
 use crate::core::adb::DEFAULT_SERVER_PATH;
 use crate::core::toolchain::Abi;
 use crate::error::ErrorCode;
+use crate::platform::fake::ProbeResponse;
 
 /// One attached, authorized device.
 const DEVICE_ROW: &str = "List of devices attached\n\
@@ -986,4 +987,132 @@ async fn no_packaging_probe_runs_without_a_reachable_device() {
         ["adb devices -l"],
         "no probe may follow a failed device check"
     );
+}
+
+/// Adds a `frida-ps` executable to the harness PATH and resolves it.
+fn with_frida_ps(harness: &Harness) {
+    let _ = harness.platform().write_executable("bin", "frida-ps");
+    harness
+        .platform()
+        .set_probe("frida-ps", ProbeResponse::Ok(FRIDA_VERSION.to_owned()));
+    harness.toolchain().invalidate();
+}
+
+/// A context that attaches to the example app on a remote endpoint.
+fn remote_context(host: &str) -> PreflightContext {
+    PreflightContext::new("")
+        .with_remote_host(host)
+        .with_token("secret")
+        .with_target(Target::new(TargetKind::Package, "com.example.app"))
+}
+
+#[tokio::test]
+async fn a_remote_endpoint_passes_all_seven_checks_without_adb() {
+    let harness = Harness::new();
+    with_frida_ps(&harness);
+    harness.executor().reply(
+        "frida-ps -H 127.0.0.1:7891",
+        Reply::ok(
+            "     PID  Name\n\
+             ----  --------------------\n\
+             4321  com.example.app\n",
+        ),
+    );
+
+    let report = engine(&harness)
+        .run(&remote_context(" 127.0.0.1:7891 "))
+        .await;
+
+    assert!(report.ready, "the remote endpoint is ready: {report:?}");
+    assert_eq!(report.device_serial, "remote:127.0.0.1:7891");
+    assert_eq!(
+        report
+            .checks
+            .iter()
+            .map(|check| check.id.as_str())
+            .collect::<Vec<_>>(),
+        [
+            "device",
+            "root",
+            "abi",
+            "cli",
+            "server-binary",
+            "server",
+            "target"
+        ]
+    );
+    assert_eq!(
+        report.server_path.as_deref(),
+        Some("remote://127.0.0.1:7891")
+    );
+    assert_eq!(report.cli_version.as_deref(), Some(FRIDA_VERSION));
+    assert_eq!(report.server_version.as_deref(), Some(FRIDA_VERSION));
+    assert!(report.target_available);
+
+    let calls = harness.executor().calls();
+    assert!(
+        calls.iter().all(|call| call.starts_with("frida-ps -H")),
+        "a remote run never reaches adb: {calls:?}"
+    );
+    assert!(calls.iter().any(|call| call.contains("--token secret")));
+}
+
+#[tokio::test]
+async fn a_remote_endpoint_that_does_not_answer_fails_only_the_server_check() {
+    let harness = Harness::new();
+    with_frida_ps(&harness);
+    harness.executor().reply(
+        "frida-ps -H 127.0.0.1:7891",
+        Reply::fail("Failed to connect: unable to connect to remote frida-server\n"),
+    );
+
+    let report = engine(&harness)
+        .run(&remote_context("127.0.0.1:7891"))
+        .await;
+
+    assert!(!report.ready);
+    assert_eq!(
+        report
+            .check(CheckId::Server)
+            .expect("the server check")
+            .status,
+        CheckStatus::Fail
+    );
+    assert_eq!(
+        report
+            .check(CheckId::Device)
+            .expect("the device check")
+            .status,
+        CheckStatus::Pass
+    );
+    assert!(report.failures().iter().all(|check| check
+        .action
+        .as_deref()
+        .is_some_and(|action| !action.is_empty())));
+}
+
+#[tokio::test]
+async fn a_malformed_remote_endpoint_fails_the_first_check_and_stops() {
+    let harness = Harness::new();
+
+    let report = engine(&harness)
+        .run(&remote_context("127.0.0.1:7891;id"))
+        .await;
+
+    assert!(!report.ready);
+    assert_eq!(
+        report
+            .check(CheckId::Device)
+            .expect("the device check")
+            .status,
+        CheckStatus::Fail
+    );
+    assert!(harness.executor().calls().is_empty());
+    for check in &report.checks[1..] {
+        assert!(
+            check.message.contains("Not checked"),
+            "{} must be reported as skipped",
+            check.id.as_str()
+        );
+    }
 }

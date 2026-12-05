@@ -15,3 +15,4 @@ pub mod script_hub;
 pub mod script_params;
 pub mod storage;
 pub mod toolchain;
+pub mod updater;

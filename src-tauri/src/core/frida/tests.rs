@@ -745,6 +745,67 @@ async fn an_unrenderable_request_never_writes_a_script_or_spawns_a_process() {
 }
 
 #[tokio::test]
+async fn a_remote_session_records_the_host_and_never_the_token() {
+    let harness = Harness::new();
+    let mut remote = Harness::request(COMPLETED);
+    // The stub CLI switches on the argument that follows the transport flag, so
+    // `ok` is what selects its behaviour whether that flag is `-D` or `-H`.
+    remote.serial = String::new();
+    remote.remote_host = Some(COMPLETED.to_owned());
+    remote.token = Some("s3cret-remote-token".to_owned());
+
+    let info = harness.start_with(remote).await;
+
+    assert_eq!(info.serial, format!("remote:{COMPLETED}"));
+    assert_eq!(info.remote_host.as_deref(), Some(COMPLETED));
+
+    // The wire DTO is what the webview, an event observer, and a bundle see: the
+    // token must not be reachable through any of them.
+    let encoded = serde_json::to_value(&info).expect("the DTO serialises");
+    assert_eq!(encoded["remoteHost"], json!(COMPLETED));
+    assert_eq!(
+        encoded.get("token"),
+        None,
+        "the token is not part of the DTO"
+    );
+    assert!(
+        !encoded.to_string().contains("s3cret-remote-token"),
+        "no field leaks the token"
+    );
+
+    let emitted = harness
+        .sink
+        .events()
+        .into_iter()
+        .map(|event| event.into_body().to_string())
+        .collect::<Vec<_>>()
+        .join("\n");
+    assert!(
+        !emitted.contains("s3cret-remote-token"),
+        "no emitted event leaks the token"
+    );
+}
+
+#[tokio::test]
+async fn a_remote_session_without_a_serial_is_accepted_over_h() {
+    let harness = Harness::new();
+    let mut remote = Harness::request(COMPLETED);
+    remote.serial = "   ".to_owned();
+    remote.remote_host = Some(COMPLETED.to_owned());
+
+    let info = harness.start_with(remote).await;
+
+    assert_eq!(info.serial, format!("remote:{COMPLETED}"));
+    assert!(
+        harness
+            .updated_events(&info.session_id)
+            .iter()
+            .any(|body| body["serial"] == json!(format!("remote:{COMPLETED}"))),
+        "the session event carries the remote display key"
+    );
+}
+
+#[tokio::test]
 async fn an_invalid_request_is_refused_before_any_process() {
     let harness = Harness::new();
 

@@ -97,6 +97,11 @@ function navigate(action: NavigationAction): void {
       // panel that collects it rather than inventing one.
       openSettings("diagnostics");
       return;
+    case "check-updates":
+      // The About tab owns the release check, so the row opens it there: a
+      // palette row that fired a network call invisibly would be a surprise.
+      openSettings("about");
+      return;
   }
 }
 

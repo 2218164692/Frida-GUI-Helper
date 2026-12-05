@@ -1369,7 +1369,13 @@ async fn scripts_and_hub_templates_publish_their_safety_verdict() {
 
     let hub = fixture.call("list_hub_templates", json!({})).await;
     let templates = hub["templates"].as_array().expect("templates");
-    assert!(!templates.is_empty());
+    assert_eq!(templates.len(), 16, "the hub ships sixteen templates");
+    let ids: Vec<&str> = templates
+        .iter()
+        .filter_map(|template| template["id"].as_str())
+        .collect();
+    assert!(ids.contains(&"jni-hook"), "{ids:?}");
+    assert!(ids.contains(&"dlopen-hook"), "{ids:?}");
     for template in templates {
         let tier = template["safetyTier"]
             .as_str()
@@ -1397,4 +1403,246 @@ async fn scripts_and_hub_templates_publish_their_safety_verdict() {
         .to_owned();
     assert!(description.contains("safetyTier"), "{description}");
     assert!(description.contains("safetyNotes"), "{description}");
+}
+
+#[tokio::test]
+async fn the_remote_connection_token_is_redacted_round_tripped_and_clearable() {
+    let fixture = Fixture::start(false).await;
+
+    let saved = fixture
+        .tool(
+            "update_settings",
+            json!({"connection": {
+                "mode": "remote",
+                "remoteHost": "127.0.0.1:7891",
+                "token": "remote-s3cret",
+            }}),
+        )
+        .await;
+    assert_eq!(saved["isError"], json!(false), "{saved}");
+    let connection = &saved["structuredContent"]["settings"]["connection"];
+    assert_eq!(connection["mode"], json!("remote"));
+    assert_eq!(connection["remoteHost"], json!("127.0.0.1:7891"));
+    assert_eq!(
+        connection["token"],
+        json!(crate::core::mcp::tools::REDACTED_TOKEN),
+        "the remote token is a secret in every tool response"
+    );
+
+    // A client that echoes the redacted payload back must not overwrite the
+    // token with the marker.
+    let echoed = fixture
+        .tool("update_settings", json!({"connection": connection.clone()}))
+        .await;
+    assert_eq!(echoed["isError"], json!(false), "{echoed}");
+    let after_echo = fixture.tool("get_settings", json!({})).await;
+    assert_eq!(
+        after_echo["structuredContent"]["connection"]["token"],
+        json!(crate::core::mcp::tools::REDACTED_TOKEN),
+        "a token in force is still configured after a redacted round-trip"
+    );
+
+    // An explicit empty string is how a caller clears it.
+    let cleared = fixture
+        .tool("update_settings", json!({"connection": {"token": ""}}))
+        .await;
+    assert_eq!(cleared["isError"], json!(false), "{cleared}");
+    let after_clear = fixture.tool("get_settings", json!({})).await;
+    assert_eq!(
+        after_clear["structuredContent"]["connection"]["token"],
+        json!(""),
+        "an empty token reports as empty, so a caller can tell it is unset"
+    );
+    assert_eq!(
+        after_clear["structuredContent"]["connection"]["mode"],
+        json!("remote"),
+        "clearing the token does not change the mode"
+    );
+
+    let status = fixture.tool("get_workbench_status", json!({})).await;
+    assert_eq!(
+        status["structuredContent"]["settings"]["connectionMode"],
+        json!("remote")
+    );
+
+    // The schema advertises the block, so a client that validates its payload
+    // against it does not have to guess that `connection` is accepted.
+    let catalog = fixture.rpc("tools/list", json!({})).await;
+    let schema = catalog["tools"]
+        .as_array()
+        .expect("tools")
+        .iter()
+        .find(|tool| tool["name"] == json!("update_settings"))
+        .and_then(|tool| tool.get("inputSchema"))
+        .expect("update_settings is advertised");
+    assert_eq!(
+        schema["properties"]["connection"]["properties"]["mode"]["enum"],
+        json!(["usb", "remote"])
+    );
+    assert!(schema["properties"]["connection"]["properties"]["token"].is_object());
+}
+
+/// A fixture whose `frida-ps` resolves and whose `frida` CLI is the transcript
+/// stub, so a remote call has the two programs it actually needs.
+async fn remote_fixture() -> Fixture {
+    let stub = super::cli_stub();
+    let fixture = Fixture::configured(false, move |platform| {
+        let _ = platform.write_executable("bin", "frida-ps");
+        platform.set_probe(
+            "frida-ps",
+            ProbeResponse::Ok(crate::core::adb::test_support::FRIDA_VERSION.to_owned()),
+        );
+        let _ = platform.set_command_script("frida", &stub);
+    })
+    .await;
+    fixture.executor.reply(
+        "frida-ps -H 127.0.0.1:7891",
+        Reply::ok("  PID  Name\n-----  ----\n 4242  com.example.app\n"),
+    );
+    fixture
+}
+
+#[tokio::test]
+async fn remote_mode_tools_work_without_a_serial_and_keep_the_token_secret() {
+    let fixture = remote_fixture().await;
+
+    // With neither a serial nor an endpoint there is nothing to ask.
+    let refused = fixture
+        .refuse("list_processes", json!({"token": "tok-remote"}))
+        .await;
+    assert_eq!(
+        refused["code"],
+        json!("params_invalid"),
+        "a token alone names no endpoint: {refused}"
+    );
+
+    let processes = fixture
+        .call(
+            "list_processes",
+            json!({"remoteHost": "127.0.0.1:7891", "token": "tok-remote"}),
+        )
+        .await;
+    assert_eq!(processes["ok"], json!(true), "{processes}");
+    assert_eq!(processes["serial"], json!("remote:127.0.0.1:7891"));
+    assert_eq!(processes["remoteHost"], json!("127.0.0.1:7891"));
+    assert_eq!(processes["total"], json!(1), "{processes}");
+    assert_eq!(processes["processes"][0]["pid"], json!(4242));
+
+    let call = fixture
+        .executor
+        .calls()
+        .into_iter()
+        .find(|call| call.contains("frida-ps"))
+        .expect("frida-ps was asked");
+    assert!(call.contains("-H 127.0.0.1:7891"), "{call}");
+    assert!(call.contains("--token tok-remote"), "{call}");
+    assert!(
+        fixture
+            .diagnostics
+            .logs()
+            .secrets()
+            .iter()
+            .any(|secret| secret == "tok-remote"),
+        "the token is registered with the log ring before it is used"
+    );
+
+    let report = fixture
+        .call(
+            "run_preflight",
+            json!({"remoteHost": "127.0.0.1:7891", "token": "tok-remote"}),
+        )
+        .await;
+    assert_eq!(report["ok"], json!(true), "{report}");
+    assert_eq!(report["deviceSerial"], json!("remote:127.0.0.1:7891"));
+    assert_eq!(
+        report["checks"].as_array().map(Vec::len),
+        Some(7),
+        "a remote run reports the same seven checks: {report}"
+    );
+
+    // The schemas advertise the endpoint, so an agent sees that `serial` is not
+    // required in remote mode.
+    let catalog = fixture.rpc("tools/list", json!({})).await;
+    for name in [
+        "list_processes",
+        "get_server_status",
+        "run_preflight",
+        "start_session",
+    ] {
+        let schema = catalog["tools"]
+            .as_array()
+            .expect("tools")
+            .iter()
+            .find(|tool| tool["name"] == json!(name))
+            .and_then(|tool| tool.get("inputSchema"))
+            .unwrap_or_else(|| panic!("{name} is advertised"));
+        assert!(
+            schema["properties"]["remoteHost"].is_object()
+                && schema["properties"]["token"].is_object(),
+            "{name} advertises remoteHost and token: {schema}"
+        );
+        assert!(
+            schema["required"]
+                .as_array()
+                .is_none_or(|required| !required.contains(&json!("serial"))),
+            "{name} does not require a serial: {schema}"
+        );
+    }
+}
+
+#[tokio::test]
+async fn a_saved_remote_connection_answers_without_repeating_the_endpoint() {
+    let fixture = remote_fixture().await;
+    let saved = fixture
+        .tool(
+            "update_settings",
+            json!({"connection": {
+                "mode": "remote",
+                "remoteHost": "127.0.0.1:7891",
+                "token": "saved-tok",
+            }}),
+        )
+        .await;
+    assert_eq!(saved["isError"], json!(false), "{saved}");
+
+    let status = fixture.call("get_server_status", json!({})).await;
+    assert_eq!(status["ok"], json!(true), "{status}");
+    assert_eq!(status["path"], json!("remote://127.0.0.1:7891"));
+    assert_eq!(status["state"], json!("running"));
+
+    let started = fixture
+        .call(
+            "start_session",
+            json!({
+                "mode": "attach",
+                "targetKind": "pid",
+                "target": "4242",
+                "scriptSource": "console.log('hi');",
+                "waitForReadyMs": 0,
+            }),
+        )
+        .await;
+    assert_eq!(started["ok"], json!(true), "{started}");
+    assert_eq!(
+        started["session"]["serial"],
+        json!("remote:127.0.0.1:7891"),
+        "a remote session is filed under its endpoint"
+    );
+    assert!(
+        fixture
+            .diagnostics
+            .logs()
+            .secrets()
+            .iter()
+            .any(|secret| secret == "saved-tok"),
+        "the inherited token is registered as a secret too"
+    );
+
+    let call = fixture
+        .executor
+        .calls()
+        .into_iter()
+        .find(|call| call.contains("frida-ps"))
+        .expect("the remote server was asked");
+    assert!(call.contains("--token saved-tok"), "{call}");
 }

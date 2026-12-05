@@ -30,6 +30,8 @@ pub(crate) struct Harness {
     pub(crate) executor: std::sync::Arc<crate::core::adb::test_support::FakeExecutor>,
     /// Everything the sink was asked to emit.
     pub(crate) emitted: std::sync::Arc<crate::events::RecordingEventSink>,
+    /// The updater's offline transport, so a check or an install is scriptable.
+    pub(crate) updater_transport: std::sync::Arc<crate::core::updater::FakeUpdateTransport>,
 }
 
 impl Harness {
@@ -51,6 +53,7 @@ impl Harness {
             share,
             executor,
             emitted,
+            updater_transport,
         } = fakes;
 
         let app = mock_builder()
@@ -66,6 +69,7 @@ impl Harness {
             share,
             executor,
             emitted,
+            updater_transport,
         }
     }
 

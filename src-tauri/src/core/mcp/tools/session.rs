@@ -30,9 +30,9 @@ use super::device::redacted_crash_evidence;
 use super::session_logs::{self, LogFilters};
 use super::ToolOutcome;
 use super::{
-    bounded, bounded_wait, encode, flag, inject_mode, matches_query, ok, optional_str,
-    param_values, params_error, require_str, string_list, string_map, target_kind, timeout_ms,
-    ToolFuture,
+    bounded, bounded_wait, connection, connection_label, encode, flag, inject_mode, matches_query,
+    ok, optional_str, param_values, params_error, require_str, serial_argument, string_list,
+    string_map, target_kind, timeout_ms, ToolFuture,
 };
 
 /// How often a waiting tool re-reads the session state.
@@ -64,7 +64,9 @@ tool_entries! {
         json!({
             "type": "object",
             "properties": {
-                "serial": {"type": "string"},
+                "serial": {"type": "string", "description": "Device serial; omit in remote mode."},
+                "remoteHost": {"type": "string", "description": "Remote frida-server host:port, e.g. 127.0.0.1:7891; overrides the saved connection."},
+                "token": {"type": "string", "description": "Bearer token the remote server requires; a secret, never echoed."},
                 "mode": {"type": "string", "enum": ["attach", "spawn"]},
                 "targetKind": {"type": "string", "enum": ["pid", "package", "name"]},
                 "target": {"type": "string", "description": "A pid, package name, or process name."},
@@ -80,7 +82,7 @@ tool_entries! {
                 "env": {"type": "object", "additionalProperties": {"type": "string"}, "description": "Environment overrides for the spawned CLI."},
                 "collectCrashOnFailure": {"type": "boolean", "default": true, "description": "Collect redacted crash evidence when the attach fails."},
             },
-            "required": ["serial", "mode", "targetKind", "target"],
+            "required": ["mode", "targetKind", "target"],
             "additionalProperties": false,
         }),
         start_session
@@ -98,7 +100,9 @@ tool_entries! {
         json!({
             "type": "object",
             "properties": {
-                "serial": {"type": "string"},
+                "serial": {"type": "string", "description": "Device serial; omit in remote mode."},
+                "remoteHost": {"type": "string", "description": "Remote frida-server host:port; overrides the saved connection."},
+                "token": {"type": "string", "description": "Bearer token the remote server requires; a secret, never echoed."},
                 "mode": {"type": "string", "enum": ["attach", "spawn"]},
                 "targetKind": {"type": "string", "enum": ["pid", "package", "name"]},
                 "target": {"type": "string"},
@@ -123,7 +127,7 @@ tool_entries! {
                 "dedupe": {"type": "boolean", "default": false},
                 "aggregate": {"type": "boolean", "default": false},
             },
-            "required": ["serial", "mode", "targetKind", "target"],
+            "required": ["mode", "targetKind", "target"],
             "additionalProperties": false,
         }),
         run_and_collect
@@ -208,6 +212,8 @@ tool_entries! {
                 "mergeValues": {"type": "boolean", "default": true},
                 "extraArgs": {"type": "array", "items": {"type": "string"}},
                 "env": {"type": "object", "additionalProperties": {"type": "string"}},
+                "remoteHost": {"type": "string", "description": "Replace the session's remote frida-server host:port for this restart."},
+                "token": {"type": "string", "description": "Replace the remote token for this restart; a secret, never echoed."},
                 "waitForReadyMs": {"type": "integer", "minimum": 0, "maximum": 30000, "default": 5000},
                 "collectCrashOnFailure": {"type": "boolean", "default": true},
             },
@@ -259,6 +265,8 @@ tool_entries! {
 /// Everything one injection needs, resolved from the call arguments.
 struct StartArgs {
     serial: String,
+    remote_host: Option<String>,
+    token: Option<String>,
     mode: InjectMode,
     target_kind: TargetKind,
     target: String,
@@ -285,6 +293,8 @@ impl StartArgs {
     fn request(self) -> StartRequest {
         StartRequest {
             serial: self.serial,
+            remote_host: self.remote_host,
+            token: self.token,
             mode: self.mode,
             target_kind: self.target_kind,
             target: self.target,
@@ -307,7 +317,8 @@ struct ResolvedScript {
 
 /// Reads the start-session arguments and resolves the script to inject.
 fn start_args(shared: &Shared, arguments: &Value) -> Result<StartArgs, AppError> {
-    let serial = require_str(arguments, "serial")?.to_owned();
+    let connection = connection(shared, arguments);
+    let serial = connection_label(serial_argument(arguments, &connection)?, &connection);
     let mode = inject_mode(arguments, "mode")?;
     let target_kind = target_kind(arguments, "targetKind")?;
     let target = require_str(arguments, "target")?.to_owned();
@@ -317,6 +328,8 @@ fn start_args(shared: &Shared, arguments: &Value) -> Result<StartArgs, AppError>
 
     Ok(StartArgs {
         serial,
+        remote_host: connection.remote_host,
+        token: connection.token,
         mode,
         target_kind,
         target,
@@ -376,9 +389,17 @@ fn resolve_script(shared: &Shared, arguments: &Value) -> Result<ResolvedScript, 
     ))
 }
 
-/// Refuses to inject when the device has no usable `frida-server`.
-async fn require_server_ready(deps: &McpDeps, serial: &str) -> Result<(), AppError> {
-    let status = deps.adb.server_status(serial, None).await?;
+/// Refuses to inject when the endpoint has no usable `frida-server`.
+async fn require_server_ready(deps: &McpDeps, args: &StartArgs) -> Result<(), AppError> {
+    let serial = args.serial.as_str();
+    let status = match args.remote_host.as_deref() {
+        Some(host) => {
+            deps.adb
+                .remote_server_status(host, args.token.as_deref())
+                .await?
+        }
+        None => deps.adb.server_status(serial, None).await?,
+    };
     if status.is_ready() {
         return Ok(());
     }
@@ -395,15 +416,17 @@ async fn require_server_ready(deps: &McpDeps, serial: &str) -> Result<(), AppErr
         _ => ErrorCode::ServerNotRunning,
     };
 
+    let remedy = if args.remote_host.is_some() {
+        "Check that the remote frida-server is running, that the host:port is reachable, and that the token is right, or run_preflight to diagnose the endpoint first, then retry."
+    } else {
+        "Call start_frida_server to push and launch the matching binary, or run_preflight to diagnose device, root, and version first, then retry."
+    };
+
     Err(AppError::new(
         code,
-        format!(
-            "frida-server is not ready on {serial}, so the injection was not attempted"
-        ),
+        format!("frida-server is not ready on {serial}, so the injection was not attempted"),
     )
-    .with_detail(format!(
-        "{detail}. Call start_frida_server to push and launch the matching binary, or run_preflight to diagnose device, root, and version first, then retry."
-    )))
+    .with_detail(format!("{detail}. {remedy}")))
 }
 
 /// `start_session`.
@@ -415,7 +438,7 @@ fn start_session<'a>(shared: &'a Shared, arguments: &'a Value) -> ToolFuture<'a>
         let warnings = guard_concurrency(deps, &resolved)?;
 
         if resolved.check_server_ready {
-            require_server_ready(deps, &resolved.serial).await?;
+            require_server_ready(deps, &resolved).await?;
         }
 
         let package = resolved.package_hint();
@@ -459,7 +482,7 @@ fn run_and_collect<'a>(shared: &'a Shared, arguments: &'a Value) -> ToolFuture<'
         let warnings = guard_concurrency(deps, &resolved)?;
 
         if resolved.check_server_ready {
-            require_server_ready(deps, &resolved.serial).await?;
+            require_server_ready(deps, &resolved).await?;
         }
 
         let mut session = deps.frida.start(resolved.request()).await?;
@@ -834,6 +857,20 @@ fn restart_overrides(shared: &Shared, arguments: &Value) -> Result<RestartOverri
         overrides.extra_args = Some(string_list(arguments, "extraArgs")?);
     }
     overrides.env = string_map(arguments, "env")?;
+
+    // A restart re-runs the original request, so an endpoint is an *override* of
+    // that request and never an inheritance from the saved settings: falling back
+    // to the saved value would turn a USB session remote just because the save
+    // changed. A token alone re-targets the endpoint the session already uses.
+    if optional_str(arguments, "remoteHost").is_some() {
+        let resolved = connection(shared, arguments);
+        overrides.remote_host = resolved.remote_host;
+        overrides.token = resolved.token;
+    }
+    if let Some(token) = optional_str(arguments, "token") {
+        shared.deps().diagnostics.register_secret(token.clone());
+        overrides.token = Some(token);
+    }
 
     Ok(overrides)
 }

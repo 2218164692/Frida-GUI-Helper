@@ -37,6 +37,7 @@ import {
   workbenchSidebarCollapsed
 } from "../../stores/workbench";
 import DeviceSwitcher from "../device/DeviceSwitcher.vue";
+import RemoteConnectionBadge from "../device/RemoteConnectionBadge.vue";
 import SidebarPanel from "./SidebarPanel.vue";
 
 const SECTION_ICONS: Record<SectionId, Component> = {
@@ -127,6 +128,7 @@ onMounted(() => {
     </div>
 
     <DeviceSwitcher :collapsed="collapsed" />
+    <RemoteConnectionBadge :collapsed="collapsed" />
 
     <div v-if="collapsed" class="mt-3 flex shrink-0 flex-col items-center gap-1 px-1.5">
       <button

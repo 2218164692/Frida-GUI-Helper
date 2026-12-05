@@ -10,7 +10,7 @@ use std::path::{Path, PathBuf};
 use std::process::{Child, Command, Stdio};
 
 use super::{app_dir, find_in_directories, reveal_directory, Platform};
-use crate::error::AppError;
+use crate::error::{AppError, ErrorCode};
 
 /// `CREATE_NO_WINDOW`: the child runs with no console window at all.
 pub const CREATE_NO_WINDOW: u32 = 0x0800_0000;
@@ -147,6 +147,35 @@ impl Platform for WindowsPlatform {
         spawn_detached(&mut command, "Windows Explorer")
     }
 
+    fn open_url(&self, url: &str) -> Result<(), AppError> {
+        let mut command = self.url_command(url);
+        spawn_detached(&mut command, "the browser")
+    }
+
+    fn launch_installer(&self, path: &Path) -> Result<(), AppError> {
+        if !path.is_file() {
+            return Err(
+                AppError::new(ErrorCode::StorageIo, "The downloaded installer is missing")
+                    .with_detail(format!(
+                        "{} is not a file",
+                        path.file_name().map_or_else(
+                            || "the installer".to_owned(),
+                            |name| name.to_string_lossy().into_owned()
+                        )
+                    )),
+            );
+        }
+
+        // The installer runs elevated on its own request; this process never
+        // waits for it and never inspects its exit code, because the user may
+        // keep the wizard open for minutes.
+        let mut command = self.command(path);
+        if let Some(directory) = path.parent() {
+            command.current_dir(directory);
+        }
+        spawn_detached(&mut command, "the installer")
+    }
+
     fn set_private_file_permissions(&self, _path: &Path) -> Result<(), AppError> {
         // Files under the per-user profile already inherit an owner-only ACL;
         // rewriting ACLs here would need a Win32 dependency for no gain.
@@ -160,6 +189,17 @@ impl Platform for WindowsPlatform {
 }
 
 impl WindowsPlatform {
+    /// The browser launch command for `url`.
+    ///
+    /// `rundll32 url.dll,FileProtocolHandler` hands the URL straight to the
+    /// registered protocol handler. `cmd /c start` would parse it as a command
+    /// line instead, where `&` starts a second command.
+    fn url_command(&self, url: &str) -> Command {
+        let mut command = self.command(Path::new("rundll32.exe"));
+        command.arg("url.dll,FileProtocolHandler").arg(url);
+        command
+    }
+
     /// Runs `taskkill /T /F`, hidden, and reports whether the tree was stopped.
     fn taskkill(&self, pid: u32) -> std::io::Result<()> {
         let status = self
@@ -241,6 +281,42 @@ mod tests {
         let status = command.status().expect("the child runs");
 
         assert!(status.success());
+    }
+
+    #[test]
+    fn a_url_is_handed_to_the_protocol_handler_through_no_shell() {
+        let command = WindowsPlatform.url_command("https://linux.do/t/topic/1?a=1&b=2");
+
+        assert_eq!(command.get_program(), "rundll32.exe");
+        assert_eq!(
+            command.get_args().collect::<Vec<_>>(),
+            [
+                "url.dll,FileProtocolHandler",
+                "https://linux.do/t/topic/1?a=1&b=2"
+            ]
+        );
+        assert_eq!(
+            command.get_current_dir(),
+            None,
+            "the working directory must not be inherited from the workbench"
+        );
+    }
+
+    #[test]
+    fn launching_a_missing_installer_is_refused_before_any_process_starts() {
+        let platform = FakePlatform::new();
+        let missing = platform.root().join("cache/updates/gone-setup.exe");
+
+        let error = WindowsPlatform
+            .launch_installer(&missing)
+            .expect_err("a missing installer is a failure");
+
+        assert_eq!(error.code, ErrorCode::StorageIo);
+        assert!(
+            error.message.contains("missing"),
+            "{} should explain the file is gone",
+            error.message
+        );
     }
 
     #[test]

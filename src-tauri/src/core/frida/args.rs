@@ -13,6 +13,7 @@ use std::path::Path;
 
 use serde_json::json;
 
+use crate::core::adb::validate_remote_host;
 use crate::error::{AppError, ErrorCode, RecoveryAction, RecoveryKind};
 
 use super::{InjectMode, StartRequest, TargetKind};
@@ -27,6 +28,19 @@ const RUNTIMES: [&str; 2] = ["qjs", "v8"];
 /// part of a valid script, and `@frida-gui` rendering must see the original text.
 pub(super) fn normalize(mut request: StartRequest) -> Result<StartRequest, AppError> {
     request.serial = request.serial.trim().to_owned();
+    request.remote_host = normalize_remote_host(request.remote_host)?;
+    request.token = normalize_token(request.token)?;
+
+    // A remote session has no USB serial. Filing it under `remote:<host>` keeps
+    // every consumer — the registry, `active_for_target`, the tab, the log key —
+    // working without a second identity, and keeps the CLI from ever falling back
+    // to "the only attached device".
+    if let Some(host) = request.remote_host.as_deref() {
+        if request.serial.is_empty() {
+            request.serial = format!("remote:{host}");
+        }
+    }
+
     if request.serial.is_empty() {
         return Err(AppError::new(
             ErrorCode::DeviceNotFound,
@@ -88,15 +102,64 @@ pub(super) fn normalize(mut request: StartRequest) -> Result<StartRequest, AppEr
     Ok(request)
 }
 
+/// Trims a remote endpoint and validates it, mapping an empty value to `None`.
+fn normalize_remote_host(host: Option<String>) -> Result<Option<String>, AppError> {
+    match host.map(|host| host.trim().to_owned()) {
+        Some(host) if !host.is_empty() => validate_remote_host(&host).map(Some),
+        _ => Ok(None),
+    }
+}
+
+/// Trims a remote token and refuses one a child process cannot carry.
+///
+/// A NUL, a newline, or a carriage return cannot be handed to the CLI as an
+/// argument at all, and silently dropping those characters would send a
+/// different secret than the user pasted.
+fn normalize_token(token: Option<String>) -> Result<Option<String>, AppError> {
+    let Some(token) = token.map(|token| token.trim().to_owned()) else {
+        return Ok(None);
+    };
+
+    if token.is_empty() {
+        return Ok(None);
+    }
+
+    if token.contains(['\0', '\n', '\r']) {
+        return Err(AppError::new(
+            ErrorCode::ParamsInvalid,
+            "The remote frida-server token cannot contain a NUL or a line break",
+        ));
+    }
+
+    Ok(Some(token))
+}
+
 /// Builds the argument vector for one session.
 ///
-/// `-D` is always present: the interface rejects an empty serial first, so the
+/// Exactly one transport flag is present: `-H <host>` for a remote server, or
+/// `-D <serial>` for USB. The interface rejects an empty serial first, so the
 /// CLI can never fall back to "the only attached device".
 pub(super) fn build_args(request: &StartRequest, script: &Path) -> Vec<OsString> {
-    let mut args: Vec<OsString> = Vec::with_capacity(8);
+    let mut args: Vec<OsString> = Vec::with_capacity(10);
 
-    args.push(OsString::from("-D"));
-    args.push(OsString::from(&request.serial));
+    match request.remote_host.as_deref() {
+        Some(host) => {
+            args.push(OsString::from("-H"));
+            args.push(OsString::from(host));
+        }
+        None => {
+            args.push(OsString::from("-D"));
+            args.push(OsString::from(&request.serial));
+        }
+    }
+
+    // The token belongs to the connection, before the target: `frida` accepts it
+    // in either position, and keeping it beside `-H` makes a captured argument
+    // vector read as one connection block.
+    if let Some(token) = request.token.as_deref() {
+        args.push(OsString::from("--token"));
+        args.push(OsString::from(token));
+    }
 
     match request.mode {
         InjectMode::Spawn => {
@@ -198,6 +261,8 @@ pub(super) fn bridge_config(
 
     let config = json!({
         "serial": request.serial,
+        "remoteHost": request.remote_host,
+        "token": request.token,
         "mode": mode,
         "targetKind": target_kind,
         "target": request.target,
@@ -219,6 +284,8 @@ mod tests {
     fn request(mode: InjectMode, kind: TargetKind, target: &str) -> StartRequest {
         StartRequest {
             serial: " R58M1234AB ".to_owned(),
+            remote_host: None,
+            token: None,
             mode,
             target_kind: kind,
             target: target.to_owned(),
@@ -407,6 +474,97 @@ mod tests {
     }
 
     #[test]
+    fn a_remote_session_uses_h_and_files_itself_under_the_host() {
+        let mut remote = request(InjectMode::Spawn, TargetKind::Package, "com.example.app");
+        remote.serial = "   ".to_owned();
+        remote.remote_host = Some("  127.0.0.1:7891 ".to_owned());
+        remote.token = Some("  secret  ".to_owned());
+
+        let normalized = normalize(remote).expect("a remote request needs no serial");
+
+        assert_eq!(normalized.serial, "remote:127.0.0.1:7891");
+        assert_eq!(normalized.remote_host.as_deref(), Some("127.0.0.1:7891"));
+        assert_eq!(normalized.token.as_deref(), Some("secret"));
+
+        assert_eq!(
+            flat(build_args(&normalized, &PathBuf::from("/tmp/hook.js"))),
+            [
+                "-H",
+                "127.0.0.1:7891",
+                "--token",
+                "secret",
+                "-f",
+                "com.example.app",
+                "-l",
+                "/tmp/hook.js"
+            ]
+        );
+    }
+
+    #[test]
+    fn a_remote_session_keeps_an_explicit_serial_and_omits_the_token_flag() {
+        let mut remote = request(InjectMode::Attach, TargetKind::Pid, "4242");
+        remote.serial = "R58M1234AB".to_owned();
+        remote.remote_host = Some("10.0.0.5:27042".to_owned());
+
+        let normalized = normalize(remote).expect("the request is valid");
+        let args = flat(build_args(&normalized, &PathBuf::from("/tmp/hook.js")));
+
+        assert_eq!(normalized.serial, "R58M1234AB");
+        assert_eq!(
+            args,
+            ["-H", "10.0.0.5:27042", "-p", "4242", "-l", "/tmp/hook.js"],
+            "a remote session must never also pass -D"
+        );
+    }
+
+    #[test]
+    fn a_malformed_remote_host_is_refused_before_a_process_exists() {
+        for host in [
+            "127.0.0.1:7891; rm -rf /",
+            "127.0.0.1:7891 | sh",
+            "host`whoami`",
+            "host$(whoami)",
+            "a b",
+            "127.0.0.1:7891\nmalicious",
+        ] {
+            let mut remote = request(InjectMode::Attach, TargetKind::Pid, "4242");
+            remote.remote_host = Some(host.to_owned());
+
+            let error = normalize(remote).expect_err("the host is not usable");
+            assert_eq!(error.code, ErrorCode::DeviceNotFound, "{host}");
+            assert!(
+                !error.message.contains(host.trim()),
+                "the rejected value is never echoed back"
+            );
+        }
+    }
+
+    #[test]
+    fn a_token_with_a_line_break_is_refused_instead_of_trimmed() {
+        let mut remote = request(InjectMode::Attach, TargetKind::Pid, "4242");
+        remote.remote_host = Some("127.0.0.1:7891".to_owned());
+        remote.token = Some("secret\nsecond".to_owned());
+
+        let error = normalize(remote).expect_err("a token is one argument");
+
+        assert_eq!(error.code, ErrorCode::ParamsInvalid);
+    }
+
+    #[test]
+    fn a_blank_remote_host_and_token_mean_usb_with_no_token() {
+        let mut request = request(InjectMode::Attach, TargetKind::Pid, "4242");
+        request.remote_host = Some("   ".to_owned());
+        request.token = Some("  ".to_owned());
+
+        let normalized = normalize(request).expect("the request is a USB one");
+
+        assert_eq!(normalized.remote_host, None);
+        assert_eq!(normalized.token, None);
+        assert_eq!(normalized.serial, "R58M1234AB");
+    }
+
+    #[test]
     fn the_bridge_config_names_the_target_and_the_materialised_script() {
         let mut spawn = request(InjectMode::Spawn, TargetKind::Package, " com.example.app ");
         spawn.serial = "R58M1234AB".to_owned();
@@ -427,6 +585,10 @@ mod tests {
         assert!(config["scriptPath"]
             .as_str()
             .is_some_and(|path| path.ends_with("hook-s-1.js")));
+        assert!(
+            config["remoteHost"].is_null() && config["token"].is_null(),
+            "a USB session carries neither field, so the bridge stays on -D"
+        );
 
         let without_runtime: serde_json::Value = serde_json::from_str(&bridge_config(
             &spawn,
@@ -435,6 +597,26 @@ mod tests {
         ))
         .expect("the config is JSON");
         assert!(without_runtime["runtime"].is_null());
+    }
+
+    #[test]
+    fn the_bridge_config_carries_the_remote_endpoint_and_its_token() {
+        let mut remote = request(InjectMode::Attach, TargetKind::Name, "com.example.app");
+        remote.serial = "remote:127.0.0.1:7891".to_owned();
+        remote.remote_host = Some("127.0.0.1:7891".to_owned());
+        remote.token = Some("secret".to_owned());
+        let normalized = normalize(remote).expect("the request is valid");
+
+        let config: serde_json::Value = serde_json::from_str(&bridge_config(
+            &normalized,
+            &PathBuf::from("/tmp/hook-s-1.js"),
+            None,
+        ))
+        .expect("the config is JSON");
+
+        assert_eq!(config["remoteHost"], json!("127.0.0.1:7891"));
+        assert_eq!(config["token"], json!("secret"));
+        assert_eq!(config["serial"], json!("remote:127.0.0.1:7891"));
     }
 
     #[test]

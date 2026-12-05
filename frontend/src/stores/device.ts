@@ -18,6 +18,7 @@ import {
 } from "../ipc/client";
 import { normalizeError } from "../lib/errors";
 import type { AppEntry, AppError, Device, ProcessInfo, ServerStatus } from "../ipc/types";
+import { isRemoteConnection } from "./workspace";
 
 const devices = ref<Device[]>([]);
 const selectedSerial = ref<string | null>(null);
@@ -58,6 +59,17 @@ function clearDeviceFacts(): void {
   apps.value = [];
   processes.value = [];
   server.value = null;
+}
+
+/**
+ * What an answer has to still match to be adopted.
+ *
+ * A remote request carries `serial: ""` because the endpoint, not the serial, is
+ * the address — and "no device selected" is then the same selection as "remote".
+ * Comparing `null` with `""` here would throw every remote answer away.
+ */
+function selectionKey(): string {
+  return selectedSerial.value ?? "";
 }
 
 /**
@@ -110,32 +122,49 @@ export async function refreshApps(includeSystem = appsIncludeSystem.value): Prom
   return apps.value;
 }
 
-/** Loads attachable processes for the selected device. */
+/**
+ * Loads attachable processes for the selected device, or for the remote endpoint.
+ *
+ * Remote mode needs no USB device: the backend resolves the saved connection and
+ * asks `frida-ps -H <host>` for the list, so a blank serial is the correct payload
+ * rather than a missing one.
+ */
 export async function refreshProcesses(): Promise<ProcessInfo[]> {
   const serial = selectedSerial.value;
-  if (serial === null) {
+  if (serial === null && !isRemoteConnection.value) {
     return [];
   }
 
-  const list = await track(() => deviceProcesses({ serial }));
-  if (list !== null && selectedSerial.value === serial) {
+  const key = selectionKey();
+  const list = await track(() =>
+    deviceProcesses({ serial: selectedSerial.value ?? "" })
+  );
+  if (list !== null && selectionKey() === key) {
     processes.value = list;
   }
 
   return processes.value;
 }
 
-/** Reads `frida-server` state without changing the device. */
+/**
+ * Reads `frida-server` state without changing the device.
+ *
+ * In remote mode there is no device to read, so the backend reports the endpoint's
+ * own state (a `frida-ps` connection attempt) instead of an `adb` probe.
+ */
 export async function refreshServerStatus(
   remotePath: string | null = null
 ): Promise<ServerStatus | null> {
   const serial = selectedSerial.value;
-  if (serial === null) {
+  if (serial === null && !isRemoteConnection.value) {
     return null;
   }
 
-  const status = await track(() => serverStatus({ serial, remotePath }));
-  if (status !== null && selectedSerial.value === serial) {
+  const key = selectionKey();
+  const status = await track(() =>
+    serverStatus({ serial: selectedSerial.value ?? "", remotePath })
+  );
+  if (status !== null && selectionKey() === key) {
     server.value = status;
   }
 

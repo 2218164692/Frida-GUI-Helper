@@ -53,6 +53,7 @@ macro_rules! ipc_commands {
 
 ipc_commands![
     commands::health::get_app_info,
+    commands::health::app_open_url,
     commands::toolchain::toolchain_snapshot,
     commands::toolchain::toolchain_set_override,
     commands::toolchain::toolchain_prepare,
@@ -97,6 +98,8 @@ ipc_commands![
     commands::diagnostics::diagnostics_bundle,
     commands::diagnostics::log_list,
     commands::diagnostics::log_clear,
+    commands::updater::update_check,
+    commands::updater::update_install,
 ];
 
 /// Builds the desktop shell with `AppState` managed before `App::run` starts.
@@ -230,8 +233,9 @@ mod tests {
     }
 
     /// Every command in the §6.2 contract this milestone ships.
-    const EXPECTED_COMMANDS: [&str; 45] = [
+    const EXPECTED_COMMANDS: [&str; 48] = [
         "get_app_info",
+        "app_open_url",
         "toolchain_snapshot",
         "toolchain_set_override",
         "toolchain_prepare",
@@ -276,6 +280,8 @@ mod tests {
         "diagnostics_bundle",
         "log_list",
         "log_clear",
+        "update_check",
+        "update_install",
     ];
 
     fn short_name(path: &str) -> &str {

@@ -12,7 +12,7 @@ use crate::core::toolchain::{Abi, ServerRequest};
 use crate::error::{AppError, ErrorCode};
 use crate::state::AppState;
 
-use super::{blocking, dto, job_id, required};
+use super::{blocking, dto, job_id, required, resolve_connection};
 
 /// Every attached transport, authorized or not.
 ///
@@ -40,17 +40,35 @@ pub async fn device_apps(
     state.adb.apps(serial, request.include_system).await
 }
 
-/// Running processes on one device.
+/// Running processes on one device, or on one remote endpoint.
+///
+/// A remote endpoint has no `adb` channel, so the list comes from `frida-ps`
+/// instead of `ps -A`: that is the list the server itself believes in, and it is
+/// the only one that exists without USB.
 ///
 /// # Errors
 ///
-/// [`crate::error::ErrorCode::ParamsInvalid`] for a blank serial, and the
-/// classified `adb` failure otherwise.
+/// [`crate::error::ErrorCode::ParamsInvalid`] for a blank serial when the request
+/// is not remote, [`crate::error::ErrorCode::DeviceNotFound`] for a malformed
+/// endpoint, and the classified `adb` or `frida-ps` failure otherwise.
 #[tauri::command]
 pub async fn device_processes(
     state: State<'_, AppState>,
     request: dto::DeviceProcessesRequest,
 ) -> Result<Vec<ProcessInfo>, AppError> {
+    let connection = resolve_connection(
+        &state,
+        request.remote_host.as_deref(),
+        request.token.as_deref(),
+    );
+
+    if let Some(host) = connection.remote_host.as_deref() {
+        return state
+            .adb
+            .frida_processes(None, Some(host), connection.token.as_deref())
+            .await;
+    }
+
     let serial = required(&request.serial, "serial")?;
 
     state.adb.processes(serial).await
@@ -60,13 +78,27 @@ pub async fn device_processes(
 ///
 /// # Errors
 ///
-/// [`crate::error::ErrorCode::ParamsInvalid`] for a blank serial, and the
-/// classified `adb` failure otherwise.
+/// [`crate::error::ErrorCode::ParamsInvalid`] for a blank serial when the request
+/// is not remote, [`crate::error::ErrorCode::DeviceNotFound`] for a malformed
+/// endpoint, and the classified `adb` or `frida-ps` failure otherwise.
 #[tauri::command]
 pub async fn server_status(
     state: State<'_, AppState>,
     request: dto::ServerStatusRequest,
 ) -> Result<ServerStatus, AppError> {
+    let connection = resolve_connection(
+        &state,
+        request.remote_host.as_deref(),
+        request.token.as_deref(),
+    );
+
+    if let Some(host) = connection.remote_host.as_deref() {
+        return state
+            .adb
+            .remote_server_status(host, connection.token.as_deref())
+            .await;
+    }
+
     let serial = required(&request.serial, "serial")?;
     let remote = request
         .remote_path

@@ -23,17 +23,20 @@ tool_entries! {
     ),
     "get_settings" => (
         "Read the persisted preferences: tool overrides, mirror, proxy, managed directory, \
-         theme, and the built-in MCP server block. `mcp.authToken` is redacted; the token is \
-         visible only in the workbench settings panel.",
+         theme, the built-in MCP server block, and the `connection` block (mode, remoteHost, \
+         token). Both `mcp.authToken` and `connection.token` are redacted; a secret is \
+         visible only in the workbench settings panel, and an empty one reports as empty so \
+         you can tell whether one is configured.",
         json!({"type": "object", "properties": {}, "additionalProperties": false}),
         get_settings
     ),
     "update_settings" => (
         "Merge a partial settings object into the persisted preferences and apply it: tool \
          overrides, mirror, proxy, managedDir, theme, terminalHeight, \
-         autoPreflightBeforeInject, and the `mcp` block (enabled, port, requireAuth, \
-         authToken). Omitted fields keep their current value. Returns the saved, redacted \
-         settings.",
+         autoPreflightBeforeInject, the `mcp` block (enabled, port, requireAuth, \
+         authToken), and the `connection` block (mode, remoteHost, token). Omitted fields \
+         keep their current value, and a secret read back as \"[redacted]\" is kept rather \
+         than overwritten. Returns the saved, redacted settings.",
         json!({
             "type": "object",
             "properties": {
@@ -52,7 +55,16 @@ tool_entries! {
                 "theme": {"type": "string", "enum": ["dark", "light", "system"]},
                 "terminalHeight": {"type": "integer", "minimum": 120, "maximum": 800},
                 "autoPreflightBeforeInject": {"type": "boolean"},
-            "mcp": {
+                "connection": {
+                    "type": "object",
+                    "properties": {
+                        "mode": {"type": "string", "enum": ["usb", "remote"]},
+                        "remoteHost": {"type": "string", "description": "Remote frida-server host:port, e.g. 127.0.0.1:7891."},
+                        "token": {"type": "string", "description": "Optional Frida --token; pass empty string to clear."},
+                    },
+                    "additionalProperties": false,
+                },
+                "mcp": {
                     "type": "object",
                     "properties": {
                         "enabled": {"type": "boolean", "description": "Start the server when the app opens."},
@@ -128,6 +140,7 @@ pub(crate) fn status_value(shared: &Shared) -> Value {
             "theme": settings.theme.as_str(),
             "mcpEnabled": settings.mcp.enabled,
             "autoPreflightBeforeInject": settings.auto_preflight_before_inject,
+            "connectionMode": settings.connection.mode.as_str(),
         },
     })
 }
@@ -157,6 +170,12 @@ fn update_settings<'a>(shared: &'a Shared, arguments: &'a Value) -> ToolFuture<'
         // that cannot lock the agent out of its own endpoint.
         if next.mcp.auth_token.trim().is_empty() || next.mcp.auth_token == REDACTED_TOKEN {
             next.mcp.auth_token = current.mcp.auth_token.clone();
+        }
+
+        // The remote token is the same kind of secret: the marker keeps the one
+        // in force, while an explicit empty string is how a caller clears it.
+        if next.connection.token.trim() == REDACTED_TOKEN {
+            next.connection.token = current.connection.token.clone();
         }
 
         let saved = (deps.save_settings)(&next)?;
@@ -206,21 +225,30 @@ fn merge(target: &mut Value, patch: &Value) {
     }
 }
 
-/// The settings with the bearer token replaced by [`REDACTED_TOKEN`].
+/// The settings with every secret replaced by [`REDACTED_TOKEN`].
+///
+/// An empty secret stays empty: a caller has to be able to tell "a token is
+/// configured" from "none is" without being able to read it.
 fn redacted(settings: &Settings) -> Value {
     let mut value = encode(settings);
+
     if let Some(mcp) = value.get_mut("mcp").and_then(Value::as_object_mut) {
-        if mcp
-            .get("authToken")
-            .and_then(Value::as_str)
-            .is_some_and(|token| !token.is_empty())
-        {
-            mcp.insert(
-                "authToken".to_owned(),
-                Value::String(REDACTED_TOKEN.to_owned()),
-            );
-        }
+        redact_field(mcp, "authToken");
+    }
+    if let Some(connection) = value.get_mut("connection").and_then(Value::as_object_mut) {
+        redact_field(connection, "token");
     }
 
     value
+}
+
+/// Replaces one non-empty string field with the redaction marker.
+fn redact_field(block: &mut serde_json::Map<String, Value>, field: &str) {
+    if block
+        .get(field)
+        .and_then(Value::as_str)
+        .is_some_and(|secret| !secret.is_empty())
+    {
+        block.insert(field.to_owned(), Value::String(REDACTED_TOKEN.to_owned()));
+    }
 }

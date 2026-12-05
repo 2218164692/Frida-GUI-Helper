@@ -137,3 +137,77 @@ fn a_repair_of_a_check_that_needs_no_device_change_reruns_and_reports() {
         harness.executor.calls()
     );
 }
+
+#[test]
+fn a_remote_run_names_the_endpoint_instead_of_a_device_and_spawns_nothing() {
+    let harness = Harness::new();
+
+    let report = run(preflight_run(
+        harness.state(),
+        decode(json!({"remoteHost": "127.0.0.1:7891", "token": "s3cret"})),
+    ))
+    .expect("a remote run always produces a report");
+    let encoded = serde_json::to_value(&report).expect("the report serialises");
+
+    assert_eq!(
+        field(&encoded, "deviceSerial"),
+        &json!("remote:127.0.0.1:7891"),
+        "a remote report is filed under its endpoint, not an empty device"
+    );
+    let checks = field(&encoded, "checks").as_array().expect("checks array");
+    assert_eq!(checks.len(), 7, "the same seven checks are reported");
+    assert_eq!(field(&checks[0], "id"), &json!("device"));
+    assert_eq!(field(&checks[0], "status"), &json!("pass"));
+    assert!(
+        field(&checks[0], "message")
+            .as_str()
+            .is_some_and(|message| message.contains("127.0.0.1:7891")),
+        "the device check names the endpoint: {}",
+        field(&checks[0], "message")
+    );
+
+    assert!(
+        harness.executor.calls().is_empty(),
+        "a remote run has no adb channel to probe: {:?}",
+        harness.executor.calls()
+    );
+    assert!(
+        harness
+            .state()
+            .logs()
+            .secrets()
+            .iter()
+            .any(|secret| secret == "s3cret"),
+        "the token is registered before the run"
+    );
+}
+
+#[test]
+fn a_remote_repair_reports_afresh_without_touching_a_device() {
+    let harness = Harness::new();
+
+    let report = run(preflight_repair(
+        harness.state(),
+        decode(json!({
+            "checkId": "device",
+            "context": {"remoteHost": "127.0.0.1:7891", "token": "s3cret"},
+        })),
+    ))
+    .expect("repairing a remote context re-runs the report");
+    let encoded = serde_json::to_value(&report).expect("the report serialises");
+
+    assert_eq!(
+        field(&encoded, "deviceSerial"),
+        &json!("remote:127.0.0.1:7891")
+    );
+    assert_eq!(
+        field(&encoded, "checks").as_array().map(Vec::len),
+        Some(7),
+        "the repair answers with the whole report"
+    );
+    assert!(
+        harness.executor.calls().is_empty(),
+        "a remote repair pushes nothing: {:?}",
+        harness.executor.calls()
+    );
+}

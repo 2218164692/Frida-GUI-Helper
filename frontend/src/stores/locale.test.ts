@@ -42,6 +42,18 @@ describe("locale store", () => {
     assert.equal(tDynamic("does.not.exist", "Fallback"), "Fallback");
   });
 
+  it("translates the About and connection copy in both languages", () => {
+    setLocale("zh-CN");
+    assert.equal(t("settings.tab.about"), "关于");
+    assert.equal(t("settings.connection.save"), "保存连接");
+    assert.equal(t("settings.about.check"), "检查更新");
+
+    setLocale("en");
+    assert.equal(t("settings.tab.about"), "About");
+    assert.equal(t("settings.connection.save"), "Save connection");
+    assert.equal(t("settings.about.check"), "Check for updates");
+  });
+
   it("initialises safely in a headless test environment", () => {
     assert.doesNotThrow(() => initLocale());
     assert.ok(resolvedLocale.value === "zh-CN" || resolvedLocale.value === "en");

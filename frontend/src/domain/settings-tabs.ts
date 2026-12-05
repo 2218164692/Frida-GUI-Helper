@@ -7,7 +7,13 @@
  * `sections.ts`, because it is the same kind of catalog.
  */
 
-export type SettingsTabId = "general" | "toolchain" | "server" | "mcp" | "diagnostics";
+export type SettingsTabId =
+  | "general"
+  | "toolchain"
+  | "server"
+  | "mcp"
+  | "diagnostics"
+  | "about";
 
 export interface SettingsTab {
   id: SettingsTabId;
@@ -43,6 +49,11 @@ export const SETTINGS_TABS: readonly SettingsTab[] = [
     id: "diagnostics",
     label: "Diagnostics",
     summary: "Export a redacted support bundle"
+  },
+  {
+    id: "about",
+    label: "About",
+    summary: "Version, software update, and the project's links"
   }
 ];
 

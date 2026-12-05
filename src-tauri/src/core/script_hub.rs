@@ -109,7 +109,7 @@ impl ScriptHub {
     ///
     /// Parsing the schema here — rather than caching a count in the table — is
     /// what keeps `parameterCount` from drifting away from the `@frida-gui`
-    /// block it describes. Fourteen short sources are cheap to read.
+    /// block it describes. Sixteen short sources are cheap to read.
     #[must_use]
     pub fn list() -> Vec<ScriptTemplate> {
         CATALOG.iter().map(Entry::template).collect()
@@ -560,6 +560,28 @@ const CATALOG: &[Entry] = &[
         loader: true,
     },
     Entry {
+        id: "jni-hook",
+        safety_tier: "moderate",
+        safety_notes: "Installs Interceptor hooks on the JNI table, so native method registration runs script callbacks.",
+        name: "JNI RegisterNatives hook",
+        category: "Native",
+        description: "Trace RegisterNatives, FindClass, method lookups, and UTF-8 string conversions through the runtime's own JNI table.",
+        tags: &["native", "jni", "registerNatives", "hook"],
+        body: include_str!("script_hub/templates/jni-hook.js"),
+        loader: false,
+    },
+    Entry {
+        id: "dlopen-hook",
+        safety_tier: "moderate",
+        safety_notes: "Installs Interceptor hooks on dlopen and android_dlopen_ext, so every library load runs a script callback.",
+        name: "dlopen hook",
+        category: "Native",
+        description: "Log every library the process loads, with its mapped base, size, and path, and hook the newly loaded module.",
+        tags: &["native", "dlopen", "library", "hook"],
+        body: include_str!("script_hub/templates/dlopen-hook.js"),
+        loader: false,
+    },
+    Entry {
         id: "stalker-native-trace",
         safety_tier: "invasive",
         safety_notes: "Follows a thread with Stalker, which slows the target by an order of magnitude while it runs.",
@@ -624,8 +646,14 @@ mod tests {
         "loaded-classes",
     ];
 
-    /// The three templates 2.0 adds on top of the legacy set.
-    const MODERN_IDS: &[&str] = &["java-method-hook", "native-hook-deferred", "crypto-monitor"];
+    /// The five templates 2.0 adds on top of the legacy set.
+    const MODERN_IDS: &[&str] = &[
+        "java-method-hook",
+        "native-hook-deferred",
+        "crypto-monitor",
+        "jni-hook",
+        "dlopen-hook",
+    ];
 
     /// Frida 16 API that Frida 17 removed, as a substring of the source.
     const REMOVED_APIS: &[&str] = &[
@@ -644,7 +672,7 @@ mod tests {
     #[test]
     fn the_catalog_ships_the_legacy_and_modern_template_sets() {
         let all = templates();
-        assert_eq!(all.len(), 14, "the hub ships fourteen curated templates");
+        assert_eq!(all.len(), 16, "the hub ships sixteen curated templates");
 
         let ids: Vec<&str> = all.iter().map(|template| template.id).collect();
         for expected in LEGACY_IDS.iter().chain(MODERN_IDS) {

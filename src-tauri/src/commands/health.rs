@@ -4,8 +4,13 @@
 //! without touching a device, a process, or the filesystem at runtime.
 
 use serde::Serialize;
+use tauri::State;
 
+use crate::core::updater::allowlisted_external_url;
 use crate::error::AppError;
+use crate::state::AppState;
+
+use super::dto;
 
 /// Human-readable product name.
 const APP_NAME: &str = "Frida GUI Helper";
@@ -57,6 +62,26 @@ impl AppInfo {
 #[tauri::command]
 pub fn get_app_info() -> Result<AppInfo, AppError> {
     Ok(AppInfo::current())
+}
+
+/// Opens one allowlisted address in the user's browser.
+///
+/// The allowlist is the updater's, not the frontend's: a link the UI can render
+/// is not a link this application may launch, so the two origins the product
+/// allows are decided once, in `core::updater` (docs/ARCHITECTURE.md §4.12).
+///
+/// # Errors
+///
+/// [`crate::error::ErrorCode::ParamsInvalid`] for any address outside those two
+/// origins, and the platform's own failure when no browser can be started.
+#[tauri::command]
+pub fn app_open_url(
+    state: State<'_, AppState>,
+    request: dto::OpenUrlRequest,
+) -> Result<(), AppError> {
+    let url = allowlisted_external_url(&request.url)?;
+
+    state.platform.open_url(&url)
 }
 
 #[cfg(test)]
@@ -111,6 +136,61 @@ mod tests {
         assert_eq!(
             encoded.get("fridaTargetVersion").and_then(Value::as_str),
             Some(crate::frida_target_version())
+        );
+    }
+
+    /// The two origins the product allows a browser to be opened on.
+    const ALLOWED: [&str; 3] = [
+        "https://github.com/2218164692/Frida-GUI-Helper",
+        "https://github.com/2218164692/Frida-GUI-Helper/releases/tag/v2.0.1",
+        "https://linux.do/t/topic/12345",
+    ];
+
+    #[test]
+    fn app_open_url_opens_exactly_the_allowlisted_origins() {
+        let harness = crate::commands::test_support::Harness::new();
+
+        for url in ALLOWED {
+            app_open_url(
+                harness.state(),
+                dto::OpenUrlRequest {
+                    url: url.to_owned(),
+                },
+            )
+            .expect("an allowlisted address opens");
+        }
+
+        assert_eq!(harness.platform.opened_urls(), ALLOWED);
+    }
+
+    #[test]
+    fn app_open_url_refuses_another_origin_without_touching_the_browser() {
+        let harness = crate::commands::test_support::Harness::new();
+
+        for url in [
+            "https://evil.example/phish",
+            "http://github.com/2218164692/Frida-GUI-Helper",
+            "javascript:alert(1)",
+            "",
+        ] {
+            let error = app_open_url(
+                harness.state(),
+                dto::OpenUrlRequest {
+                    url: url.to_owned(),
+                },
+            )
+            .expect_err("the address is not one this application may open");
+
+            assert_eq!(
+                error.code,
+                crate::error::ErrorCode::ParamsInvalid,
+                "{url:?}"
+            );
+        }
+
+        assert!(
+            harness.platform.opened_urls().is_empty(),
+            "a refused link never reaches the shell"
         );
     }
 }

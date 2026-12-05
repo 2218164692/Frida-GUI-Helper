@@ -1,8 +1,9 @@
 <script setup lang="ts">
 /**
- * Settings dialog: five tabs over the configuration that is not about the script
- * — the shell's own preferences, the toolchain, the server cache, the built-in MCP
- * endpoint, and diagnostics.
+ * Settings dialog: six tabs over the configuration that is not about the script
+ * — the shell's own preferences, the toolchain, the server cache (with the USB or
+ * remote connection that reaches it), the built-in MCP endpoint, diagnostics, and
+ * the About tab with the software update.
  *
  * The tabs are a catalog (`domain/settings-tabs.ts`) and the selection is window
  * state in the workbench store, so a recovery action can open the dialog on the
@@ -26,6 +27,7 @@ import {
   Download,
   FileArchive,
   Globe,
+  Info,
   Loader2,
   Monitor,
   Moon,
@@ -58,6 +60,7 @@ import {
 } from "../../stores/workbench";
 import type { Theme } from "../../ipc/types";
 import ModalSurface from "../common/ModalSurface.vue";
+import AboutSettingsPanel from "./AboutSettingsPanel.vue";
 import McpSettingsPanel from "./McpSettingsPanel.vue";
 import ServerFetchPanel from "./ServerFetchPanel.vue";
 import ToolchainSettingsPanel from "./ToolchainSettingsPanel.vue";
@@ -95,7 +98,8 @@ const TAB_ICONS: Record<SettingsTabId, Component> = {
   toolchain: ScrollText,
   server: Download,
   mcp: Plug,
-  diagnostics: FileArchive
+  diagnostics: FileArchive,
+  about: Info
 };
 
 const TAB_LABEL_KEYS: Record<SettingsTabId, MessageKey> = {
@@ -103,7 +107,8 @@ const TAB_LABEL_KEYS: Record<SettingsTabId, MessageKey> = {
   toolchain: "settings.tab.toolchain",
   server: "settings.tab.server",
   mcp: "settings.tab.mcp",
-  diagnostics: "settings.tab.diagnostics"
+  diagnostics: "settings.tab.diagnostics",
+  about: "settings.tab.about"
 };
 
 const TAB_SUMMARY_KEYS: Record<SettingsTabId, MessageKey> = {
@@ -111,7 +116,8 @@ const TAB_SUMMARY_KEYS: Record<SettingsTabId, MessageKey> = {
   toolchain: "settings.tab.toolchain.summary",
   server: "settings.tab.server.summary",
   mcp: "settings.tab.mcp.summary",
-  diagnostics: "settings.tab.diagnostics.summary"
+  diagnostics: "settings.tab.diagnostics.summary",
+  about: "settings.tab.about.summary"
 };
 
 const tab = computed(() => workbenchSettingsTab.value);
@@ -294,7 +300,7 @@ watch(
       <McpSettingsPanel v-else-if="tab === 'mcp'" />
 
       <!-- Diagnostics -->
-      <div v-else class="space-y-4 px-4 py-3">
+      <div v-else-if="tab === 'diagnostics'" class="space-y-4 px-4 py-3">
         <section class="space-y-2">
           <div class="flex items-center gap-2">
             <ShieldCheck :size="13" :stroke-width="1.5" class="shrink-0 text-success" />
@@ -367,6 +373,8 @@ watch(
           </p>
         </section>
       </div>
+
+      <AboutSettingsPanel v-else-if="tab === 'about'" />
     </div>
 
     <footer

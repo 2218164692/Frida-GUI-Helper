@@ -211,3 +211,77 @@ fn a_blank_id_or_missing_script_is_refused_at_the_boundary() {
         "a refused request never creates a session"
     );
 }
+
+/// A stub CLI that prints its first two arguments, so the transport flag a
+/// remote session is built with is observable without echoing the token.
+#[cfg(windows)]
+const TRANSPORT_STUB: &str = "@echo off\r\n\
+if \"%~1\"==\"--version\" goto version\r\n\
+echo %1 %2\r\n\
+exit /b 0\r\n\
+:version\r\n\
+echo 17.16.4\r\n\
+exit /b 0\r\n";
+
+#[cfg(unix)]
+const TRANSPORT_STUB: &str = "#!/bin/sh\n\
+if [ \"$1\" = \"--version\" ]; then echo 17.16.4; exit 0; fi\n\
+echo \"$1 $2\"\n\
+exit 0\n";
+
+#[test]
+fn a_remote_session_needs_no_serial_and_keeps_the_token_secret() {
+    let harness = Harness::with_frida_stub(TRANSPORT_STUB);
+
+    let info = run(session_start(
+        harness.state(),
+        decode(json!({
+            "remoteHost": "127.0.0.1:7891",
+            "token": "s3cret",
+            "mode": "attach",
+            "targetKind": "name",
+            "target": "demo",
+            "scriptSource": "console.log('hi');",
+        })),
+    ))
+    .expect("the stub CLI starts a remote session");
+
+    assert_eq!(
+        info.serial, "remote:127.0.0.1:7891",
+        "a remote session is filed under its endpoint, not an empty device"
+    );
+    assert!(
+        harness
+            .state()
+            .logs()
+            .secrets()
+            .iter()
+            .any(|secret| secret == "s3cret"),
+        "the token is registered as a secret before the process exists"
+    );
+
+    // The teardown publishes the finished state only after both readers drained,
+    // so the line the stub printed is retained by the time this returns.
+    run(session_stop(
+        harness.state(),
+        decode(json!({"sessionId": info.session_id.as_str()})),
+    ))
+    .expect("the session can be stopped");
+
+    let entries = session_logs(
+        harness.state(),
+        decode(json!({"sessionId": info.session_id.as_str()})),
+    )
+    .expect("the remote session is known");
+
+    assert!(
+        entries
+            .iter()
+            .any(|entry| entry.message.contains("-H 127.0.0.1:7891")),
+        "the CLI was asked for the endpoint: {:?}",
+        entries
+            .iter()
+            .map(|entry| &entry.message)
+            .collect::<Vec<_>>()
+    );
+}

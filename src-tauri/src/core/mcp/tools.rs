@@ -24,6 +24,7 @@ use serde::Serialize;
 use serde_json::{json, Value};
 
 use crate::core::script_params::ParamValues;
+use crate::core::storage::ResolvedConnection;
 
 use crate::core::frida::{InjectMode, TargetKind};
 use crate::error::{AppError, ErrorCode};
@@ -252,6 +253,69 @@ pub(crate) fn flag(arguments: &Value, key: &str, default: bool) -> bool {
         .get(key)
         .and_then(Value::as_bool)
         .unwrap_or(default)
+}
+
+/// The endpoint and token a tool call connects with.
+///
+/// The persisted connection is the default, so an agent that was told "the app
+/// is in remote mode" needs no endpoint. An explicit `remoteHost` on the call
+/// wins, and the saved token is inherited only for the host it belongs to.
+///
+/// A token is registered with the log ring before it is returned: the tool that
+/// asked for it is about to spawn a process whose argument vector quotes it, and
+/// a secret that reached one line cannot be un-logged.
+pub(crate) fn connection(shared: &Shared, arguments: &Value) -> ResolvedConnection {
+    let remote_host = optional_str(arguments, "remoteHost");
+    let token = optional_str(arguments, "token");
+    if let Some(token) = token.as_deref() {
+        shared.deps().diagnostics.register_secret(token);
+    }
+
+    let resolved = shared
+        .deps()
+        .storage
+        .settings()
+        .get()
+        .connection
+        .resolve(remote_host.as_deref(), token.as_deref());
+    if let Some(token) = resolved.token.as_deref() {
+        shared.deps().diagnostics.register_secret(token);
+    }
+
+    resolved
+}
+
+/// The serial a call names, or `None` when a remote endpoint replaces it.
+///
+/// Nothing here guesses a device: a call that names neither a serial nor an
+/// endpoint is refused with the two ways to fix it.
+pub(crate) fn serial_argument(
+    arguments: &Value,
+    connection: &ResolvedConnection,
+) -> Result<Option<String>, AppError> {
+    match optional_str(arguments, "serial") {
+        Some(serial) => Ok(Some(serial)),
+        None if connection.is_remote() => Ok(None),
+        None => Err(params_error(
+            "serial is required unless remoteHost — or a saved remote connection — names the endpoint",
+        )),
+    }
+}
+
+/// The identity to report for the endpoint a call uses.
+///
+/// A remote endpoint has no serial, and the engine files its sessions under
+/// `remote:<host>`; reporting the same string keeps a tool answer and a session
+/// snapshot addressable by one key.
+pub(crate) fn connection_label(serial: Option<String>, connection: &ResolvedConnection) -> String {
+    serial
+        .or_else(|| {
+            connection
+                .remote_host
+                .as_deref()
+                .map(|host| format!("remote:{host}"))
+        })
+        .unwrap_or_default()
 }
 
 /// An optional count, clamped into `1..=max`.

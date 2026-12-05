@@ -8,8 +8,10 @@
 
 use std::sync::atomic::{AtomicU64, Ordering};
 
+use crate::core::storage::ResolvedConnection;
 use crate::core::toolchain::Tool;
 use crate::error::{AppError, ErrorCode};
+use crate::state::AppState;
 
 pub mod codeshare;
 pub mod device;
@@ -23,6 +25,7 @@ pub mod script;
 pub mod session;
 pub mod settings;
 pub mod toolchain;
+pub mod updater;
 
 #[cfg(test)]
 mod ipc_tests;
@@ -82,6 +85,30 @@ pub(crate) fn job_id(prefix: &str) -> String {
         .unwrap_or_default();
 
     format!("{prefix}-{nanos:x}-{sequence:x}")
+}
+
+/// The endpoint and token a request connects with, after the saved connection is
+/// consulted and every request-supplied token has been registered as a secret.
+///
+/// Registration happens **before** the value is used: a token that reached one
+/// log line cannot be un-logged, and every command below spawns a process whose
+/// argument vector could quote it. A token inherited from the saved settings was
+/// registered when the settings were saved, but registering it again is free.
+pub(crate) fn resolve_connection(
+    state: &AppState,
+    remote_host: Option<&str>,
+    token: Option<&str>,
+) -> ResolvedConnection {
+    if let Some(token) = token.map(str::trim).filter(|token| !token.is_empty()) {
+        state.diagnostics.register_secret(token);
+    }
+
+    let resolved = state.settings().connection.resolve(remote_host, token);
+    if let Some(token) = resolved.token.as_deref() {
+        state.diagnostics.register_secret(token);
+    }
+
+    resolved
 }
 
 /// Runs a blocking core call off the async runtime's worker threads.

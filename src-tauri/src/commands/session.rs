@@ -13,20 +13,32 @@ use crate::state::AppState;
 
 use super::dto;
 use super::required;
+use super::resolve_connection;
 
 /// Starts one session and returns the snapshot published the moment it spawned.
 ///
+/// The connection is resolved before the request is converted: a saved remote
+/// mode supplies the endpoint and the token, and any token the request carries is
+/// registered as a secret before a process exists that could quote it.
+///
 /// # Errors
 ///
-/// [`crate::error::ErrorCode::ParamsInvalid`] for a blank serial, target, or
-/// script, [`crate::error::ErrorCode::TargetNotFound`] for an impossible target,
-/// and the toolchain or IO failures of the engine.
+/// [`crate::error::ErrorCode::ParamsInvalid`] for a blank target or script (and
+/// for a blank serial when the request is not remote),
+/// [`crate::error::ErrorCode::TargetNotFound`] for an impossible target, and the
+/// toolchain or IO failures of the engine.
 #[tauri::command]
 pub async fn session_start(
     state: State<'_, AppState>,
     request: dto::SessionStartRequest,
 ) -> Result<SessionInfo, AppError> {
-    state.frida.start(request.into_request()?).await
+    let connection = resolve_connection(
+        &state,
+        request.remote_host.as_deref(),
+        request.token.as_deref(),
+    );
+
+    state.frida.start(request.into_request(connection)?).await
 }
 
 /// Stops one session and waits for its complete teardown.

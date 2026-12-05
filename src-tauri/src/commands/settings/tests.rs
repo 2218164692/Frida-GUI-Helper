@@ -16,6 +16,7 @@ fn settings_get_reports_the_documented_defaults() {
         wire_keys(&encoded),
         [
             "autoPreflightBeforeInject",
+            "connection",
             "managedDir",
             "mcp",
             "mirrorBaseUrl",

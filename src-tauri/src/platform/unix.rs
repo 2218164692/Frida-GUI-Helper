@@ -12,7 +12,7 @@ use std::path::{Path, PathBuf};
 use std::process::{Child, Command, Stdio};
 
 use super::{app_dir, find_in_directories, Platform};
-use crate::error::AppError;
+use crate::error::{AppError, ErrorCode};
 
 /// Mode a session script is written with: owner read/write only.
 pub const PRIVATE_FILE_MODE: u32 = 0o600;
@@ -160,6 +160,21 @@ impl Platform for UnixPlatform {
         Ok(())
     }
 
+    fn open_url(&self, url: &str) -> Result<(), AppError> {
+        let mut command = self.url_command(url);
+        spawn_detached(&mut command, "the browser")
+    }
+
+    fn launch_installer(&self, _path: &Path) -> Result<(), AppError> {
+        // There is no single installer entry point here: a `.dmg`, an AppImage,
+        // and a distro package all need a decision this seam cannot make, and
+        // running an arbitrary download would be worse than asking the user.
+        Err(AppError::new(
+            ErrorCode::Internal,
+            "Automatic installer launch is only supported on Windows; download the release manually.",
+        ))
+    }
+
     fn make_executable(&self, path: &Path) -> Result<(), AppError> {
         let mut permissions = std::fs::metadata(path)?.permissions();
         permissions.set_mode(permissions.mode() | 0o755);
@@ -179,6 +194,24 @@ fn spawn_detached(command: &mut Command, what: &str) -> Result<(), AppError> {
         .map_err(|error| {
             AppError::internal(format!("Could not open {what}")).with_detail(error.to_string())
         })
+}
+
+impl UnixPlatform {
+    /// The browser launch command for `url`: `open` on macOS, `xdg-open`
+    /// elsewhere.
+    ///
+    /// Both take the URL as one argument and never parse it as a shell command
+    /// line, which is why `reveal` and this share the detached spawn helper.
+    fn url_command(&self, url: &str) -> Command {
+        #[cfg(target_os = "macos")]
+        let program = "open";
+        #[cfg(not(target_os = "macos"))]
+        let program = "xdg-open";
+
+        let mut command = self.command(Path::new(program));
+        command.arg(url);
+        command
+    }
 }
 
 /// Candidate file names for `exe` on Unix: the bare name, no suffix.
@@ -270,6 +303,40 @@ mod tests {
         UnixPlatform
             .terminate_tree(&mut child)
             .expect("termination is idempotent");
+    }
+
+    #[test]
+    fn a_url_is_handed_to_the_desktop_opener_as_one_argument() {
+        let mut command = UnixPlatform.url_command("https://linux.do/t/topic/1?a=1&b=2");
+
+        let expected = if cfg!(target_os = "macos") {
+            "open"
+        } else {
+            "xdg-open"
+        };
+        assert_eq!(command.get_program(), expected);
+        assert_eq!(
+            command.get_args().collect::<Vec<_>>(),
+            ["https://linux.do/t/topic/1?a=1&b=2"],
+            "the URL stays one argument, never a shell word list"
+        );
+    }
+
+    #[test]
+    fn launching_an_installer_reports_the_platform_limitation() {
+        let fake = FakePlatform::new();
+        let installer = fake.write_file("cache/updates/helper-setup.exe", "stub");
+
+        let error = UnixPlatform
+            .launch_installer(&installer)
+            .expect_err("no Unix adapter can run a Windows installer");
+
+        assert_eq!(error.code, ErrorCode::Internal);
+        assert!(
+            error.message.contains("Windows"),
+            "{} must say where the feature exists",
+            error.message
+        );
     }
 
     #[test]

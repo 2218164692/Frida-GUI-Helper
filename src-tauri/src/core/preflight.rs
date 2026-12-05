@@ -35,8 +35,8 @@ use chrono::{SecondsFormat, Utc};
 use serde::Serialize;
 
 use crate::core::adb::{
-    is_safe_package_name, versions_match, Adb, DetectedProtection, ProcessInfo, ServerStartRequest,
-    ServerState, DEFAULT_SERVER_PATH,
+    is_safe_package_name, validate_remote_host, versions_match, Adb, DetectedProtection,
+    ProcessInfo, ServerStartRequest, ServerState, ServerStatus, DEFAULT_SERVER_PATH,
 };
 use crate::core::toolchain::{Abi, ServerRequest, Tool, Toolchain};
 use crate::error::{AppError, ErrorCode, RecoveryAction, RecoveryKind};
@@ -305,6 +305,17 @@ pub struct PreflightContext {
     /// download default is behind. That is an advisory, so it travels here rather
     /// than as an eighth check.
     pub target_version: Option<String>,
+    /// Remote `frida-server` endpoint; `Some` selects remote mode.
+    ///
+    /// A remote run has no `adb` channel at all, so the checks that need one
+    /// (device authorization, root, ABI, the cached artifact) become statements
+    /// about the endpoint instead of probes.
+    pub remote_host: Option<String>,
+    /// Bearer token the remote server requires.
+    ///
+    /// A secret: it is passed to `frida-ps` and never appears in a report, a log
+    /// line, or an error detail.
+    pub token: Option<String>,
 }
 
 impl PreflightContext {
@@ -318,6 +329,8 @@ impl PreflightContext {
             server_path: None,
             server_digest: None,
             target_version: None,
+            remote_host: None,
+            token: None,
         }
     }
 
@@ -354,6 +367,20 @@ impl PreflightContext {
     pub fn with_target_version(mut self, version: impl Into<String>) -> Self {
         let version = version.into();
         self.target_version = Some(version);
+        self
+    }
+
+    /// Targets a remote `frida-server` instead of a USB device.
+    #[must_use]
+    pub fn with_remote_host(mut self, host: impl Into<String>) -> Self {
+        self.remote_host = Some(host.into());
+        self
+    }
+
+    /// Supplies the bearer token the remote server requires.
+    #[must_use]
+    pub fn with_token(mut self, token: impl Into<String>) -> Self {
+        self.token = Some(token.into());
         self
     }
 }
@@ -496,6 +523,10 @@ impl Preflight {
     /// only restate "no device" wastes a timeout each and tells the user
     /// nothing new.
     pub async fn run(&self, ctx: &PreflightContext) -> PreflightReport {
+        if ctx.remote_host.is_some() {
+            return self.run_remote(ctx).await;
+        }
+
         let mut report = PreflightReport::begin(&ctx.serial);
 
         let device = self.check_device(ctx).await;
@@ -537,6 +568,139 @@ impl Preflight {
         self.add_advisories(ctx, &mut report).await;
 
         report.finish()
+    }
+
+    /// Runs the same seven checks against a remote `frida-server`.
+    ///
+    /// The shape of the report is identical — seven checks, in order, with an
+    /// action on every failure — because the workbench renders one list. What
+    /// changes is where each answer comes from: the four device-side checks state
+    /// a fact about the endpoint (there is no `adb` channel to probe), `server`
+    /// asks the endpoint directly, and `target` matches the process list the
+    /// server itself reports.
+    async fn run_remote(&self, ctx: &PreflightContext) -> PreflightReport {
+        let mut report = PreflightReport::begin(&ctx.serial);
+        let requested = ctx.remote_host.as_deref().unwrap_or_default();
+
+        let host = match validate_remote_host(requested) {
+            Ok(host) => {
+                if report.device_serial.is_empty() {
+                    // The same display key a remote session gets, so the report
+                    // header names the endpoint instead of an empty device.
+                    report.device_serial = format!("remote:{host}");
+                }
+                report.push(
+                    CheckId::Device,
+                    CheckOutcome::pass(format!("Remote frida-server {host}")),
+                );
+                host
+            }
+            Err(error) => {
+                report.push(
+                    CheckId::Device,
+                    CheckOutcome::fail(
+                        error.message,
+                        "Enter the host:port the remote frida-server listens on",
+                    ),
+                );
+                report.skip_remaining();
+                return report.finish();
+            }
+        };
+
+        // No adb transport exists for a remote endpoint: saying "not checked"
+        // would claim a gap that does not exist, and probing would silently fall
+        // back to a USB device the user did not select.
+        report.push(
+            CheckId::Root,
+            CheckOutcome::pass("Not required: the remote host owns frida-server"),
+        );
+        report.push(
+            CheckId::Abi,
+            CheckOutcome::pass("Not applicable: the remote host runs its own binary"),
+        );
+
+        let cli = self.check_cli().await;
+        report.cli_version = cli.value.clone();
+        report.push(CheckId::Cli, cli);
+
+        report.push(
+            CheckId::ServerBinary,
+            CheckOutcome::pass("Provided by the remote frida-server"),
+        );
+
+        let server = self
+            .check_remote_server(&host, ctx.token.as_deref(), &mut report)
+            .await;
+        report.push(CheckId::Server, server);
+
+        let target = self.check_remote_target(ctx, &host).await;
+        report.target_available = !target.is_failure();
+        report.push(CheckId::Target, target);
+
+        // The device probes behind the other two advisories need an `adb`
+        // channel; the host encoding one is about this desktop and still applies.
+        if let Some(warning) = self.host_encoding_warning() {
+            report.warnings.push(warning);
+        }
+
+        report.finish()
+    }
+
+    /// Check 6 for a remote endpoint: does its server answer, at the CLI version?
+    async fn check_remote_server(
+        &self,
+        host: &str,
+        token: Option<&str>,
+        report: &mut PreflightReport,
+    ) -> CheckOutcome {
+        let cli = report.cli_version.clone();
+
+        let status = match self.adb.remote_server_status(host, token).await {
+            Ok(status) => status,
+            Err(error) => return CheckOutcome::fail(error.message, CheckId::Server.action()),
+        };
+
+        server_outcome(status, cli, report)
+    }
+
+    /// Check 7 for a remote endpoint: does the target appear in the server's own
+    /// process list?
+    async fn check_remote_target(&self, ctx: &PreflightContext, host: &str) -> CheckOutcome {
+        let Some(target) = ctx
+            .target
+            .as_ref()
+            .filter(|target| !target.value.trim().is_empty())
+        else {
+            return CheckOutcome::fail(
+                "No target is selected",
+                match ctx.mode {
+                    InjectionMode::Spawn => "Pick an installed app package",
+                    InjectionMode::Attach => "Pick a running process, or start the app first",
+                },
+            );
+        };
+
+        match self
+            .adb
+            .frida_processes(None, Some(host), ctx.token.as_deref())
+            .await
+        {
+            Ok(processes) => match processes.iter().find(|process| target.matches(process)) {
+                Some(process) => CheckOutcome::pass(format!(
+                    "Running on the remote host: {} (PID {})",
+                    process.name, process.pid
+                )),
+                None => CheckOutcome::fail(
+                    format!(
+                        "No process on the remote host matches {}",
+                        target.value.trim()
+                    ),
+                    "Start the target app on the remote host, or check the package / process name",
+                ),
+            },
+            Err(error) => CheckOutcome::fail(error.message, CheckId::Target.action()),
+        }
     }
 
     /// Repairs `check` and returns a fresh report.
@@ -822,55 +986,7 @@ impl Preflight {
             Err(error) => return CheckOutcome::fail(error.message, CheckId::Server.action()),
         };
 
-        report.server_path = status.path.clone();
-        report.server_version = status.server_version.clone();
-
-        let cli = status
-            .cli_version
-            .clone()
-            .or_else(|| report.cli_version.clone());
-
-        match status.state {
-            ServerState::Running => {
-                let server = status.server_version.clone().unwrap_or_default();
-
-                let Some(cli) = cli.filter(|cli| !cli.trim().is_empty()) else {
-                    // "Running" is not "ready": with no CLI version there is no
-                    // equality to check, and assuming it holds would let an
-                    // unverifiable pair through the gate. `ServerStatus::is_ready`
-                    // answers the same way, for the same reason.
-                    return CheckOutcome::fail(
-                        "frida-server is running, but the desktop CLI version is unknown, so the version match cannot be verified",
-                        CheckId::Cli.action(),
-                    );
-                };
-
-                if !versions_match(&cli, &server) {
-                    return CheckOutcome::fail(
-                        format!("The desktop CLI is {cli} but the device server is {server}"),
-                        CheckId::Server.action(),
-                    );
-                }
-
-                CheckOutcome::pass(format!("{server} · PID {}", status.pid.unwrap_or_default()))
-            }
-            ServerState::Mismatch => CheckOutcome::fail(
-                status
-                    .error
-                    .unwrap_or_else(|| "frida-server does not match the desktop CLI".to_owned()),
-                CheckId::Server.action(),
-            ),
-            ServerState::Stopped => CheckOutcome::fail(
-                "frida-server is not running on the device",
-                CheckId::Server.action(),
-            ),
-            ServerState::Degraded | ServerState::Unavailable => CheckOutcome::fail(
-                status
-                    .error
-                    .unwrap_or_else(|| "The frida-server state could not be determined".to_owned()),
-                CheckId::Server.action(),
-            ),
-        }
+        server_outcome(status, report.cli_version.clone(), report)
     }
 
     /// Check 7: is the target present for the selected mode?
@@ -1065,6 +1181,65 @@ fn target_version_warning(
             "Nothing to fix for this run: the CLI and the server must match, and they do. Pin {pinned} only when fetching a new server artifact"
         ),
     ))
+}
+
+/// Check 6 for any transport: folds a server status into one check outcome.
+///
+/// USB and remote runs share this so "running at the CLI version", "running at a
+/// different version", and "not running" cannot drift apart between them.
+fn server_outcome(
+    status: ServerStatus,
+    cli_fallback: Option<String>,
+    report: &mut PreflightReport,
+) -> CheckOutcome {
+    report.server_path = status.path.clone();
+    report.server_version = status.server_version.clone();
+
+    let cli = status.cli_version.clone().or(cli_fallback);
+
+    match status.state {
+        ServerState::Running => {
+            let server = status.server_version.clone().unwrap_or_default();
+
+            let Some(cli) = cli.filter(|cli| !cli.trim().is_empty()) else {
+                // "Running" is not "ready": with no CLI version there is no
+                // equality to check, and assuming it holds would let an
+                // unverifiable pair through the gate. `ServerStatus::is_ready`
+                // answers the same way, for the same reason.
+                return CheckOutcome::fail(
+                    "frida-server is running, but the desktop CLI version is unknown, so the version match cannot be verified",
+                    CheckId::Cli.action(),
+                );
+            };
+
+            if !versions_match(&cli, &server) {
+                return CheckOutcome::fail(
+                    format!("The desktop CLI is {cli} but the server is {server}"),
+                    CheckId::Server.action(),
+                );
+            }
+
+            CheckOutcome::pass(format!("{server} · PID {}", status.pid.unwrap_or_default()))
+        }
+        ServerState::Mismatch => CheckOutcome::fail(
+            status
+                .error
+                .unwrap_or_else(|| "frida-server does not match the desktop CLI".to_owned()),
+            CheckId::Server.action(),
+        ),
+        ServerState::Stopped => CheckOutcome::fail(
+            status
+                .error
+                .unwrap_or_else(|| "frida-server is not running".to_owned()),
+            CheckId::Server.action(),
+        ),
+        ServerState::Degraded | ServerState::Unavailable => CheckOutcome::fail(
+            status
+                .error
+                .unwrap_or_else(|| "The frida-server state could not be determined".to_owned()),
+            CheckId::Server.action(),
+        ),
+    }
 }
 
 /// One check's result before it is folded into a report.

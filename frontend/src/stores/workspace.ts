@@ -26,7 +26,14 @@ import { computed, ref } from "vue";
 
 import { settingsGet, settingsSave } from "../ipc/client";
 import { normalizeError } from "../lib/errors";
-import type { AppError, McpSettings, Settings, Theme } from "../ipc/types";
+import type {
+  AppError,
+  ConnectionMode,
+  ConnectionSettings,
+  McpSettings,
+  Settings,
+  Theme
+} from "../ipc/types";
 import { DEFAULT_MCP_SETTINGS, MCP_MAX_PORT, MCP_MIN_PORT } from "../domain/mcp-config";
 import { cycleTheme, setTheme, themeMode, type ThemeMode } from "./theme";
 import { setAutoBeforeInject } from "./preflight";
@@ -42,6 +49,19 @@ export const MAX_TERMINAL_HEIGHT = 800;
 
 /** A drag writes once, after the pointer settles. */
 const HEIGHT_SAVE_DELAY_MS = 400;
+
+/**
+ * The connection a document without a `connection` block means.
+ *
+ * Mirrors `storage::ConnectionSettings::default`: USB, no endpoint, no token. The
+ * Rust side de/serialises the block with `#[serde(default)]`, so an older
+ * `settings.json` is USB mode rather than a parse failure.
+ */
+export const DEFAULT_CONNECTION: ConnectionSettings = {
+  mode: "usb",
+  remoteHost: "",
+  token: ""
+};
 
 const settings = ref<Settings | null>(null);
 const terminalHeight = ref(DEFAULT_TERMINAL_HEIGHT);
@@ -77,16 +97,34 @@ export function clampTerminalHeight(height: number): number {
 /**
  * Applies a document to every store that renders part of it.
  *
- * Idempotent, so hydration and a write's answer can both run it.
+ * Idempotent, so hydration and a write's answer can both run it. The connection
+ * block is normalised on the way in: the Rust side always sends one, but a
+ * fixture or an older document may omit it, and every reader (the device and run
+ * stores, the connection panel) must see USB rather than `undefined`.
  */
 export function applySettings(next: Settings): void {
-  settings.value = next;
+  settings.value = { ...next, connection: normalizeConnection(next.connection) };
   terminalHeight.value = clampTerminalHeight(next.terminalHeight);
   setAutoBeforeInject(next.autoPreflightBeforeInject);
 
   if (themeMode.value !== next.theme) {
     setTheme(next.theme);
   }
+}
+
+/** A connection block with trimmed values, or USB when the block is absent. */
+export function normalizeConnection(
+  connection: ConnectionSettings | undefined
+): ConnectionSettings {
+  if (connection === undefined) {
+    return { ...DEFAULT_CONNECTION };
+  }
+
+  return {
+    mode: connection.mode === "remote" ? "remote" : "usb",
+    remoteHost: typeof connection.remoteHost === "string" ? connection.remoteHost.trim() : "",
+    token: typeof connection.token === "string" ? connection.token.trim() : ""
+  };
 }
 
 /**
@@ -326,6 +364,11 @@ export interface SettingsPatch {
    * merge below keeps the rest of the block (including the token it never saw).
    */
   mcp?: Partial<McpSettings>;
+  /**
+   * Where sessions connect. Sent whole, because USB and remote are two states of
+   * one setting: a half-updated endpoint would be an address the user never typed.
+   */
+  connection?: ConnectionSettings;
 }
 
 /**
@@ -348,6 +391,17 @@ const PROXY_SCHEMES = ["http:", "https:", "socks5:", "socks5h:"] as const;
 const MIRROR_SCHEMES = ["http:", "https:"] as const;
 
 const THEMES: readonly Theme[] = ["dark", "light", "system"];
+
+const CONNECTION_MODES: readonly ConnectionMode[] = ["usb", "remote"];
+
+/**
+ * Characters a remote `host:port` may not contain.
+ *
+ * Mirrors `core::adb::validate_remote_host`: the value is one CLI argument, so a
+ * space, a control character, or a shell metacharacter either splits it in two or
+ * means something else entirely.
+ */
+const FORBIDDEN_HOST_CHARS = /[\s\u0000-\u001f\u007f;&|$`"'<>]/;
 
 function paramsInvalid(message: string): AppError {
   return {
@@ -422,6 +476,31 @@ export function validateSettingsPatch(patch: SettingsPatch): AppError | null {
     }
   }
 
+  if (patch.connection !== undefined) {
+    const connection = patch.connection;
+    if (!CONNECTION_MODES.includes(connection.mode)) {
+      return paramsInvalid(`connection.mode must be one of ${CONNECTION_MODES.join(", ")}`);
+    }
+
+    const host = connection.remoteHost.trim();
+    if (host.length > 512) {
+      return paramsInvalid("connection.remoteHost is longer than any host:port value");
+    }
+    if (host !== "" && FORBIDDEN_HOST_CHARS.test(host)) {
+      return paramsInvalid(
+        "connection.remoteHost may not contain whitespace, control characters, or any of ; & | $ ` \" ' < >"
+      );
+    }
+
+    if (connection.mode === "remote" && host === "") {
+      return paramsInvalid("connection.remoteHost is required in remote mode, for example 127.0.0.1:7891");
+    }
+
+    if (connection.token.length > 4096) {
+      return paramsInvalid("connection.token is longer than any token the CLI accepts");
+    }
+  }
+
   return null;
 }
 
@@ -479,6 +558,9 @@ export async function updateSettings(
     // A partial block is merged onto the document, so a port change never clears
     // the token the UI deliberately does not round-trip.
     next.mcp = { ...(settings.value?.mcp ?? DEFAULT_MCP_SETTINGS), ...patch.mcp };
+  }
+  if (patch.connection !== undefined) {
+    next.connection = normalizeConnection(patch.connection);
   }
 
   stage(next);
@@ -542,3 +624,33 @@ export const workspaceTheme = computed<Theme>(() => settings.value?.theme ?? the
 export const workspaceHydrated = computed(() => hydrated.value);
 export const workspaceBusy = computed(() => pending.value > 0);
 export const workspaceError = computed(() => lastError.value);
+
+/**
+ * The saved connection, USB when nothing has been read yet.
+ *
+ * Every reader — the device store, the run gate, the connection panel — uses this
+ * rather than reaching into the document, so a cold start addresses a USB device
+ * and a remote endpoint is never half-known.
+ */
+export const workspaceConnection = computed<ConnectionSettings>(() =>
+  normalizeConnection(settings.value?.connection)
+);
+
+/**
+ * True when requests should be addressed to a remote `frida-server`.
+ *
+ * Both halves matter: `mode` says the user chose the network, and a non-empty
+ * host is what the commands can actually use. "Remote" with a blank host would
+ * be a request with no address, which the Rust boundary refuses as `params_invalid`
+ * — so the workbench stays on USB until there is somewhere to connect.
+ */
+export const isRemoteConnection = computed(
+  () =>
+    workspaceConnection.value.mode === "remote" &&
+    workspaceConnection.value.remoteHost.trim() !== ""
+);
+
+/** The `host:port` a badge or a title renders; empty in USB mode. */
+export const remoteHostLabel = computed(() =>
+  isRemoteConnection.value ? workspaceConnection.value.remoteHost.trim() : ""
+);

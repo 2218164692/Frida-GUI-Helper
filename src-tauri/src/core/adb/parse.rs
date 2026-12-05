@@ -172,6 +172,73 @@ pub(super) fn parse_processes(output: &str) -> Vec<ProcessInfo> {
     processes
 }
 
+/// Splits `frida-ps` output into processes, sorted by name then pid.
+///
+/// `frida-ps` prints a fixed two-column table with a header and a dashed divider:
+///
+/// ```text
+///      PID  Name
+///   1234  com.example.app
+/// ```
+///
+/// A name may contain spaces (`Google Play Services`), so a row is split after
+/// the pid — the first whitespace run — rather than on whitespace. The pid is the
+/// one mandatory column: a row without it is a diagnostic line, not a process.
+/// `user` is always `None`, because the tool does not print one.
+pub(super) fn parse_frida_ps(output: &str) -> Vec<ProcessInfo> {
+    let mut processes: Vec<ProcessInfo> = Vec::new();
+
+    for line in output.lines() {
+        let line = line.trim();
+        if line.is_empty() || is_frida_ps_chrome(line) {
+            continue;
+        }
+
+        let Some((pid, name)) = line.split_once(char::is_whitespace) else {
+            continue;
+        };
+        let Ok(pid) = pid.trim().parse::<u32>() else {
+            continue;
+        };
+
+        let name = name.trim();
+        if name.is_empty() {
+            continue;
+        }
+
+        processes.push(ProcessInfo {
+            pid,
+            user: None,
+            package: package_from_process_name(name),
+            name: name.to_owned(),
+        });
+    }
+
+    processes.sort_by(|left, right| {
+        left.name
+            .cmp(&right.name)
+            .then_with(|| left.pid.cmp(&right.pid))
+    });
+
+    processes
+}
+
+/// Whether a `frida-ps` line is its header or the dashed divider under it.
+fn is_frida_ps_chrome(line: &str) -> bool {
+    if line
+        .split_whitespace()
+        .next()
+        .is_some_and(|field| field.eq_ignore_ascii_case("PID"))
+    {
+        return true;
+    }
+
+    line.contains('-')
+        && line
+            .chars()
+            .all(|character| character == '-' || character.is_whitespace())
+}
+
 /// Index of the first header column matching any of `names`, case-insensitively.
 fn column(header: &[&str], names: &[&str]) -> Option<usize> {
     header
@@ -503,6 +570,62 @@ mod tests {
         assert_eq!(processes[0].user.as_deref(), Some("u0_a10"));
         assert_eq!(processes[1].pid, 1);
         assert_eq!(processes[1].package, None);
+    }
+
+    #[test]
+    fn frida_ps_reads_pid_and_a_name_that_may_contain_spaces() {
+        let output = "     PID  Name\n\
+             ----  ---------------------------------------------------------\n\
+              205  com.android.systemui\n\
+             4321  com.example.app\n\
+             4400  Google Play Services\n\
+             4401  /system/bin/surfaceflinger\n";
+
+        let processes = parse_frida_ps(output);
+
+        assert_eq!(
+            processes
+                .iter()
+                .map(|process| (process.pid, process.name.as_str()))
+                .collect::<Vec<_>>(),
+            [
+                (4401, "/system/bin/surfaceflinger"),
+                (4400, "Google Play Services"),
+                (205, "com.android.systemui"),
+                (4321, "com.example.app"),
+            ]
+        );
+        assert!(
+            processes.iter().all(|process| process.user.is_none()),
+            "frida-ps prints no user column"
+        );
+        assert_eq!(
+            processes
+                .iter()
+                .map(|process| process.package.as_deref())
+                .collect::<Vec<_>>(),
+            [
+                None,
+                None,
+                Some("com.android.systemui"),
+                Some("com.example.app")
+            ]
+        );
+    }
+
+    #[test]
+    fn frida_ps_ignores_a_header_a_divider_and_chatter() {
+        let output = "     PID  Name\n\
+             ----  -----\n\
+             Failed to connect: no server\n\
+             12    init\n";
+
+        let processes = parse_frida_ps(output);
+
+        assert_eq!(processes.len(), 1);
+        assert_eq!(processes[0].pid, 12);
+        assert_eq!(processes[0].name, "init");
+        assert!(parse_frida_ps("").is_empty());
     }
 
     #[test]

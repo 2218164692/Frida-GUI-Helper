@@ -277,3 +277,116 @@ fn a_forced_restart_stops_pushes_verifies_and_polls_for_the_new_pid() {
     assert_eq!(field(&encoded, "versionMatch"), &json!(true));
     assert_eq!(field(&encoded, "pid"), &json!("4242"));
 }
+
+/// A harness whose `frida-ps` resolves and whose remote endpoint answers.
+///
+/// The `frida-ps` binary is the one path a remote call needs: with no `adb`
+/// channel there is nothing else to ask, and resolution has to land on a real
+/// file before the scripted executor sees the command.
+fn remote_harness(host: &str) -> Harness {
+    let harness = Harness::new();
+    let _ = harness.platform.write_executable("bin", "frida-ps");
+    harness.platform.set_probe(
+        "frida-ps",
+        crate::platform::fake::ProbeResponse::Ok(
+            crate::state::test_support::FRIDA_VERSION.to_owned(),
+        ),
+    );
+    harness.executor.reply(
+        format!("frida-ps -H {host}"),
+        Reply::ok("  PID  Name\n-----  ----\n 4242  com.example.app\n"),
+    );
+    harness
+}
+
+#[test]
+fn device_processes_uses_frida_ps_for_a_remote_endpoint_and_no_serial() {
+    let host = "127.0.0.1:7891";
+    let harness = remote_harness(host);
+
+    let processes = run(device_processes(
+        harness.state(),
+        decode(json!({"remoteHost": host, "token": "s3cret"})),
+    ))
+    .expect("the remote endpoint answers");
+    let encoded = serde_json::to_value(&processes).expect("processes serialise");
+
+    assert_eq!(field(&encoded[0], "pid"), &json!(4242));
+    assert_eq!(field(&encoded[0], "package"), &json!("com.example.app"));
+
+    let call = harness
+        .executor
+        .calls()
+        .into_iter()
+        .find(|call| call.contains("frida-ps"))
+        .expect("frida-ps was asked");
+    assert!(call.contains(&format!("-H {host}")), "{call}");
+    assert!(
+        call.contains("--token s3cret"),
+        "the token travels beside -H only: {call}"
+    );
+    assert!(
+        !harness.executor.saw("ps -A"),
+        "a remote list never probes the device: {:?}",
+        harness.executor.calls()
+    );
+    assert!(
+        harness
+            .state()
+            .logs()
+            .secrets()
+            .iter()
+            .any(|secret| secret == "s3cret"),
+        "the token is registered for redaction before it is used"
+    );
+}
+
+#[test]
+fn a_saved_remote_connection_supplies_the_endpoint_and_token() {
+    let host = "127.0.0.1:7892";
+    let harness = remote_harness(host);
+    let mut settings = harness.state().settings();
+    settings.connection = crate::core::storage::ConnectionSettings {
+        mode: crate::core::storage::ConnectionMode::Remote,
+        remote_host: host.to_owned(),
+        token: "saved-token".to_owned(),
+    };
+    harness
+        .state()
+        .save_settings(&settings)
+        .expect("the connection is saved");
+
+    let status =
+        run(server_status(harness.state(), decode(json!({})))).expect("the saved endpoint answers");
+    let encoded = serde_json::to_value(&status).expect("the status serialises");
+
+    assert_eq!(field(&encoded, "path"), &json!(format!("remote://{host}")));
+    assert_eq!(field(&encoded, "state"), &json!("running"));
+
+    let call = harness
+        .executor
+        .calls()
+        .into_iter()
+        .find(|call| call.contains("frida-ps"))
+        .expect("frida-ps was asked");
+    assert!(call.contains(&format!("-H {host}")), "{call}");
+    assert!(call.contains("--token saved-token"), "{call}");
+}
+
+#[test]
+fn a_remote_request_without_a_serial_needs_no_device_and_refuses_a_bad_endpoint() {
+    let harness = Harness::new();
+
+    let error = run(device_processes(harness.state(), decode(json!({}))))
+        .expect_err("neither a serial nor an endpoint was named");
+    assert_eq!(error.code, ErrorCode::ParamsInvalid);
+    assert!(error.message.contains("serial"), "{}", error.message);
+
+    let error = run(device_processes(
+        harness.state(),
+        decode(json!({"remoteHost": "127.0.0.1; reboot"})),
+    ))
+    .expect_err("an endpoint carrying a shell metacharacter is unusable");
+    assert_eq!(error.code, ErrorCode::DeviceNotFound);
+    assert!(harness.executor.calls().is_empty(), "nothing was spawned");
+}

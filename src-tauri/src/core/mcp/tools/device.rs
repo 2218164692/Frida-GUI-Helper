@@ -21,7 +21,8 @@ use crate::events::LogLevel;
 
 use super::super::{McpDeps, Shared};
 use super::{
-    bounded, encode, flag, matches_query, ok, optional_str, params_error, require_str, ToolFuture,
+    bounded, connection, connection_label, encode, flag, matches_query, ok, optional_str,
+    params_error, require_str, serial_argument, ToolFuture,
 };
 
 tool_entries! {
@@ -36,15 +37,19 @@ tool_entries! {
         "List the processes running on one device, sorted by name then pid. Filter with \
          `query` (a case-insensitive substring of the process name or pid) and cap the \
          answer with `limit` (default 100, max 1000). Use this to find a `name` target or \
-         a `pid` to attach to.",
+         a `pid` to attach to. Name either a `serial` from list_devices or a `remoteHost` \
+         (`host:port`) frida-server; with neither, the saved remote connection is used. \
+         A remote list is what the server itself reports, so it works where a restricted \
+         `adb shell` cannot run `ps`.",
         json!({
             "type": "object",
             "properties": {
-                "serial": {"type": "string", "description": "Device serial from list_devices."},
+                "serial": {"type": "string", "description": "Device serial from list_devices; omit in remote mode."},
+                "remoteHost": {"type": "string", "description": "Remote frida-server host:port, e.g. 127.0.0.1:7891; overrides the saved connection."},
+                "token": {"type": "string", "description": "Bearer token the remote server requires; a secret, never echoed."},
                 "query": {"type": "string", "description": "Case-insensitive substring of the name or pid."},
                 "limit": {"type": "integer", "minimum": 1, "maximum": 1000, "default": 100},
             },
-            "required": ["serial"],
             "additionalProperties": false,
         }),
         list_processes
@@ -74,14 +79,17 @@ tool_entries! {
          the default path and auto-discovers a matching on-device `frida-server*` binary, which \
          is what start_frida_server and run_preflight do. `state` is `running` with \
          `versionMatch` true only when injection can work: that is the cheapest precondition \
-         check before start_session.",
+         check before start_session. Name either a `serial` or a `remoteHost`; in remote \
+         mode the answer describes the endpoint (`path` is `remote://host:port`) and the \
+         token is used but never echoed.",
         json!({
             "type": "object",
             "properties": {
-                "serial": {"type": "string"},
-                "remotePath": {"type": "string", "description": "Remote path to inspect; omit to use /data/local/tmp/frida-server and auto-discover the matching on-device frida-server* binary."},
+                "serial": {"type": "string", "description": "Device serial; omit in remote mode."},
+                "remoteHost": {"type": "string", "description": "Remote frida-server host:port; overrides the saved connection."},
+                "token": {"type": "string", "description": "Bearer token the remote server requires; a secret, never echoed."},
+                "remotePath": {"type": "string", "description": "Remote path to inspect; omit to use /data/local/tmp/frida-server and auto-discover the matching on-device frida-server* binary. Ignored in remote mode."},
             },
-            "required": ["serial"],
             "additionalProperties": false,
         }),
         server_status
@@ -121,17 +129,19 @@ tool_entries! {
         "Run the seven pre-flight checks for one device in order: device, root, ABI, CLI, \
          server binary, server, and (when a target is given) target. Reports `ready`, every \
          check with its status, and the one action that fixes each failure. The run never \
-         changes the device.",
+         changes the device. Name either a `serial` or a `remoteHost`; in remote mode the \
+         checks that need an `adb` channel describe the endpoint instead of a device.",
         json!({
             "type": "object",
             "properties": {
-                "serial": {"type": "string"},
+                "serial": {"type": "string", "description": "Device serial; omit in remote mode."},
+                "remoteHost": {"type": "string", "description": "Remote frida-server host:port; overrides the saved connection."},
+                "token": {"type": "string", "description": "Bearer token the remote server requires; a secret, never echoed."},
                 "mode": {"type": "string", "enum": ["attach", "spawn"]},
                 "targetKind": {"type": "string", "enum": ["pid", "package", "name"]},
                 "target": {"type": "string"},
                 "serverPath": {"type": "string", "description": "Remote frida-server path to verify."},
             },
-            "required": ["serial"],
             "additionalProperties": false,
         }),
         run_preflight
@@ -145,14 +155,16 @@ tool_entries! {
             "type": "object",
             "properties": {
                 "checkId": {"type": "string", "description": "The check id reported by run_preflight."},
-                "serial": {"type": "string"},
+                "serial": {"type": "string", "description": "Device serial; omit in remote mode."},
+                "remoteHost": {"type": "string", "description": "Remote frida-server host:port; overrides the saved connection."},
+                "token": {"type": "string", "description": "Bearer token the remote server requires; a secret, never echoed."},
                 "mode": {"type": "string", "enum": ["attach", "spawn"]},
                 "targetKind": {"type": "string", "enum": ["pid", "package", "name"]},
                 "target": {"type": "string"},
                 "serverPath": {"type": "string"},
                 "serverDigest": {"type": "string", "description": "Published SHA-256 of the artifact to install."},
             },
-            "required": ["checkId", "serial"],
+            "required": ["checkId"],
             "additionalProperties": false,
         }),
         repair_preflight
@@ -250,11 +262,24 @@ fn list_devices<'a>(shared: &'a Shared, _arguments: &'a Value) -> ToolFuture<'a>
 /// `list_processes`.
 fn list_processes<'a>(shared: &'a Shared, arguments: &'a Value) -> ToolFuture<'a> {
     Box::pin(async move {
-        let serial = require_str(arguments, "serial")?;
+        let deps = shared.deps();
+        let connection = connection(shared, arguments);
+        let serial = serial_argument(arguments, &connection)?;
         let limit = bounded(arguments, "limit", 100, 1000);
         let query = optional_str(arguments, "query");
 
-        let processes = shared.deps().adb.processes(serial).await?;
+        let processes = match connection.remote_host.as_deref() {
+            Some(host) => {
+                deps.adb
+                    .frida_processes(None, Some(host), connection.token.as_deref())
+                    .await?
+            }
+            None => {
+                deps.adb
+                    .processes(serial.as_deref().unwrap_or_default())
+                    .await?
+            }
+        };
         let total = processes.len();
         let matching: Vec<&crate::core::adb::ProcessInfo> = processes
             .iter()
@@ -269,7 +294,8 @@ fn list_processes<'a>(shared: &'a Shared, arguments: &'a Value) -> ToolFuture<'a
             .collect();
 
         ok(json!({
-            "serial": serial,
+            "serial": connection_label(serial, &connection),
+            "remoteHost": connection.remote_host,
             "total": total,
             "returned": matching.len(),
             "processes": encoding(&matching),
@@ -311,14 +337,23 @@ fn list_apps<'a>(shared: &'a Shared, arguments: &'a Value) -> ToolFuture<'a> {
 /// `get_server_status`.
 fn server_status<'a>(shared: &'a Shared, arguments: &'a Value) -> ToolFuture<'a> {
     Box::pin(async move {
-        let serial = require_str(arguments, "serial")?;
+        let deps = shared.deps();
+        let connection = connection(shared, arguments);
+        let serial = serial_argument(arguments, &connection)?;
         let remote = optional_str(arguments, "remotePath");
 
-        let status = shared
-            .deps()
-            .adb
-            .server_status(serial, remote.as_deref())
-            .await?;
+        let status = match connection.remote_host.as_deref() {
+            Some(host) => {
+                deps.adb
+                    .remote_server_status(host, connection.token.as_deref())
+                    .await?
+            }
+            None => {
+                deps.adb
+                    .server_status(&serial.unwrap_or_default(), remote.as_deref())
+                    .await?
+            }
+        };
 
         ok(encode(&status))
     })
@@ -592,8 +627,17 @@ fn operation_ids() -> Vec<&'static str> {
 
 /// The pre-flight context a call describes.
 fn context(shared: &Shared, arguments: &Value) -> Result<PreflightContext, AppError> {
-    let mut context = PreflightContext::new(require_str(arguments, "serial")?)
+    let connection = connection(shared, arguments);
+    let serial = serial_argument(arguments, &connection)?;
+    let mut context = PreflightContext::new(serial.unwrap_or_default())
         .with_target_version(&shared.deps().frida_target_version);
+
+    if let Some(host) = connection.remote_host {
+        context = context.with_remote_host(host);
+    }
+    if let Some(token) = connection.token {
+        context = context.with_token(token);
+    }
 
     if let Some(mode) = optional_str(arguments, "mode") {
         context = context.with_mode(InjectionMode::parse(&mode));

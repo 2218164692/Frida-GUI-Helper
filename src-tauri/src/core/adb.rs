@@ -50,6 +50,13 @@ pub const SERVER_LOG_PATH: &str = "/data/local/tmp/frida-server.log";
 /// Lines of the crash buffer one evidence read keeps.
 pub const MAX_CRASH_LOG_LINES: usize = 80;
 
+/// Rows of `ps -A` output at or below which the shell is probably restricted.
+///
+/// A header plus one row is what a locked-down build prints; two rows is the
+/// tolerance for a device that really only has `init` and one daemon. Above it,
+/// the ADB list is trusted and the Frida server is not asked.
+const RESTRICTED_PS_ROWS: usize = 2;
+
 /// Lines of the runtime crash buffer one evidence read keeps.
 pub const MAX_RUNTIME_LOG_LINES: usize = 120;
 
@@ -582,6 +589,28 @@ impl Adb {
 
         let processes = parse::parse_processes(&output.stdout);
 
+        // A restricted shell answers `ps -A` with a header and one or two rows,
+        // which is indistinguishable from a healthy device with nothing running.
+        // The Frida server knows the real list, so it gets one chance to disagree
+        // — and the ADB answer is kept whenever it has more to say, which leaves
+        // a host without `frida-ps` exactly as it was.
+        if processes.len() <= RESTRICTED_PS_ROWS {
+            if let Ok(reported) = self.frida_processes(Some(serial), None, None).await {
+                if reported.len() > processes.len() {
+                    self.log(
+                        LogLevel::Info,
+                        SOURCE,
+                        format!(
+                            "ps -A reported {} process(es); frida-ps reported {}",
+                            processes.len(),
+                            reported.len()
+                        ),
+                    );
+                    return Ok(reported);
+                }
+            }
+        }
+
         self.log(
             LogLevel::Info,
             SOURCE,
@@ -589,6 +618,169 @@ impl Adb {
         );
 
         Ok(processes)
+    }
+
+    /// Lists the processes `frida-ps` reports for a device or a remote endpoint.
+    ///
+    /// This is the list the Frida *server* believes in, so it is the only one
+    /// that still sees every process on a build whose `adb shell` is restricted,
+    /// and the only one that exists at all for a remote endpoint.
+    ///
+    /// `serial` and `remote_host` are mutually exclusive in practice: `-H` is
+    /// emitted whenever a host is given, otherwise `-D <serial>`, and `-U` when a
+    /// caller named neither. `token` is only ever sent next to `-H`, never
+    /// logged, and never echoed in an error.
+    ///
+    /// # Errors
+    ///
+    /// [`ErrorCode::ToolchainMissing`] when `frida-ps` does not resolve,
+    /// [`ErrorCode::DeviceNotFound`] for a malformed remote endpoint, and
+    /// [`ErrorCode::ServerNotRunning`] when the server did not answer.
+    pub async fn frida_processes(
+        &self,
+        serial: Option<&str>,
+        remote_host: Option<&str>,
+        token: Option<&str>,
+    ) -> Result<Vec<ProcessInfo>, AppError> {
+        let remote = remote_host.map(validate_remote_host).transpose()?;
+        let serial = serial.map(str::trim).filter(|serial| !serial.is_empty());
+        let token = token.map(str::trim).filter(|token| !token.is_empty());
+
+        let mut argv = match (remote.as_deref(), serial) {
+            (Some(host), _) => vec!["-H".to_owned(), host.to_owned()],
+            (None, Some(serial)) => vec!["-D".to_owned(), serial.to_owned()],
+            (None, None) => vec!["-U".to_owned()],
+        };
+        if let Some(token) = token {
+            argv.push("--token".to_owned());
+            argv.push(token.to_owned());
+        }
+        // The label is built without the token: a log line, an error detail, and
+        // a support bundle all quote it.
+        let label = match (remote.as_deref(), serial) {
+            (Some(host), _) => format!("frida-ps -H {host}"),
+            (None, Some(serial)) => format!("frida-ps -D {serial}"),
+            (None, None) => "frida-ps -U".to_owned(),
+        };
+
+        let program = self.frida_ps_program()?;
+        let spec = CommandSpec::new(program, argv, self.timing.command_timeout)
+            .with_env("PYTHONIOENCODING", "utf-8")
+            .with_env("PYTHONUTF8", "1");
+        let output = self.executor.execute(spec).await?;
+
+        if !output.is_success() {
+            return Err(AppError::new(
+                ErrorCode::ServerNotRunning,
+                format!("{label} did not answer: no Frida server is reachable"),
+            )
+            .with_detail(redact(output.failure_text(), token)));
+        }
+
+        let processes = parse::parse_frida_ps(&output.stdout);
+        self.log(
+            LogLevel::Info,
+            SOURCE,
+            format!("{} process(es) reported by {label}", processes.len()),
+        );
+
+        Ok(processes)
+    }
+
+    /// Probes a remote `frida-server` and reports it in the same shape as a
+    /// device's [`ServerStatus`].
+    ///
+    /// A remote endpoint has no `adb` channel, so "is the server running?" is
+    /// answered by whether `frida-ps -H <host>` can list processes: that call
+    /// needs a live, authenticated server and nothing else. A connection or
+    /// authentication failure is reported as [`ServerState::Stopped`], matching
+    /// the non-fatal reporting [`Adb::server_status`] uses — a pre-flight report
+    /// that cannot be produced is worse than one that says "not running".
+    ///
+    /// # Errors
+    ///
+    /// [`ErrorCode::DeviceNotFound`] for a malformed endpoint.
+    pub async fn remote_server_status(
+        &self,
+        host: &str,
+        token: Option<&str>,
+    ) -> Result<ServerStatus, AppError> {
+        let host = validate_remote_host(host)?;
+        let token = token.map(str::trim).filter(|token| !token.is_empty());
+        let cli_version = self.cli_version();
+
+        let mut status = ServerStatus {
+            state: ServerState::Stopped,
+            pid: None,
+            path: Some(format!("remote://{host}")),
+            server_version: None,
+            cli_version: cli_version.clone(),
+            version_match: false,
+            error: None,
+        };
+
+        match self.frida_processes(None, Some(&host), token).await {
+            Ok(processes) => {
+                // A remote server is whatever version the host runs; the CLI that
+                // just talked to it therefore agrees with it by construction. The
+                // list is only used as the liveness proof.
+                status.state = ServerState::Running;
+                status.server_version = cli_version.clone();
+                status.version_match = cli_version.is_some();
+                self.log(
+                    LogLevel::Info,
+                    SOURCE,
+                    format!(
+                        "remote server {host} answered with {} process(es)",
+                        processes.len()
+                    ),
+                );
+            }
+            Err(error) => {
+                // The hint is the redacted message only: the token never reaches
+                // the log ring, and the host is echoed back as the endpoint the
+                // user configured.
+                status.error = Some(format!(
+                    "The remote server {host} did not answer: {}",
+                    error.message
+                ));
+                self.log(
+                    LogLevel::Warn,
+                    SOURCE,
+                    format!("remote server {host} is not reachable"),
+                );
+            }
+        }
+
+        Ok(status)
+    }
+
+    /// Resolves `frida-ps`, which the Frida wheel installs beside the CLI.
+    ///
+    /// The ladder already searches `PATH`, every interpreter environment, and the
+    /// managed directories. A custom `frida` override can name a folder the
+    /// ladder never visits, so that folder is the one extra place to look.
+    fn frida_ps_program(&self) -> Result<PathBuf, AppError> {
+        if let Ok(binding) = self.toolchain.resolve(Tool::FridaPs) {
+            return Ok(binding.path);
+        }
+
+        if let Ok(cli) = self.toolchain.resolve(Tool::Frida) {
+            if let Some(directory) = cli.path.parent() {
+                if let Some(found) = self
+                    .toolchain
+                    .platform()
+                    .find_in(&[directory.to_path_buf()], Tool::FridaPs.name())
+                {
+                    return Ok(found);
+                }
+            }
+        }
+
+        self.toolchain
+            .platform()
+            .find_on_path(Tool::FridaPs.name())
+            .ok_or_else(|| AppError::toolchain_missing(Tool::FridaPs.name()))
     }
 
     /// Runs one command on the device with each argument passed as its own
@@ -2370,6 +2562,57 @@ pub fn versions_match(actual: &str, expected: &str) -> bool {
     parse::versions_match(actual, expected)
 }
 
+/// Characters that would turn a `frida-server` endpoint into something else.
+///
+/// None of them can appear in a `host:port` value, and every one of them is an
+/// operator in some shell or URL grammar, so refusing them is the one rule that
+/// keeps a pasted value from becoming a second command later.
+const FORBIDDEN_HOST_CHARS: [char; 9] = [';', '&', '|', '$', '`', '"', '\'', '<', '>'];
+
+/// Checks and trims a remote `frida-server` endpoint (`host:port`).
+///
+/// The rules are deliberately strict and purely syntactic: no whitespace, no
+/// control characters, no NUL, and no shell metacharacters. The value is handed
+/// to the Frida CLI as one argument and to the Python bridge as a JSON string,
+/// so anything that could be re-parsed as two arguments is refused here rather
+/// than interpreted somewhere else.
+///
+/// # Errors
+///
+/// [`ErrorCode::DeviceNotFound`] for an empty or malformed endpoint, with the
+/// "pick the endpoint again" recovery a typo calls for. The message never echoes
+/// the rejected value, because it may carry a control character.
+pub fn validate_remote_host(host: &str) -> Result<String, AppError> {
+    let host = host.trim();
+
+    if host.is_empty() {
+        return Err(AppError::new(
+            ErrorCode::DeviceNotFound,
+            "No remote frida-server endpoint is configured: enter host:port",
+        )
+        .with_recovery(RecoveryAction::new(RecoveryKind::Redetect)));
+    }
+
+    let malformed = host.chars().any(|character| {
+        character.is_whitespace()
+            || character.is_control()
+            || FORBIDDEN_HOST_CHARS.contains(&character)
+    });
+
+    if malformed {
+        return Err(AppError::new(
+            ErrorCode::DeviceNotFound,
+            "The remote frida-server endpoint is not a valid host:port value",
+        )
+        .with_detail(
+            "a remote host may not contain whitespace, control characters, or any of ; & | $ ` \" ' < >",
+        )
+        .with_recovery(RecoveryAction::new(RecoveryKind::Redetect)));
+    }
+
+    Ok(host.to_owned())
+}
+
 /// Companion extensions that sit beside `frida-server*` binaries and are never
 /// executables themselves.
 fn is_companion_file(path: &str) -> bool {
@@ -2387,6 +2630,18 @@ fn pushed_name(local: &Path) -> String {
         || "the artifact".to_owned(),
         |name| name.to_string_lossy().into_owned(),
     )
+}
+
+/// Replaces a secret inside `text`, when one is known.
+///
+/// A CLI's stderr is quoted into an `AppError` detail, which reaches the terminal
+/// and a support bundle. A remote token must never be readable there, and the
+/// failure text is the one string this module does not compose itself.
+fn redact(text: &str, secret: Option<&str>) -> String {
+    match secret.filter(|secret| !secret.is_empty()) {
+        Some(secret) => text.replace(secret, "[redacted]"),
+        None => text.to_owned(),
+    }
 }
 
 /// Rejects an empty serial before any process is spawned.

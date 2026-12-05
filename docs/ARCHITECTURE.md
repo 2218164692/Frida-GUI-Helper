@@ -169,7 +169,7 @@ not in the working tree.
 
 ## 4. Rust deep-module map
 
-All twelve modules live under `src-tauri/src/`. Each entry states the **external
+All fourteen modules live under `src-tauri/src/`. Each entry states the **external
 interface**, what the **implementation** hides, the invariant that must never
 leak, and the milestone that lands it.
 
@@ -190,6 +190,8 @@ pub trait Platform: Send + Sync {
     fn command(&self, program: &Path) -> Command;        // never shows a console
     fn terminate_tree(&self, child: &mut Child) -> Result<(), AppError>;
     fn reveal(&self, path: &Path) -> Result<(), AppError>;
+    fn open_url(&self, url: &str) -> Result<(), AppError>;  // default browser, no shell
+    fn launch_installer(&self, path: &Path) -> Result<(), AppError>; // Windows only
     fn set_private_file_permissions(&self, path: &Path) -> Result<(), AppError>;
     fn make_executable(&self, path: &Path) -> Result<(), AppError>;
 }
@@ -476,6 +478,17 @@ pub struct SessionLogEntry {
   a caller collected, best-effort: an unknown id is a no-op, since losing evidence
   about a session that already ended is the worse outcome.
 
+- **Remote sessions are the same engine.** `StartRequest.remote_host` (plus an
+  optional `token`) switches the transport flag from `-D <serial>` to
+  `-H <host>`, adds `--token` before the caller's extra flags, and reaches the
+  bridge as `remoteHost`/`token` in its owner-only config, where it becomes
+  `frida.get_device_manager().add_remote_device(host, token=…)`. A remote request
+  with no serial is filed under `remote:<host>`, so the registry, the tab, and the
+  log key stay non-empty instead of failing `device_not_found`. The token is never
+  part of a `SessionInfo`, an event, or a log line. Hosts are validated before any
+  process exists: whitespace, control characters, and every one of `;`, `&`, `|`,
+  `$`, backtick, both quotes, and both angle brackets are refused.
+
 ### 4.5 `preflight` — preconditions (M1)
 
 ```rust
@@ -519,6 +532,14 @@ pub struct PreflightWarning { pub id: String, pub severity: String,
   and only when the device check passed: a phone that is not reachable cannot be
   introspected. `protections` carries the same detections in structured form so
   the UI can list vendors and risk levels instead of re-parsing the sentence.
+- **Remote mode keeps the same seven rows.** When `PreflightContext.remote_host`
+  is set there is no `adb` channel: `device` validates the endpoint, `root` and
+  `abi` state why they do not apply, `server-binary` says the remote host owns the
+  binary, `server` probes `frida-ps -H <host> [--token …]` through
+  `Adb::remote_server_status`, and `target` matches the process list that same
+  call returns. A malformed endpoint fails `device` and short-circuits the rest,
+  exactly as a missing USB device does, and the whole run never sends an `adb`
+  command.
 - **Depth:** one report drives the header badge, the dialog, the optional
   automatic pre-injection check, and the pre-flight advisory list.
 
@@ -667,6 +688,11 @@ impl Storage {
   copy and adopted in memory only after the write succeeds.
 - **Depth:** stores expose list/get/save/delete; durability is not a caller
   concern.
+- **`Settings.connection` is the remote transport.** `mode` is `usb` or `remote`,
+  with `remoteHost` and a bearer `token`. All three carry serde defaults, so a
+  settings file written before this field existed loads as USB with empty strings;
+  `remoteHost` and `token` are trimmed and stripped of control characters on every
+  read and save, and the token is registered as a diagnostic secret.
 
 ### 4.9 `codeshare` — third-party scripts (M1)
 
@@ -756,7 +782,7 @@ pub struct ScriptSafetyAnalysis { pub tier: &'static str, pub notes: Vec<String>
   `include_str!`), category ordering, the shared `hookNowOrOnLoad` prelude, the
   `@frida-gui` metadata parsing that derives `parameter_count`, and the Frida
   16/17 API alignment (deferred module hooking, DEX dump, SSL pinning, native
-  trace/patch, pointer-instance reads and writes).
+  trace/patch, pointer-instance reads and writes, JNI-table and `dlopen` tracing).
 - **Invariant:** every shipped template parses to a valid schema, renders from its
   own defaults with no `{{…}}` left, and uses no API Frida 17 removed
   (`Module.findExportByName(null, …)`, `Memory.read*`, `Memory.write*`,
@@ -903,6 +929,17 @@ pub struct McpStatus { pub running: bool, pub host: String, pub port: u16,
   `collectCrashOnFailure` is true (default), so the answer explains *why* the
   process is gone. `checkServerReady` (default true) turns a stopped or mismatched
   `frida-server` into an actionable refusal before anything is spawned.
+- **Remote mode is one argument, not a second tool set.** `list_processes`,
+  `get_server_status`, `run_preflight`, `repair_preflight`, `start_session`,
+  `run_and_collect_logs`, and `restart_session` accept optional `remoteHost` and
+  `token` arguments. The saved `connection` block is the default, so an agent told
+  "the app is in remote mode" needs no endpoint; an explicit `remoteHost` wins, and
+  the saved token is inherited only for the host it belongs to. `serial` becomes
+  optional exactly when an endpoint resolves, the streamed tools report the same
+  `remote:<host>` identity the engine files a session under, the token is
+  registered with the log ring before the process exists, and `update_settings`
+  accepts the `connection` block while returning its token as `[redacted]` —
+  echoing the marker back preserves the stored one and `""` clears it.
 - **The rest of the surface.** `collect_crash_evidence` and
   `inspect_apk_protections` expose the `adb` evidence calls (the crash answer is
   redacted; the protection answer carries `safeToHookAppClasses` and per-vendor
@@ -931,6 +968,54 @@ pub struct McpStatus { pub running: bool, pub host: String, pub port: u16,
   commands through the production handler on a discovered ephemeral port, so the
   wire shape, the port refusal, and the rotated token's redaction are proven at
   the same seam the panel uses.
+
+### 4.14 `updater` — verified release installs (Stages 1–2)
+
+```rust
+impl Updater {
+    pub fn new(platform: Arc<dyn Platform>, sink: Arc<dyn EventSink>) -> Result<Self, AppError>;
+    pub fn with_transport(platform: Arc<dyn Platform>, sink: Arc<dyn EventSink>,
+                          transport: Arc<dyn UpdateTransport>) -> Self;
+    pub fn check(&self, current_version: &str) -> Result<UpdateCheckResult, AppError>;
+    pub fn install(&self, request: &UpdateInstallRequest) -> Result<UpdateInstallOutcome, AppError>;
+    pub fn set_proxy(&self, proxy_url: &str) -> Result<(), AppError>;
+}
+
+pub fn allowlisted_external_url(raw: &str) -> Result<String, AppError>;
+pub fn is_newer_version(current: &str, latest: &str) -> bool;
+pub fn parse_sha256sums(contents: &str, filename: &str) -> Option<String>;
+```
+
+- **Implementation hides:** the GitHub release feed shape, asset selection (the
+  `*-setup.exe` and `SHA256SUMS` assets), version parsing (`v?X.Y.Z(-pre)`, stable
+  above its own prerelease), the checksum-list format, the download/verify/rename
+  sequence, and the `reqwest` client (rustls, the saved proxy, a 30 s metadata
+  deadline, a 10 min download deadline, a 2 MiB metadata cap, a 50 MiB installer
+  cap).
+- **Invariant:** the checksum list is fetched **before** any installer byte, and a
+  missing, malformed, or non-matching digest deletes the `.part` file and fails
+  with `checksum_mismatch` — there is no unverified install path. A download URL
+  must be an asset of a release of this repository, and a browser may be opened on
+  only two origins: this repository and `linux.do`.
+- **Layering:** the installer is written to `<cache>/updates`, renamed into place
+  only after verification, and started through `Platform::launch_installer`, so
+  only `platform/` knows that Windows runs an `.exe` and UNIX cannot. A failed
+  launch is reported (`launched: false` plus the release page), not raised: the
+  verified file is already on disk.
+- **Control surface:** three IPC commands are thin adapters over this module.
+  `app_open_url` (in `commands/health.rs`, beside the shell identity it belongs
+  with) refuses anything outside [`allowlisted_external_url`] before the shell sees
+  it; `update_check` reports this build's version beside the newest published one;
+  `update_install` takes the five fields the check reported rather than "the newest
+  release", so a publication between the check and the click cannot swap the
+  artifact under the user. Both updater commands run through `super::blocking`, so
+  a 50 MiB download never stalls an async worker.
+- **Tests:** offline, against an injected transport — allowlisted URLs, version
+  ordering, both `SHA256SUMS` spellings, check (newer / already latest / newer but
+  unverifiable), install (verified + launched, missing digest fails before the
+  download, tampered bytes deleted, path-traversal name refused, proxy rebuild).
+  `commands/updater/tests.rs` repeats the two commands and the three-way wire shape
+  (check, verified install, refused tampered install) through the command seam.
 
 ---
 
@@ -1038,27 +1123,29 @@ fetches the matching artifact on demand.
 
 ### 6.2 Commands
 
-The handler registers **45 commands**: 44 domain commands plus the M0 shell
+The handler registers **48 commands**: 47 domain commands plus the M0 shell
 tracer bullet `get_app_info`. The M3 additions are `script_hub_list` (the embedded
 Frida 16/17 catalog), the local-script and profile groups, CodeShare review and
 trust, and the settings/toolchain switching commands. The Stage 2 MCP additions
 are `mcp_status`, `mcp_start`, `mcp_stop`, and `mcp_rotate_token` — four commands
 over one core module (§4.13) so the settings panel and the agent endpoint read the
-same `McpStatus`. The table below is the
-complete contract; `commands::ipc_tests` holds it to that count and to the
-single-`request`-argument rule.
+same `McpStatus`. Version 2.0.1 adds three: `app_open_url` (the updater's two-origin
+allowlist, §4.14), `update_check`, and `update_install`. The table below is the
+complete contract; `lib.rs`'s `EXPECTED_COMMANDS` and `commands::ipc_tests` hold it
+to that count and to the single-`request`-argument rule.
 
 | Group       | Command                                                                                                     | Request → Response                                                          | Module        |
 | ----------- | ----------------------------------------------------------------------------------------------------------- | --------------------------------------------------------------------------- | ------------- |
 | Shell       | `get_app_info`                                                                                              | `()` → `AppInfo`                                                            | health        |
+| Shell       | `app_open_url`                                                                                              | `{ url }` → `()`                                                            | updater       |
 | Toolchain   | `toolchain_snapshot`                                                                                        | `()` → `ToolchainSnapshot`                                                  | toolchain     |
 | Toolchain   | `toolchain_set_override`                                                                                    | `{ tool, path? }` → `ToolchainSnapshot`                                     | toolchain     |
 | Toolchain   | `toolchain_prepare`                                                                                         | `{ tool, version?, url?, digest? }` → `ToolchainSnapshot`                   | toolchain     |
 | Server      | `server_ensure`                                                                                             | `{ abi, version?, digest?, url? }` → `ServerArtifact`                       | toolchain     |
 | Device      | `device_list`                                                                                               | `()` → `Device[]`                                                           | adb           |
 | Device      | `device_apps`                                                                                               | `{ serial, includeSystem? }` → `AppEntry[]`                                 | adb           |
-| Device      | `device_processes`                                                                                          | `{ serial }` → `ProcessInfo[]`                                              | adb           |
-| Server      | `server_status`                                                                                             | `{ serial, remotePath? }` → `ServerStatus`                                  | adb           |
+| Device      | `device_processes`                                                                                          | `{ serial?, remoteHost?, token? }` → `ProcessInfo[]`                        | adb           |
+| Server      | `server_status`                                                                                             | `{ serial?, remotePath?, remoteHost?, token? }` → `ServerStatus`            | adb           |
 | Server      | `server_start`                                                                                              | `{ serial, localPath?, remotePath?, forceRestart? }` → `ServerStatus`       | adb           |
 | Server      | `server_stop`                                                                                               | `{ serial }` → `ServerStop`                                                 | adb           |
 | Session     | `session_start`                                                                                             | `SessionStartRequest` → `SessionInfo`                                       | frida         |
@@ -1087,6 +1174,8 @@ single-`request`-argument rule.
 | Diagnostics | `diagnostics_run_operation`                                                                                 | `{ id, serial? }` → `OperationOutput`                                       | operations    |
 | Diagnostics | `diagnostics_bundle`                                                                                        | `{ destination, device?, serverLog?, logcat? }` → `BundleOutcome`           | diagnostics   |
 | Logs        | `log_list` / `log_clear`                                                                                    | `{ afterSeq? }` / `()` → `LogEntry[]` / `()`                                | diagnostics   |
+| Updater     | `update_check`                                                                                              | `()` → `UpdateCheckResult`                                                  | updater       |
+| Updater     | `update_install`                                                                                            | `{ version, installerName, installerUrl, sha256SumsUrl, releaseUrl }` → `UpdateInstallOutcome` | updater |
 
 Every command returns `Result<T, AppError>`. Response DTOs are the core modules'
 own serialisable values (`Device`, `SessionInfo`, `Profile`, `Settings`,
@@ -1144,6 +1233,21 @@ nothing.
 Validation at the boundary: non-empty serial, non-empty script source, values
 matching the schema, paths inside allowed roots for import, and bundle output
 inside the chosen directory. Failures are `AppError` values, not panics.
+
+A serial is required **unless the request resolves a remote endpoint**: an
+explicit `remoteHost` wins, otherwise a saved `connection.mode` of `remote` with a
+non-empty `remoteHost` supplies it (`ConnectionSettings::resolve`). The saved token
+is inherited only for the host it belongs to, and every request-supplied token is
+registered with the diagnostics ring before anything is spawned, so it can never
+reach a log line, an error detail, or a support bundle. `session_start`,
+`preflight_run`, and `preflight_repair` follow the same rule, and a remote session
+is filed under `remote:<host>` so it needs no serial at all.
+
+`update_install` takes the five fields `update_check` reported rather than "the
+newest release": the installer is identified by name and by the digest published
+in that release's `SHA256SUMS`, so a release published between the check and the
+click cannot swap the artifact under the user. Both updater commands run on a
+blocking task, and neither response carries a token or an installer byte.
 
 ### 6.3 `AppError` envelope
 
@@ -1764,10 +1868,11 @@ run context rather than the list.
 
 ### 7.9 Settings, toolchain switching, and the bundle
 
-The Settings dialog is five tabs over state that already lives elsewhere:
-**General** (theme, the pre-inject gate), **Toolchain**, **Server cache**, **MCP**,
-and **Diagnostics**. It owns no preference: every write goes through a store
-action, and every read comes from the snapshot the backend produced.
+The Settings dialog is six tabs over state that already lives elsewhere:
+**General** (language, theme, the pre-inject gate), **Toolchain**, **Server cache**
+(with the USB or remote connection that reaches it), **MCP**, **Diagnostics**, and
+**About**. It owns no preference: every write goes through a store action, and
+every read comes from the snapshot the backend produced.
 
 - **The MCP tab is one status, three actions, and one generated snippet.**
   `stores/mcp.ts` keeps the single `McpStatus` all four MCP commands answer with,
@@ -1820,6 +1925,33 @@ action, and every read comes from the snapshot the backend produced.
   reaches `settings.json`. When the backend still refuses one (an unusable
   proxy, an unwritable file), the document is re-read and the fields render the
   rolled-back values instead of the value the backend rejected.
+- **The connection is one saved block.** `ConnectionSettingsPanel` sits at the
+  top of the Server cache tab, because that is where a reachable server is
+  configured. USB (a serial through `adb -D`) and remote (`-H <host>` plus
+  `--token`) are two states of `settings.connection`, and the panel writes the
+  block whole through `updateSettings({ connection })`: a half-updated endpoint
+  would be an address the user never typed, and a remote mode with no host is
+  refused before it is staged. `stores/workspace.ts` normalises the block on read,
+  so a document without one — an older `settings.json`, a test fixture — is USB,
+  and `isRemoteConnection` requires *both* the mode and a non-empty host, which is
+  exactly when `ConnectionSettings::resolve` puts a request on the network. While
+  it is true, `stores/device.ts` refreshes processes and server status with a blank
+  serial (the backend answers from `frida-ps -H <host>`), `stores/run.ts` builds a
+  pre-flight context and a session request with no USB device, and the sidebar's
+  remote badge re-probes the endpoint without a selection to gate on. The token
+  travels in the saved block and never in a request the UI composes: the backend
+  inherits it for the host it belongs to.
+- **The About tab is the only place that checks for updates.**
+  `stores/updater.ts` owns the check, the install, and the refusal.
+  `update_install` is sent the five fields the check reported — never "the newest
+  release" — so a release published between the click and the call cannot swap the
+  installer. Installer progress is the same `runtime:progress` book, filtered to
+  the `app-update` job, so the panel adds no second listener. Release notes are
+  third-party Markdown and render as plain, pre-wrapped text (never `v-html`), and
+  every link goes through `app_open_url`, because a webview that navigates itself
+  away from the workbench is the problem that command exists to prevent. The
+  identity above them comes from the `get_app_info` handshake, so the version on
+  screen is the one the binary reports.
 - **The export says how much it redacted.** `stores/diagnostics.ts` owns the
   destination and the outcome; `diagnostics_bundle` composes the archive from the
   shared log ring, so the frontend never sends log text and never performs a

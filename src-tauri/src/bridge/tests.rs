@@ -152,6 +152,8 @@ fn the_shutdown_hook_stops_a_live_session_and_runs_only_once() {
         harness.state(),
         crate::commands::dto::SessionStartRequest {
             serial: "block".to_owned(),
+            remote_host: None,
+            token: None,
             mode: crate::core::frida::InjectMode::Attach,
             target_kind: crate::core::frida::TargetKind::Name,
             target: "demo".to_owned(),

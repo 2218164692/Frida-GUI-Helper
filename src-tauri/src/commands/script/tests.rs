@@ -163,11 +163,11 @@ fn script_import_refuses_a_directory_and_a_blank_path() {
 fn script_hub_list_returns_the_curated_catalog_in_order() {
     let listed = script_hub_list().expect("the hub is embedded data");
 
-    assert_eq!(listed.len(), 14);
+    assert_eq!(listed.len(), 16);
     assert_eq!(listed[0].id, "connection-probe", "catalog order is stable");
     assert!(
-        listed.iter().all(|template| template.parameter_count <= 5),
-        "a template form stays small enough to fill in"
+        listed.iter().all(|template| template.parameter_count <= 6),
+        "a template form stays small enough to fill in: six toggles is the ceiling"
     );
 
     let with_schema = listed

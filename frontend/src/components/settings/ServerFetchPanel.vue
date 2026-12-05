@@ -31,6 +31,7 @@ import {
   toolchainJobs
 } from "../../stores/toolchain";
 import { workbenchHandshake } from "../../stores/workbench";
+import ConnectionSettingsPanel from "./ConnectionSettingsPanel.vue";
 import ProgressRow from "./ProgressRow.vue";
 
 /** The four ABIs the backend accepts, with the asset suffix it derives. */
@@ -70,6 +71,9 @@ async function fetchArtifact(): Promise<void> {
 
 <template>
   <div class="space-y-4 px-4 py-3">
+    <!-- Where the workbench connects: a USB serial, or a remote -H endpoint. -->
+    <ConnectionSettingsPanel class="border-b border-border pb-4" />
+
     <section class="space-y-2">
       <div class="flex items-center gap-2">
         <HardDriveDownload :size="14" :stroke-width="1.5" class="shrink-0 text-accent" />

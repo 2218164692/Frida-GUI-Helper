@@ -21,7 +21,7 @@ use crate::core::preflight::{
     InjectionMode, PreflightContext, Target, TargetKind as PreflightTargetKind,
 };
 use crate::core::script_params::ParamValues;
-use crate::core::storage::{ImportedScript, ScriptSaveRequest};
+use crate::core::storage::{ImportedScript, ResolvedConnection, ScriptSaveRequest};
 use crate::error::AppError;
 
 /// `toolchain_set_override`: which tool, and where it lives.
@@ -73,15 +73,22 @@ pub struct ServerEnsureRequest {
     pub url: Option<String>,
 }
 
-/// `server_status`: read one device's server state.
+/// `server_status`: read one device's server state, or one remote endpoint's.
 #[derive(Debug, Clone, Deserialize)]
 #[serde(rename_all = "camelCase")]
 pub struct ServerStatusRequest {
-    /// Device serial.
+    /// Device serial; required unless a remote endpoint is resolved.
+    #[serde(default)]
     pub serial: String,
     /// Remote path to inspect; `null` uses the default.
     #[serde(default)]
     pub remote_path: Option<String>,
+    /// Remote `frida-server` endpoint (`host:port`); overrides the saved one.
+    #[serde(default)]
+    pub remote_host: Option<String>,
+    /// Bearer token that endpoint requires. A secret: never logged, never echoed.
+    #[serde(default)]
+    pub token: Option<String>,
 }
 
 /// `server_start`: push (when needed), verify, and launch.
@@ -124,16 +131,33 @@ pub struct DeviceAppsRequest {
 #[derive(Debug, Clone, Deserialize)]
 #[serde(rename_all = "camelCase")]
 pub struct DeviceProcessesRequest {
-    /// Device serial.
+    /// Device serial; required unless a remote endpoint is resolved.
+    #[serde(default)]
     pub serial: String,
+    /// Remote `frida-server` endpoint (`host:port`); overrides the saved one.
+    #[serde(default)]
+    pub remote_host: Option<String>,
+    /// Bearer token that endpoint requires. A secret: never logged, never echoed.
+    #[serde(default)]
+    pub token: Option<String>,
 }
 
 /// `session_start`: everything one injection needs.
 #[derive(Debug, Clone, Deserialize)]
 #[serde(rename_all = "camelCase")]
 pub struct SessionStartRequest {
-    /// Device serial; never empty, never implicit.
+    /// Device serial; required unless a remote endpoint is resolved.
+    ///
+    /// A remote session has no USB serial: the engine files it under
+    /// `remote:<host>`, so a blank value is not an unnamed device.
+    #[serde(default)]
     pub serial: String,
+    /// Remote `frida-server` endpoint (`host:port`); overrides the saved one.
+    #[serde(default)]
+    pub remote_host: Option<String>,
+    /// Bearer token that endpoint requires. A secret: never logged, never echoed.
+    #[serde(default)]
+    pub token: Option<String>,
     /// Attach or spawn.
     pub mode: InjectMode,
     /// What `target` names.
@@ -162,17 +186,26 @@ pub struct SessionStartRequest {
 impl SessionStartRequest {
     /// Validates the boundary rules and converts onto the engine's request.
     ///
+    /// `connection` is what the command resolved against the saved settings, so
+    /// a remote mode saved by the user needs no serial in the payload.
+    ///
     /// # Errors
     ///
-    /// [`crate::error::ErrorCode::ParamsInvalid`] for a blank serial, target, or
-    /// script source: the engine cannot explain a request that named nothing.
-    pub fn into_request(self) -> Result<StartRequest, AppError> {
-        let serial = super::required(&self.serial, "serial")?.to_owned();
+    /// [`crate::error::ErrorCode::ParamsInvalid`] for a blank target or script
+    /// source, and for a blank serial on a request that is not remote: the engine
+    /// cannot explain a request that named no device.
+    pub fn into_request(self, connection: ResolvedConnection) -> Result<StartRequest, AppError> {
+        let serial = self.serial.trim().to_owned();
+        if serial.is_empty() && !connection.is_remote() {
+            return Err(super::invalid("serial"));
+        }
         let target = super::required(&self.target, "target")?.to_owned();
         super::required(&self.script_source, "scriptSource")?;
 
         Ok(StartRequest {
             serial,
+            remote_host: connection.remote_host,
+            token: connection.token,
             mode: self.mode,
             target_kind: self.target_kind,
             target,
@@ -223,8 +256,15 @@ pub struct TargetRequest {
 #[derive(Debug, Clone, Deserialize)]
 #[serde(rename_all = "camelCase")]
 pub struct PreflightRequest {
-    /// Device serial.
+    /// Device serial; required unless a remote endpoint is resolved.
+    #[serde(default)]
     pub serial: String,
+    /// Remote `frida-server` endpoint (`host:port`); overrides the saved one.
+    #[serde(default)]
+    pub remote_host: Option<String>,
+    /// Bearer token that endpoint requires. A secret: never logged, never echoed.
+    #[serde(default)]
+    pub token: Option<String>,
     /// `attach` or `spawn`; `null` behaves as `attach`.
     #[serde(default)]
     pub mode: Option<String>,
@@ -242,16 +282,32 @@ pub struct PreflightRequest {
 impl PreflightRequest {
     /// Converts onto the engine's context, validating the target kind.
     ///
+    /// `connection` is what the command resolved against the saved settings; a
+    /// remote run has no device serial to name.
+    ///
     /// # Errors
     ///
-    /// [`crate::error::ErrorCode::ParamsInvalid`] for a blank serial or a target
-    /// kind the engine does not define.
-    pub fn into_context(self) -> Result<PreflightContext, AppError> {
-        let serial = super::required(&self.serial, "serial")?.to_owned();
+    /// [`crate::error::ErrorCode::ParamsInvalid`] for a blank serial on a request
+    /// that is not remote, or a target kind the engine does not define.
+    pub fn into_context(
+        self,
+        connection: ResolvedConnection,
+    ) -> Result<PreflightContext, AppError> {
+        let serial = self.serial.trim().to_owned();
+        if serial.is_empty() && !connection.is_remote() {
+            return Err(super::invalid("serial"));
+        }
+
         let mut context = PreflightContext::new(serial).with_mode(match self.mode.as_deref() {
             Some(mode) => InjectionMode::parse(mode),
             None => InjectionMode::Attach,
         });
+        if let Some(host) = connection.remote_host {
+            context = context.with_remote_host(host);
+        }
+        if let Some(token) = connection.token {
+            context = context.with_token(token);
+        }
 
         if let Some(target) = self.target {
             let value = super::required(&target.value, "target.value")?;
@@ -474,6 +530,14 @@ pub struct OperationRequest {
     pub serial: Option<String>,
 }
 
+/// `app_open_url`: one of the two addresses the product may open.
+#[derive(Debug, Clone, Deserialize)]
+#[serde(rename_all = "camelCase")]
+pub struct OpenUrlRequest {
+    /// Absolute URL; validated against the updater's allowlist before it opens.
+    pub url: String,
+}
+
 /// `mcp_start`: the fields a start may override before it binds.
 ///
 /// Every field is optional and every one of them is persisted first when it is
@@ -584,6 +648,8 @@ mod tests {
     fn a_session_request_validates_its_boundary_fields() {
         let blank = SessionStartRequest {
             serial: "  ".to_owned(),
+            remote_host: None,
+            token: None,
             mode: InjectMode::Attach,
             target_kind: TargetKind::Name,
             target: "demo".to_owned(),
@@ -595,12 +661,17 @@ mod tests {
             env: std::collections::BTreeMap::new(),
         };
         assert_eq!(
-            blank.into_request().expect_err("blank serial").code,
+            blank
+                .into_request(ResolvedConnection::usb())
+                .expect_err("blank serial")
+                .code,
             ErrorCode::ParamsInvalid
         );
 
         let request = SessionStartRequest {
             serial: "R58M1234AB".to_owned(),
+            remote_host: None,
+            token: None,
             mode: InjectMode::Spawn,
             target_kind: TargetKind::Package,
             target: "com.example.app".to_owned(),
@@ -611,13 +682,47 @@ mod tests {
             extra_args: Vec::new(),
             env: std::collections::BTreeMap::new(),
         }
-        .into_request()
+        .into_request(ResolvedConnection::usb())
         .expect("a complete request converts");
 
         assert_eq!(request.mode, InjectMode::Spawn);
         assert_eq!(request.target_kind, TargetKind::Package);
         assert_eq!(request.values.len(), 1);
         assert!(request.script_id.is_none(), "a blank id is no id");
+    }
+
+    #[test]
+    fn a_remote_session_request_needs_no_serial_but_an_endpoint_does() {
+        let remote = decode::<SessionStartRequest>(json!({
+            "remoteHost": "127.0.0.1:7891",
+            "token": "s3cret",
+            "mode": "attach",
+            "targetKind": "name",
+            "target": "demo",
+            "scriptSource": "console.log('hi');",
+        }));
+
+        let request = remote
+            .into_request(ResolvedConnection {
+                remote_host: Some("127.0.0.1:7891".to_owned()),
+                token: Some("s3cret".to_owned()),
+            })
+            .expect("a remote session names no serial");
+
+        assert!(request.serial.is_empty());
+        assert_eq!(request.remote_host.as_deref(), Some("127.0.0.1:7891"));
+        assert_eq!(request.token.as_deref(), Some("s3cret"));
+
+        // The same payload without a resolved endpoint is a deviceless request.
+        let error = decode::<SessionStartRequest>(json!({
+            "mode": "attach",
+            "targetKind": "name",
+            "target": "demo",
+            "scriptSource": "console.log('hi');",
+        }))
+        .into_request(ResolvedConnection::usb())
+        .expect_err("no serial and no endpoint");
+        assert_eq!(error.code, ErrorCode::ParamsInvalid);
     }
 
     #[test]
@@ -637,7 +742,9 @@ mod tests {
         assert_eq!(request.extra_args, ["--runtime=v8", "--no-pause"]);
         assert_eq!(request.env.len(), 2);
 
-        let forwarded = request.into_request().expect("a complete request converts");
+        let forwarded = request
+            .into_request(ResolvedConnection::usb())
+            .expect("a complete request converts");
 
         assert_eq!(forwarded.script_id.as_deref(), Some("hook-1"));
         assert_eq!(forwarded.extra_args.len(), 2);
@@ -652,7 +759,7 @@ mod tests {
             "target": {"kind": "package", "value": "com.example.app"},
             "serverPath": "/data/local/tmp/frida-server",
         }))
-        .into_context()
+        .into_context(ResolvedConnection::usb())
         .expect("a complete context converts");
 
         assert_eq!(context.serial, "R58M1234AB");
@@ -670,9 +777,33 @@ mod tests {
             "serial": "R58M1234AB",
             "target": {"kind": "thread", "value": "main"},
         }))
-        .into_context()
+        .into_context(ResolvedConnection::usb())
         .expect_err("an unknown kind is a boundary failure");
         assert_eq!(error.code, ErrorCode::ParamsInvalid);
+    }
+
+    #[test]
+    fn a_remote_preflight_request_carries_its_endpoint_and_token() {
+        let context: PreflightContext = decode::<PreflightRequest>(json!({
+            "remoteHost": "127.0.0.1:7891",
+            "token": "s3cret",
+        }))
+        .into_context(ResolvedConnection {
+            remote_host: Some("127.0.0.1:7891".to_owned()),
+            token: Some("s3cret".to_owned()),
+        })
+        .expect("a remote context names no serial");
+
+        assert!(context.serial.is_empty());
+        assert_eq!(context.remote_host.as_deref(), Some("127.0.0.1:7891"));
+        assert_eq!(context.token.as_deref(), Some("s3cret"));
+    }
+
+    #[test]
+    fn an_open_url_request_decodes_its_single_camel_case_field() {
+        let request: OpenUrlRequest = decode(json!({"url": "https://linux.do"}));
+
+        assert_eq!(request.url, "https://linux.do");
     }
 
     #[test]

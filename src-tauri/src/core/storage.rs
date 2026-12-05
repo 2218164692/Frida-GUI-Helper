@@ -1032,6 +1032,149 @@ impl McpSettings {
     }
 }
 
+/// How a session reaches the device's `frida-server`.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Default, Serialize, Deserialize)]
+#[serde(rename_all = "snake_case")]
+pub enum ConnectionMode {
+    /// Over USB, through an `adb`-visible serial.
+    #[default]
+    Usb,
+    /// Over the network, to a `frida-server` listening on `host:port`.
+    Remote,
+}
+
+impl ConnectionMode {
+    /// The wire name, so a tool can report the mode without a second match.
+    #[must_use]
+    pub const fn as_str(self) -> &'static str {
+        match self {
+            Self::Usb => "usb",
+            Self::Remote => "remote",
+        }
+    }
+}
+
+/// The endpoint and token one request connects with, after the saved connection
+/// has been consulted.
+///
+/// `remote_host: None` means USB, and the caller must then use its serial. A
+/// `token` only ever appears beside a host: the Frida CLI accepts `--token`
+/// beside `-H` alone, so a token on a USB request is discarded rather than
+/// carried to a process that would ignore it.
+#[derive(Debug, Clone, PartialEq, Eq, Default)]
+pub struct ResolvedConnection {
+    /// `host:port` of the remote `frida-server`, when the request is remote.
+    pub remote_host: Option<String>,
+    /// Bearer token the remote server requires, when one is known.
+    pub token: Option<String>,
+}
+
+impl ResolvedConnection {
+    /// A USB connection: no endpoint and no token.
+    #[must_use]
+    pub fn usb() -> Self {
+        Self::default()
+    }
+
+    /// Whether the request goes over the network.
+    #[must_use]
+    pub fn is_remote(&self) -> bool {
+        self.remote_host.is_some()
+    }
+}
+
+/// Where sessions connect: the USB serial, or a remote endpoint and its token.
+///
+/// Both address fields are plain strings rather than a parsed URL: the value is
+/// handed to the Frida CLI verbatim, and parsing it here would silently "fix" a
+/// typo into a host the user never meant. Validation happens where the value is
+/// used, so an invalid entry is rejected with an explanation instead of being
+/// rewritten.
+///
+/// `token` is a secret. It is persisted because a remote endpoint usually needs
+/// it on every launch, it is registered with the diagnostics ring for
+/// redaction, and it is never part of a DTO, a log line, or an exported bundle.
+#[derive(Debug, Clone, PartialEq, Eq, Default, Serialize, Deserialize)]
+#[serde(rename_all = "camelCase", default)]
+pub struct ConnectionSettings {
+    /// USB or remote.
+    pub mode: ConnectionMode,
+    /// `host:port` of a remote `frida-server`; empty in USB mode.
+    pub remote_host: String,
+    /// Bearer token the remote server requires; empty when it requires none.
+    pub token: String,
+}
+
+impl ConnectionSettings {
+    /// Trims both addresses and strips control characters.
+    ///
+    /// A pasted host or token can carry a NUL or a stray newline, and either one
+    /// would make the value unusable at spawn time in a way no `frida` message
+    /// explains. Stripping them at the store boundary means every reader sees a
+    /// value the CLI can actually receive.
+    fn normalize(&mut self) {
+        self.remote_host = sanitize_setting_value(&self.remote_host);
+        self.token = sanitize_setting_value(&self.token);
+    }
+
+    /// Combines a request's optional endpoint and token with the saved ones.
+    ///
+    /// The precedence is the workflow. An explicit `host:port` on the request
+    /// wins, so a caller can address a second endpoint without saving it — but
+    /// the saved token is inherited only for the host it belongs to, because
+    /// reusing it for a different host would send a secret to a machine that
+    /// never issued it. With no explicit host, a saved *remote* mode is the
+    /// default, which is what lets every command work without repeating the
+    /// address the user already configured.
+    #[must_use]
+    pub fn resolve(&self, remote_host: Option<&str>, token: Option<&str>) -> ResolvedConnection {
+        let requested_host = remote_host.map(str::trim).filter(|host| !host.is_empty());
+        let requested_token = token.map(str::trim).filter(|token| !token.is_empty());
+        let stored_host = self.remote_host.trim();
+
+        if let Some(host) = requested_host {
+            let token = match requested_token {
+                Some(token) => Some(token.to_owned()),
+                None if host == stored_host => self.stored_token(),
+                None => None,
+            };
+
+            return ResolvedConnection {
+                remote_host: Some(host.to_owned()),
+                token,
+            };
+        }
+
+        if self.mode == ConnectionMode::Remote && !stored_host.is_empty() {
+            return ResolvedConnection {
+                remote_host: Some(stored_host.to_owned()),
+                token: requested_token
+                    .map(str::to_owned)
+                    .or_else(|| self.stored_token()),
+            };
+        }
+
+        ResolvedConnection::usb()
+    }
+
+    /// The saved token, when it is not blank.
+    fn stored_token(&self) -> Option<String> {
+        let token = self.token.trim();
+        (!token.is_empty()).then(|| token.to_owned())
+    }
+}
+
+/// Trims a persisted string and removes every control character from it.
+fn sanitize_setting_value(value: &str) -> String {
+    value
+        .trim()
+        .chars()
+        .filter(|character| !character.is_control())
+        .collect::<String>()
+        .trim()
+        .to_owned()
+}
+
 /// Application preferences, persisted in `settings.json`.
 ///
 /// Every field is optional on read: a partial file (an older build, or a
@@ -1061,6 +1204,9 @@ pub struct Settings {
     /// The built-in MCP server (endpoint, port, auth, and token).
     #[serde(default)]
     pub mcp: McpSettings,
+    /// Where sessions connect: a USB serial, or a remote host and its token.
+    #[serde(default)]
+    pub connection: ConnectionSettings,
 }
 
 impl Default for Settings {
@@ -1074,6 +1220,7 @@ impl Default for Settings {
             terminal_height: DEFAULT_TERMINAL_HEIGHT,
             auto_preflight_before_inject: false,
             mcp: McpSettings::default(),
+            connection: ConnectionSettings::default(),
         }
     }
 }
@@ -1091,6 +1238,7 @@ impl Settings {
         self.proxy_url = self.proxy_url.trim().to_owned();
         self.terminal_height = clamp_terminal_height(i64::from(self.terminal_height));
         self.mcp.normalize();
+        self.connection.normalize();
     }
 }
 
@@ -2539,6 +2687,128 @@ mod tests {
             store.get().mcp.auth_token.is_empty(),
             "defaults are deterministic: the token is minted by the caller"
         );
+    }
+
+    #[test]
+    fn a_settings_file_without_a_connection_block_keeps_usb_mode() {
+        let (platform, config) = storage_root();
+        fs::write(
+            config.join(SETTINGS_FILE),
+            json!({"theme": "dark", "terminalHeight": 300}).to_string(),
+        )
+        .expect("a pre-remote settings file is written");
+
+        let store = SettingsStore::open(platform).expect("an older file is not corruption");
+        let connection = store.get().connection;
+
+        assert_eq!(connection.mode, ConnectionMode::Usb);
+        assert!(connection.remote_host.is_empty());
+        assert!(connection.token.is_empty());
+        assert_eq!(connection, ConnectionSettings::default());
+    }
+
+    #[test]
+    fn a_remote_connection_round_trips_trimmed_and_without_control_characters() {
+        let (platform, _) = storage_root();
+        let platform_for_reopen = Arc::clone(&platform);
+        let store = SettingsStore::open(platform).expect("opens");
+        let settings = Settings {
+            connection: ConnectionSettings {
+                mode: ConnectionMode::Remote,
+                remote_host: "  127.0.0.1:7891\u{0}\n ".to_owned(),
+                token: "  s3cret\u{7}  ".to_owned(),
+            },
+            ..Settings::default()
+        };
+
+        let stored = store.save(&settings).expect("saves");
+
+        assert_eq!(stored.connection.mode, ConnectionMode::Remote);
+        assert_eq!(stored.connection.remote_host, "127.0.0.1:7891");
+        assert_eq!(stored.connection.token, "s3cret");
+
+        let reopened = SettingsStore::open(platform_for_reopen).expect("reopens");
+        assert_eq!(reopened.get(), stored, "the stored value is the read value");
+    }
+
+    #[test]
+    fn the_connection_block_is_camel_case_on_the_wire() {
+        let encoded = serde_json::to_value(ConnectionSettings {
+            mode: ConnectionMode::Remote,
+            remote_host: "127.0.0.1:7891".to_owned(),
+            token: "secret".to_owned(),
+        })
+        .expect("the block serialises");
+
+        assert_eq!(
+            encoded,
+            json!({
+                "mode": "remote",
+                "remoteHost": "127.0.0.1:7891",
+                "token": "secret",
+            })
+        );
+        assert_eq!(
+            serde_json::to_value(ConnectionMode::Usb).expect("the mode serialises"),
+            json!("usb")
+        );
+        assert_eq!(ConnectionMode::Remote.as_str(), "remote");
+    }
+
+    #[test]
+    fn a_request_endpoint_wins_and_a_saved_token_follows_only_its_own_host() {
+        let saved = ConnectionSettings {
+            mode: ConnectionMode::Remote,
+            remote_host: "127.0.0.1:7891".to_owned(),
+            token: "saved-token".to_owned(),
+        };
+
+        // No override: the saved remote endpoint and its token are the default.
+        assert_eq!(
+            saved.resolve(None, None),
+            ResolvedConnection {
+                remote_host: Some("127.0.0.1:7891".to_owned()),
+                token: Some("saved-token".to_owned()),
+            }
+        );
+
+        // An explicit endpoint wins, and inherits the token it belongs to.
+        assert_eq!(
+            saved.resolve(Some(" 127.0.0.1:7891 "), None),
+            ResolvedConnection {
+                remote_host: Some("127.0.0.1:7891".to_owned()),
+                token: Some("saved-token".to_owned()),
+            }
+        );
+
+        // A different endpoint never receives the saved secret.
+        assert_eq!(
+            saved.resolve(Some("10.0.0.5:27042"), None),
+            ResolvedConnection {
+                remote_host: Some("10.0.0.5:27042".to_owned()),
+                token: None,
+            }
+        );
+
+        // An explicit token wins over the saved one.
+        assert_eq!(
+            saved
+                .resolve(Some("127.0.0.1:7891"), Some(" pasted "))
+                .token,
+            Some("pasted".to_owned())
+        );
+
+        // A USB save names no endpoint, so a request endpoint stands alone.
+        let usb = ConnectionSettings::default();
+        assert_eq!(usb.resolve(None, None), ResolvedConnection::usb());
+        assert_eq!(
+            usb.resolve(Some("127.0.0.1:7891"), None),
+            ResolvedConnection {
+                remote_host: Some("127.0.0.1:7891".to_owned()),
+                token: None,
+            }
+        );
+        assert!(!usb.resolve(None, None).is_remote());
     }
 
     #[test]

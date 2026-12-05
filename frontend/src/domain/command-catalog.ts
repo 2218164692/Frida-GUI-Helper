@@ -44,7 +44,8 @@ export type NavigationAction =
   | "open-codeshare"
   | "open-settings"
   | "open-mcp-settings"
-  | "export-bundle";
+  | "export-bundle"
+  | "check-updates";
 
 /**
  * What decides availability. One field, because that is exactly what the
@@ -390,6 +391,14 @@ export const NAVIGATION_COMMANDS: readonly PaletteCommand[] = [
     description: "Open the bundle export in Settings: choose a destination, then write the redacted archive.",
     group: "Navigation",
     keywords: ["bundle", "diagnostics", "export", "support", "redacted", "archive", "logs"]
+  }),
+  navigationCommand({
+    id: "nav-check-updates",
+    action: "check-updates",
+    title: "Check for updates",
+    description: "Open the About tab, where the release feed is checked and a verified installer is installed.",
+    group: "Navigation",
+    keywords: ["update", "upgrade", "release", "version", "about", "installer", "download"]
   })
 ];
 

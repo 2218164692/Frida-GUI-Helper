@@ -94,6 +94,21 @@ pub trait Platform: Send + Sync {
     /// Shows `path` in the system file manager.
     fn reveal(&self, path: &Path) -> Result<(), AppError>;
 
+    /// Opens `url` in the user's default browser.
+    ///
+    /// The adapter never reinterprets the URL: it is handed to the host as one
+    /// argument, so `&`, `^`, and `;` inside it stay data and can never become a
+    /// shell operator. Deciding *whether* a URL may be opened is the caller's
+    /// job, because only the caller knows the allowlist.
+    fn open_url(&self, url: &str) -> Result<(), AppError>;
+
+    /// Starts a downloaded installer with its own user interface.
+    ///
+    /// `path` must already exist; the caller verifies the download before it
+    /// gets here. Only Windows runs a downloaded `.exe` this way, so the other
+    /// adapters report the limitation rather than pretending the install began.
+    fn launch_installer(&self, path: &Path) -> Result<(), AppError>;
+
     /// Restricts a file to its owner. A no-op where the OS already does it.
     fn set_private_file_permissions(&self, path: &Path) -> Result<(), AppError>;
 
@@ -347,6 +362,25 @@ mod tests {
 
         #[cfg(windows)]
         assert_eq!(platform.find_on_path("adb.exe"), Some(written));
+    }
+
+    #[test]
+    fn the_fake_records_opened_urls_and_launched_installers() {
+        let platform = FakePlatform::new();
+        let installer = platform.write_file("cache/updates/helper-setup.exe", "stub");
+
+        platform
+            .open_url("https://github.com/2218164692/Frida-GUI-Helper")
+            .expect("the fake opens a URL");
+        platform
+            .launch_installer(&installer)
+            .expect("the fake launches an installer");
+
+        assert_eq!(
+            platform.opened_urls(),
+            ["https://github.com/2218164692/Frida-GUI-Helper"]
+        );
+        assert_eq!(platform.launched_installers(), [installer]);
     }
 
     #[test]

@@ -414,6 +414,7 @@ mod tests {
         SessionInfo {
             session_id: SessionId::from("s-1"),
             serial: "R58M1234AB".to_owned(),
+            remote_host: None,
             mode: super::super::InjectMode::Attach,
             target_kind: super::super::TargetKind::Pid,
             target: "4242".to_owned(),

@@ -107,7 +107,21 @@ impl std::fmt::Display for SessionId {
 #[derive(Debug, Clone, PartialEq)]
 pub struct StartRequest {
     /// Device serial; never empty, never implicit.
+    ///
+    /// A remote session has no USB serial: [`super::args::normalize`] fills this
+    /// with `remote:<host>` so the display and grouping key is never blank.
     pub serial: String,
+    /// Remote `frida-server` endpoint (`host:port`), when the session is remote.
+    ///
+    /// Present means "connect over the network": the CLI receives `-H <host>`
+    /// instead of `-D <serial>`, and the bridge asks Frida's device manager for
+    /// a remote device.
+    pub remote_host: Option<String>,
+    /// Bearer token the remote server requires.
+    ///
+    /// A secret: it travels to the CLI and the owner-only bridge config, and it
+    /// is never part of a [`SessionInfo`], a log line, or a diagnostic bundle.
+    pub token: Option<String>,
     /// Attach or spawn.
     pub mode: InjectMode,
     /// What `target` names.
@@ -150,6 +164,8 @@ impl StartRequest {
     ) -> Self {
         Self {
             serial: serial.into(),
+            remote_host: None,
+            token: None,
             mode,
             target_kind,
             target: target.into(),
@@ -173,8 +189,14 @@ impl StartRequest {
 pub struct SessionInfo {
     /// Stable identity.
     pub session_id: SessionId,
-    /// Device the session targets.
+    /// Device the session targets: a serial, or `remote:<host>` for a remote one.
     pub serial: String,
+    /// Remote `frida-server` endpoint, when the session connects over the network.
+    ///
+    /// Absent for a USB session. The token never appears here: a DTO reaches the
+    /// webview, an exported bundle, and every log an observer mirrors.
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub remote_host: Option<String>,
     /// Attach or spawn.
     pub mode: InjectMode,
     /// What the target names.
@@ -239,6 +261,7 @@ impl SessionInfo {
         Self {
             session_id: id.clone(),
             serial: request.serial.clone(),
+            remote_host: request.remote_host.clone(),
             mode: request.mode,
             target_kind: request.target_kind,
             target: request.target.clone(),

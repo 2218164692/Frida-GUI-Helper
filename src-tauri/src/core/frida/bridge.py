@@ -425,7 +425,20 @@ def main(argv):
         config = _read_config(argv[1])
         import frida
 
-        device = frida.get_device(config.get("serial"), timeout=10)
+        # A remote endpoint is a different device object: Frida's manager owns it,
+        # and the token (when present) is the server's own bearer credential. A
+        # USB session keeps the existing serial lookup, so nothing about the
+        # common path changes.
+        remote_host = str(config.get("remoteHost") or "").strip()
+        token = str(config.get("token") or "").strip()
+        if remote_host:
+            manager = frida.get_device_manager()
+            kwargs = {}
+            if token:
+                kwargs["token"] = token
+            device = manager.add_remote_device(remote_host, **kwargs)
+        else:
+            device = frida.get_device(config.get("serial"), timeout=10)
         session, script, pid = _attach(device, config, stop_event)
     except Exception as error:
         emit(

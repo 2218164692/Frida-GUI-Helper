@@ -18,7 +18,8 @@ import type {
   ProfileSaveRequest,
   SessionInfo,
   SessionStartRequest,
-  ServerStatus
+  ServerStatus,
+  Settings
 } from "../ipc/types.ts";
 
 const APP_INFO: AppInfo = {
@@ -277,6 +278,21 @@ const workbench = await import("./workbench.ts");
 const params = await import("./params.ts");
 const editor = await import("./editor.ts");
 const profiles = await import("./profiles.ts");
+const workspace = await import("./workspace.ts");
+
+/** A settings document with no connection block: the USB default. */
+function settingsDocument(connection?: Settings["connection"]): Settings {
+  return {
+    toolchain: {},
+    managedDir: "",
+    mirrorBaseUrl: "https://mirror.example/frida",
+    proxyUrl: "",
+    theme: "dark",
+    terminalHeight: 216,
+    autoPreflightBeforeInject: false,
+    ...(connection === undefined ? {} : { connection })
+  };
+}
 
 beforeEach(async () => {
   transport.preflight = report(true);
@@ -294,6 +310,7 @@ beforeEach(async () => {
   transport.profiles = [];
   transport.removedProfiles = [];
   transport.serverStatus = SERVER;
+  workspace.applySettings(settingsDocument());
 
   // The profile store is a module singleton; emptying it also clears its
   // "last run" pointer, so no test inherits another one's records.
@@ -1007,5 +1024,86 @@ describe("frida-server connection guard", () => {
     assert.equal(run.runGuard.value?.kind, "server-mismatch");
     assert.equal(run.runGuard.value?.serverVersion, "17.16.4");
     assert.equal(run.runGuard.value?.cliVersion, "16.5.5");
+  });
+});
+
+describe("remote connection", () => {
+  const REMOTE = {
+    mode: "remote",
+    remoteHost: "127.0.0.1:7891",
+    token: "s3cret"
+  } as const;
+
+  /** Puts the workbench in remote mode with no USB device selected at all. */
+  function useRemote(): void {
+    workspace.applySettings(settingsDocument({ ...REMOTE }));
+    device.clearDevices();
+  }
+
+  it("carries the endpoint in the pre-flight context with nothing selected", () => {
+    useRemote();
+
+    const context = run.preflightContext();
+
+    assert.equal(context?.serial, "");
+    assert.equal(context?.remoteHost, "127.0.0.1:7891");
+    assert.equal(context?.target?.value, "com.example.target");
+    assert.equal(run.runCanInject.value, true);
+  });
+
+  it("injects over the endpoint without a USB device", async () => {
+    useRemote();
+
+    const outcome = await run.inject();
+
+    assert.equal(outcome.status, "started");
+    assert.equal(transport.starts.length, 1);
+    assert.equal(transport.starts[0]?.serial, "");
+    assert.equal(transport.starts[0]?.remoteHost, "127.0.0.1:7891");
+    assert.equal(run.runSessionLive.value, true);
+  });
+
+  it("runs the pre-flight gate against the endpoint", async () => {
+    useRemote();
+    preflight.setAutoBeforeInject(true);
+
+    const outcome = await run.inject();
+
+    assert.equal(outcome.status, "started");
+    assert.equal(transport.preflightCalls, 1);
+    assert.equal(transport.preflightRequests[0]?.serial, "");
+    assert.equal(transport.preflightRequests[0]?.remoteHost, "127.0.0.1:7891");
+  });
+
+  it("blocks when the endpoint has no running frida-server", async () => {
+    useRemote();
+    transport.serverStatus = {
+      state: "stopped",
+      pid: null,
+      path: null,
+      serverVersion: null,
+      cliVersion: "17.2.17",
+      versionMatch: false,
+      error: null
+    };
+
+    const outcome = await run.inject();
+
+    assert.equal(outcome.status, "unavailable");
+    assert.equal(transport.starts.length, 0);
+    assert.equal(run.runGuard.value?.kind, "server-stopped");
+  });
+
+  it("still refuses without a device in USB mode", async () => {
+    device.clearDevices();
+
+    const outcome = await run.inject();
+
+    assert.equal(outcome.status, "unavailable");
+    assert.equal(transport.starts.length, 0);
+    assert.equal(run.runCanInject.value, false);
+    // No context is built at all, so the refusal is the request guard rather than
+    // the server guard: there is nothing to address.
+    assert.equal(run.preflightContext(), null);
   });
 });

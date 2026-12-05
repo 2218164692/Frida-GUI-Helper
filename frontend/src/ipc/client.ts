@@ -56,7 +56,9 @@ import type {
   Settings,
   SharedProject,
   ToolchainSnapshot,
-  TrustState
+  TrustState,
+  UpdateCheckResult,
+  UpdateInstallOutcome
 } from "./types";
 
 /**
@@ -104,6 +106,34 @@ async function call<Name extends CommandName>(
 
 /** `get_app_info` — the shell identity and pinned versions. */
 export const getAppInfo = (): Promise<AppInfo> => call("get_app_info");
+
+/**
+ * `app_open_url` — open one allowlisted address in the user's browser.
+ *
+ * A webview that navigates itself away from the workbench is a security problem,
+ * so every external link goes through this command and the backend decides what
+ * may be opened (docs/ARCHITECTURE.md §4.14).
+ */
+export const appOpenUrl = (request: CommandRequest<"app_open_url">): Promise<null> =>
+  call("app_open_url", request);
+
+/* -------------------------------------------------------------------------- */
+/* Updates                                                                    */
+/* -------------------------------------------------------------------------- */
+
+/** `update_check` — the newest published release, compared with this build. */
+export const updateCheck = (): Promise<UpdateCheckResult> => call("update_check");
+
+/**
+ * `update_install` — download, verify against the release's `SHA256SUMS`, and
+ * launch one installer.
+ *
+ * The request echoes the check the user saw, so a release published in between
+ * cannot swap the artifact under them.
+ */
+export const updateInstall = (
+  request: CommandRequest<"update_install">
+): Promise<UpdateInstallOutcome> => call("update_install", request);
 
 /** `toolchain_snapshot` — the last probe of `adb`, `frida`, and `frida-ps`. */
 export const toolchainSnapshot = (): Promise<ToolchainSnapshot> => call("toolchain_snapshot");

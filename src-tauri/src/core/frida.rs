@@ -214,6 +214,13 @@ pub struct RestartOverrides {
     pub extra_args: Option<Vec<String>>,
     /// Replacement environment variables.
     pub env: Option<BTreeMap<String, String>>,
+    /// Replacement remote `frida-server` endpoint; `None` keeps the original.
+    pub remote_host: Option<String>,
+    /// Replacement remote token; `None` keeps the original.
+    ///
+    /// A restart re-runs the original request, so a token the user just saved
+    /// can be applied without rebuilding the request by hand.
+    pub token: Option<String>,
 }
 
 impl RestartOverrides {
@@ -242,6 +249,12 @@ impl RestartOverrides {
         }
         if let Some(env) = self.env {
             request.env = env;
+        }
+        if let Some(remote_host) = self.remote_host {
+            request.remote_host = Some(remote_host);
+        }
+        if let Some(token) = self.token {
+            request.token = Some(token);
         }
     }
 }

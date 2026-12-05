@@ -2,7 +2,7 @@
  * Preview fixtures: what the workbench answers when there is no Tauri host.
  *
  * `npm run dev` in a plain browser tab is how the UI gets reviewed, so every one
- * of the 45 commands needs an answer that renders — but a preview must never
+ * of the 48 commands needs an answer that renders — but a preview must never
  * pass for a live host. Three rules keep that honest:
  *
  * - every payload is obviously synthetic (serial `PREVIEW0001`, packages under
@@ -31,6 +31,7 @@ import type {
   LogEntry,
   McpStartRequest,
   McpStatus,
+  OpenUrlRequest,
   OperationOutput,
   OperationRequest,
   ParameterSchema,
@@ -50,7 +51,10 @@ import type {
   SharedProject,
   ToolState,
   ToolchainSnapshot,
-  TrustState
+  TrustState,
+  UpdateCheckResult,
+  UpdateInstallOutcome,
+  UpdateInstallRequest
 } from "./types";
 
 /** Prefix every preview-generated line carries. */
@@ -322,7 +326,41 @@ const SETTINGS: Settings = {
     port: 27045,
     requireAuth: true,
     authToken: `${PREVIEW_PREFIX}token`
+  },
+  connection: {
+    mode: "usb",
+    remoteHost: "",
+    token: ""
   }
+};
+
+/**
+ * The update a browser tab pretends the release feed answered.
+ *
+ * The version is one patch ahead of this build, so the panel's "update available"
+ * branch is what a reviewer sees — and the installer is a preview URL that no
+ * allowlist would ever launch.
+ */
+const UPDATE_CHECK: UpdateCheckResult = {
+  currentVersion: __APP_VERSION__,
+  latestVersion: `${__APP_VERSION__}+preview`,
+  updateAvailable: true,
+  releaseName: `${PREVIEW_PREFIX} release fixture`,
+  releaseUrl: "https://github.com/2218164692/Frida-GUI-Helper/releases",
+  publishedAt: AT,
+  notes: `${PREVIEW_PREFIX} no release feed was read\n\n- preview note one\n- preview note two`,
+  installerName: `frida-gui-helper_${__APP_VERSION__}_x64-setup.exe`,
+  installerUrl: "https://github.com/2218164692/Frida-GUI-Helper/releases/download/preview/setup.exe",
+  installerSize: 8 * 1024 * 1024,
+  sha256SumsUrl: "https://github.com/2218164692/Frida-GUI-Helper/releases/download/preview/SHA256SUMS"
+};
+
+const UPDATE_OUTCOME: UpdateInstallOutcome = {
+  version: UPDATE_CHECK.latestVersion,
+  installerPath: "<AppCache>/updates/preview/frida-gui-helper-setup.exe",
+  sha256: "0".repeat(64),
+  launched: false,
+  releaseUrl: UPDATE_CHECK.releaseUrl
 };
 
 /** The endpoint a browser tab pretends the workbench is not running. */
@@ -480,6 +518,17 @@ type Responder = (request: never) => unknown;
 
 const RESPONDERS: Record<CommandName, Responder> = {
   get_app_info: () => APP_INFO,
+  app_open_url: (request) => {
+    // Nothing is opened from a browser tab; echoing the URL proves the wire shape.
+    void (request as OpenUrlRequest).url;
+    return null;
+  },
+
+  update_check: () => UPDATE_CHECK,
+  update_install: (request) => ({
+    ...UPDATE_OUTCOME,
+    version: (request as UpdateInstallRequest).version
+  }),
 
   toolchain_snapshot: () => TOOLCHAIN,
   toolchain_set_override: () => TOOLCHAIN,
@@ -579,7 +628,7 @@ const RESPONDERS: Record<CommandName, Responder> = {
 /**
  * Resolves one command to its fixture.
  *
- * The single cast is the price of answering 45 differently-typed commands from
+ * The single cast is the price of answering 48 differently-typed commands from
  * one table: `RESPONDERS` is a total map over `CommandName`, so the value a key
  * returns is the one `Commands[K]["response"]` declares.
  */

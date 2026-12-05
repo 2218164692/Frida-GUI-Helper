@@ -143,8 +143,13 @@ describe("operation coverage", () => {
     assert.deepEqual(row.keywords.slice(0, 3), ["codeshare", "community", "third-party"]);
   });
 
-  it("carries the settings, MCP, and bundle export rows as device-free", () => {
-    for (const id of ["nav-open-settings", "nav-open-mcp", "nav-export-bundle"]) {
+  it("carries the settings, MCP, bundle export, and update rows as device-free", () => {
+    for (const id of [
+      "nav-open-settings",
+      "nav-open-mcp",
+      "nav-export-bundle",
+      "nav-check-updates"
+    ]) {
       const row = commandById(id);
 
       assert.ok(row !== undefined, id);

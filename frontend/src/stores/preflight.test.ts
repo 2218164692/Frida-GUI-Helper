@@ -63,7 +63,7 @@ beforeEach(() => {
   transport.runs = 0;
   transport.repairs = 0;
   transport.requests = [];
-  transport.run = async (request) => report(request.serial);
+  transport.run = async (request) => report(request.serial ?? "");
   transport.repair = async () => report("A");
   store.clearPreflight();
   store.setAutoBeforeInject(false);

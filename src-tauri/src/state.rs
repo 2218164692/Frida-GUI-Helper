@@ -25,6 +25,7 @@ use crate::core::operations::Operations;
 use crate::core::preflight::Preflight;
 use crate::core::storage::{Settings, Storage};
 use crate::core::toolchain::{Tool, Toolchain, ToolchainConfig, ToolchainSnapshot};
+use crate::core::updater::Updater;
 use crate::error::AppError;
 use crate::events::{EventSink, LogLevel};
 use crate::platform::Platform;
@@ -34,6 +35,9 @@ const CODESHARE_CACHE_DIR: &str = "codeshare";
 
 /// Log source for the preferences this module writes.
 const SETTINGS_SOURCE: &str = "settings";
+
+/// The marker the UI sends in place of a secret it did not round-trip.
+const REDACTED_SECRET: &str = "[redacted]";
 
 /// Every collaborator the IPC commands delegate to.
 ///
@@ -65,6 +69,8 @@ pub struct AppState {
     pub codeshare: Arc<CodeShare>,
     /// The built-in MCP server. Built here, started by the shell.
     pub mcp: Arc<McpServer>,
+    /// The online updater: check, download, verify, launch.
+    pub updater: Arc<Updater>,
 }
 
 impl AppState {
@@ -120,6 +126,11 @@ impl AppState {
         let frida = Arc::new(Frida::production(Arc::clone(&toolchain), Arc::clone(&sink)));
         let preflight = Arc::new(Preflight::new(Arc::clone(&adb), Arc::clone(&toolchain)));
         let diagnostics = Arc::new(Diagnostics::with_logs(Arc::clone(&platform), logs));
+        let updater = Arc::new(Updater::new(Arc::clone(&platform), Arc::clone(&sink))?);
+        // A saved proxy covers the updater too, and building its client here is
+        // what validates the value before the workbench opens — the same rule the
+        // resolver applies to its own client.
+        updater.set_proxy(&storage.settings().get().proxy_url)?;
         let operations = Arc::new(Operations::new(
             Arc::clone(&adb),
             Arc::clone(&toolchain),
@@ -182,6 +193,7 @@ impl AppState {
             diagnostics,
             codeshare,
             mcp,
+            updater,
         };
         // A tool path the user chose is an absolute local path: it must be
         // redacted out of every log line and bundle, including the first one.
@@ -225,12 +237,30 @@ impl AppState {
             };
         }
 
-        let saved = persist_settings(
+        // The UI does not round-trip the remote token either: the marker keeps the
+        // stored secret, while an explicit empty string is how a user clears it.
+        if candidate.connection.token.trim() == REDACTED_SECRET {
+            candidate.connection.token = self.settings().connection.token;
+        }
+
+        // The updater follows the same proxy as the resolver, and it is rebuilt
+        // before the write so an unusable URL is refused while nothing has been
+        // persisted yet. A failed write restores the proxy that is still on disk.
+        let previous_proxy = self.settings().proxy_url;
+        self.updater.set_proxy(&candidate.proxy_url)?;
+
+        let saved = match persist_settings(
             &self.storage,
             &self.toolchain,
             &self.diagnostics,
             &candidate,
-        )?;
+        ) {
+            Ok(saved) => saved,
+            Err(error) => {
+                let _ = self.updater.set_proxy(&previous_proxy);
+                return Err(error);
+            }
+        };
 
         // The listener reads its policy per request, so a saved token takes effect
         // without a restart and without a second write.
@@ -402,6 +432,14 @@ fn register_secrets(diagnostics: &Diagnostics, settings: &Settings) {
     if !token.is_empty() {
         diagnostics.register_secret(token);
     }
+
+    // A remote `frida-server` token is a bearer credential for a session: it is
+    // registered whether or not a remote session is running right now, so the
+    // first line that could quote it is already scrubbed.
+    let remote_token = settings.connection.token.trim();
+    if !remote_token.is_empty() {
+        diagnostics.register_secret(remote_token);
+    }
 }
 
 #[cfg(test)]
@@ -435,6 +473,8 @@ pub(crate) mod test_support {
         pub(crate) share: Arc<crate::core::codeshare::FakeHttpTransport>,
         pub(crate) executor: Arc<FakeExecutor>,
         pub(crate) emitted: Arc<RecordingEventSink>,
+        /// The updater's transport, so a save's proxy hand-off is observable.
+        pub(crate) updater_transport: Arc<crate::core::updater::FakeUpdateTransport>,
     }
 
     /// A state whose `adb` and `frida` resolve from an isolated `PATH`.
@@ -543,6 +583,13 @@ pub(crate) mod test_support {
             McpConfig::from_settings(&storage.settings().get()),
         ));
 
+        let updater_transport = Arc::new(crate::core::updater::FakeUpdateTransport::new());
+        let updater = Arc::new(Updater::with_transport(
+            Arc::clone(&dynamic),
+            Arc::clone(&sink),
+            Arc::clone(&updater_transport) as Arc<dyn crate::core::updater::UpdateTransport>,
+        ));
+
         let state = AppState {
             platform: dynamic,
             storage,
@@ -554,6 +601,7 @@ pub(crate) mod test_support {
             diagnostics,
             codeshare,
             mcp,
+            updater,
         };
         state.register_override_secrets(&state.settings());
 
@@ -564,6 +612,7 @@ pub(crate) mod test_support {
             share: share_http,
             executor,
             emitted,
+            updater_transport,
         }
     }
 }
@@ -571,6 +620,7 @@ pub(crate) mod test_support {
 #[cfg(test)]
 mod tests {
     use super::*;
+    use crate::core::storage::{ConnectionMode, ConnectionSettings};
     use crate::core::toolchain::{Tool, ToolSource};
 
     #[test]
@@ -703,6 +753,7 @@ mod tests {
             terminal_height: 400,
             auto_preflight_before_inject: true,
             mcp: crate::core::storage::McpSettings::default(),
+            connection: crate::core::storage::ConnectionSettings::default(),
         };
         // Write the file the way a previous run would have left it.
         crate::core::storage::SettingsStore::open(platform.clone())
@@ -736,6 +787,53 @@ mod tests {
             state.logs().secrets().contains(&adb_text),
             "a saved tool path is redacted from the first line onwards"
         );
+    }
+
+    #[test]
+    fn a_remote_token_is_registered_as_a_secret_and_survives_a_redacted_save() {
+        let fakes = test_support::fakes();
+        let mut settings = fakes.state.settings();
+        settings.connection = ConnectionSettings {
+            mode: ConnectionMode::Remote,
+            remote_host: "127.0.0.1:7891".to_owned(),
+            token: "remote-secret".to_owned(),
+        };
+
+        let saved = fakes.state.save_settings(&settings).expect("settings save");
+        assert_eq!(saved.connection.mode, ConnectionMode::Remote);
+        assert!(
+            fakes
+                .state
+                .logs()
+                .secrets()
+                .iter()
+                .any(|secret| secret == "remote-secret"),
+            "the remote token is redacted from every line"
+        );
+
+        // The UI sends the marker back when it did not round-trip the secret.
+        let mut redacted = saved.clone();
+        redacted.connection.token = "[redacted]".to_owned();
+        let saved = fakes.state.save_settings(&redacted).expect("settings save");
+        assert_eq!(saved.connection.token, "remote-secret");
+        assert_eq!(fakes.state.settings().connection.token, "remote-secret");
+
+        // An explicit empty value is how the user clears it.
+        let mut cleared = saved;
+        cleared.connection.token.clear();
+        let saved = fakes.state.save_settings(&cleared).expect("settings save");
+        assert!(saved.connection.token.is_empty());
+    }
+
+    #[test]
+    fn a_saved_proxy_reaches_the_update_transport() {
+        let fakes = test_support::fakes();
+        let mut settings = fakes.state.settings();
+        settings.proxy_url = "http://127.0.0.1:7890".to_owned();
+
+        fakes.state.save_settings(&settings).expect("settings save");
+
+        assert_eq!(fakes.updater_transport.proxy(), "http://127.0.0.1:7890");
     }
 
     #[test]

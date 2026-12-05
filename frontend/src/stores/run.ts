@@ -27,6 +27,7 @@ import type {
   PreflightRequest,
   Profile,
   ProfileSaveRequest,
+  RemoteEndpointFields,
   SessionInfo,
   SessionStartRequest,
   SessionTargetKind
@@ -77,6 +78,7 @@ import {
   stopSession
 } from "./sessions";
 import { openPreflight, recordNote, toggleTerminal } from "./workbench";
+import { isRemoteConnection, remoteHostLabel } from "./workspace";
 
 export type RunOutcome =
   | { status: "started"; session: SessionInfo }
@@ -134,16 +136,36 @@ function targetProblem(value: string, kind: SessionTargetKind): string | null {
   return null;
 }
 
-/** The pre-flight context for the current target, or `null` without a device. */
+/**
+ * The endpoint fields a request carries when the workbench is in remote mode.
+ *
+ * The host is sent explicitly so a run addresses the endpoint the user has on
+ * screen. The token is deliberately not sent: the backend inherits the saved one
+ * for this very host (`ConnectionSettings::resolve`), so the secret never travels
+ * through a request that the UI composes.
+ */
+function remoteEndpoint(): RemoteEndpointFields {
+  return isRemoteConnection.value ? { remoteHost: remoteHostLabel.value } : {};
+}
+
+/**
+ * The pre-flight context for the current target, or `null` when there is nothing
+ * to address.
+ *
+ * A remote endpoint needs no USB device, so a blank serial is the correct value
+ * there — the Rust boundary accepts it exactly when the request resolves a remote
+ * host (`dto::PreflightRequest::into_context`).
+ */
 export function preflightContext(): PreflightRequest | null {
   const serial = deviceSelectedSerial.value;
-  if (serial === null) {
+  if (serial === null && !isRemoteConnection.value) {
     return null;
   }
 
   const value = targetValue.value.trim();
   return {
-    serial,
+    serial: serial ?? "",
+    ...remoteEndpoint(),
     mode: mode.value,
     target: value === "" ? null : { kind: targetKind.value, value },
     serverPath: serverPath()
@@ -184,12 +206,13 @@ function activeProfile(): Profile | null {
 export function sessionRequest(): SessionStartRequest | null {
   const serial = deviceSelectedSerial.value;
   const value = targetValue.value.trim();
-  if (serial === null || value === "") {
+  if ((serial === null && !isRemoteConnection.value) || value === "") {
     return null;
   }
 
   return {
-    serial,
+    serial: serial ?? "",
+    ...remoteEndpoint(),
     mode: mode.value,
     targetKind: targetKind.value,
     target: value,
@@ -261,7 +284,7 @@ async function gate(context: PreflightRequest): Promise<RunOutcome | null> {
  * before spawning a Frida session. Blocks with an actionable notice when not.
  */
 async function checkFridaConnected(): Promise<RunOutcome | null> {
-  if (deviceSelectedSerial.value === null) {
+  if (deviceSelectedSerial.value === null && !isRemoteConnection.value) {
     guardNotice.value = {
       kind: "no-device",
       serverVersion: null,
@@ -287,7 +310,14 @@ async function checkFridaConnected(): Promise<RunOutcome | null> {
     });
   }
 
-  if (!deviceServerRunning.value || !(deviceServer.value?.versionMatch ?? false)) {
+  // A remote endpoint is probed on every run: the last status may describe a USB
+  // device the user has since left, and reading a `frida-ps` line is cheap next to
+  // spawning a session against a server that is not there.
+  if (
+    isRemoteConnection.value ||
+    !deviceServerRunning.value ||
+    !(deviceServer.value?.versionMatch ?? false)
+  ) {
     await refreshServerStatus();
   }
 
@@ -551,6 +581,7 @@ function reinjectContext(): PreflightRequest | null {
 
   return {
     serial: session.serial,
+    ...remoteEndpoint(),
     mode: session.mode,
     target: { kind: session.targetKind, value: session.target },
     serverPath:
@@ -733,7 +764,7 @@ export const runActiveProfileId = computed(() => activeProfileId.value);
 export const runActiveServerPath = computed(() => serverPath());
 export const runFridaReady = computed(
   () =>
-    deviceSelected.value?.isAuthorized === true &&
+    (deviceSelected.value?.isAuthorized === true || isRemoteConnection.value) &&
     deviceServerRunning.value &&
     (deviceServer.value?.versionMatch ?? false)
 );
@@ -746,7 +777,7 @@ watch(runFridaReady, (ready) => {
 });
 export const runCanInject = computed(
   () =>
-    deviceSelectedSerial.value !== null &&
+    (deviceSelectedSerial.value !== null || isRemoteConnection.value) &&
     targetValue.value.trim() !== "" &&
     parametersReady.value &&
     !parametersParsing.value

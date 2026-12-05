@@ -32,8 +32,18 @@ export function preflightContextKey(request: PreflightRequest): string {
       ? ""
       : `${request.target.kind}:${request.target.value.trim()}`;
   const serverPath = request.serverPath?.trim() ?? "";
+  // The endpoint is part of the question in remote mode: a report about
+  // `127.0.0.1:7891` must not answer a run for another host, and a blank serial
+  // alone cannot tell the two apart.
+  const remoteHost = request.remoteHost?.trim() ?? "";
 
-  return JSON.stringify([request.serial.trim(), mode, target, serverPath]);
+  return JSON.stringify([
+    (request.serial ?? "").trim(),
+    remoteHost,
+    mode,
+    target,
+    serverPath
+  ]);
 }
 
 /** Mirrors `preflight::CheckId::ALL`, in report order. */

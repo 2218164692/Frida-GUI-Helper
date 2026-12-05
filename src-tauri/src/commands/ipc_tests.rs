@@ -245,7 +245,7 @@ fn script_hub_list_answers_the_catalog_over_the_wire() {
 
     let templates: Vec<Value> = ipc.invoke("script_hub_list", json!({}));
 
-    assert_eq!(templates.len(), 14, "the hub ships fourteen templates");
+    assert_eq!(templates.len(), 16, "the hub ships sixteen templates");
     assert_eq!(
         wire_keys(&templates[0]),
         [
@@ -285,4 +285,139 @@ fn script_hub_list_answers_the_catalog_over_the_wire() {
         .as_str()
         .expect("the source is a string")
         .contains("@frida-gui"));
+}
+
+#[test]
+fn app_open_url_opens_an_allowlisted_link_and_refuses_another_origin_on_the_wire() {
+    let harness = Harness::new();
+    let ipc = harness.dispatch();
+
+    ipc.invoke::<()>("app_open_url", json!({"url": "https://linux.do/t/topic/1"}));
+    ipc.invoke::<()>(
+        "app_open_url",
+        json!({"url": "https://github.com/2218164692/Frida-GUI-Helper/releases/tag/v2.0.1"}),
+    );
+
+    assert_eq!(
+        harness.platform.opened_urls(),
+        [
+            "https://linux.do/t/topic/1",
+            "https://github.com/2218164692/Frida-GUI-Helper/releases/tag/v2.0.1",
+        ]
+    );
+
+    let error = ipc.invoke_error("app_open_url", json!({"url": "https://evil.example/phish"}));
+    assert_eq!(
+        field(&error, "code"),
+        &json!(ErrorCode::ParamsInvalid.as_str()),
+        "an origin outside the allowlist is a boundary failure"
+    );
+    assert_eq!(
+        harness.platform.opened_urls().len(),
+        2,
+        "a refused link never reaches the shell"
+    );
+}
+
+#[test]
+fn update_check_answers_the_release_feed_over_the_wire() {
+    use crate::core::updater::RELEASES_LATEST_URL;
+
+    let harness = Harness::new();
+    harness.updater_transport.text(
+        RELEASES_LATEST_URL,
+        json!({
+            "tag_name": "v0.0.1",
+            "name": "Frida GUI Helper 0.0.1",
+            "html_url": "https://github.com/2218164692/Frida-GUI-Helper/releases/tag/v0.0.1",
+            "published_at": "2020-01-02T03:04:05Z",
+            "body": "An older release.",
+            "assets": [],
+        })
+        .to_string(),
+    );
+    let ipc = harness.dispatch();
+
+    let result: Value = ipc.invoke("update_check", json!({}));
+
+    assert_eq!(
+        wire_keys(&result),
+        [
+            "currentVersion",
+            "installerName",
+            "installerSize",
+            "installerUrl",
+            "latestVersion",
+            "notes",
+            "publishedAt",
+            "releaseName",
+            "releaseUrl",
+            "sha256SumsUrl",
+            "updateAvailable",
+        ]
+    );
+    assert_eq!(field(&result, "latestVersion"), &json!("0.0.1"));
+    assert_eq!(field(&result, "updateAvailable"), &json!(false));
+    assert_eq!(
+        field(&result, "currentVersion"),
+        &json!(env!("CARGO_PKG_VERSION"))
+    );
+}
+
+#[test]
+fn update_install_downloads_and_verifies_the_installer_over_the_wire() {
+    use crate::platform::Platform;
+    use sha2::{Digest, Sha256};
+
+    let harness = Harness::new();
+    let installer = b"wire installer bytes";
+    let digest: String = Sha256::digest(installer)
+        .iter()
+        .map(|byte| format!("{byte:02x}"))
+        .collect();
+    let name = "Frida-GUI-Helper_9.9.9_x64-setup.exe";
+    let installer_url =
+        format!("https://github.com/2218164692/Frida-GUI-Helper/releases/download/v9.9.9/{name}");
+    let sums_url =
+        "https://github.com/2218164692/Frida-GUI-Helper/releases/download/v9.9.9/SHA256SUMS";
+    harness
+        .updater_transport
+        .text(sums_url, format!("{digest}  {name}\n"))
+        .file(installer_url.clone(), installer.to_vec());
+    let ipc = harness.dispatch();
+
+    let outcome: Value = ipc.invoke(
+        "update_install",
+        json!({
+            "version": "9.9.9",
+            "installerName": name,
+            "installerUrl": installer_url,
+            "sha256SumsUrl": sums_url,
+            "releaseUrl": "https://github.com/2218164692/Frida-GUI-Helper/releases/tag/v9.9.9",
+        }),
+    );
+
+    assert_eq!(
+        wire_keys(&outcome),
+        [
+            "installerPath",
+            "launched",
+            "releaseUrl",
+            "sha256",
+            "version"
+        ]
+    );
+    assert_eq!(field(&outcome, "sha256"), &json!(digest));
+    assert_eq!(field(&outcome, "launched"), &json!(true));
+    let path = std::path::PathBuf::from(
+        field(&outcome, "installerPath")
+            .as_str()
+            .expect("the installer path is a string"),
+    );
+    assert!(path.is_file(), "the verified installer is on disk");
+    assert!(path.starts_with(harness.platform.cache_dir().expect("a cache dir")));
+    assert_eq!(
+        std::fs::read(path).expect("the installer is readable"),
+        installer
+    );
 }
