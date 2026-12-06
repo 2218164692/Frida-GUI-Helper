@@ -12,8 +12,11 @@ import {
   DEFAULT_LOG_FILTER,
   MAX_VIEW_LINES,
   capLines,
+  extractErrorLineNumber,
   filterLines,
+  filterPatternError,
   formatClock,
+  formatHexdump,
   formatLineForCopy,
   formatLinesForCopy,
   insertLine,
@@ -23,7 +26,9 @@ import {
   toggleLevel,
   toggleStream,
   viewLines,
+  withExclude,
   withKeyword,
+  withUseRegex,
   type ViewLine
 } from "./log-filter.ts";
 import type { SessionLogEntry } from "../ipc/types.ts";
@@ -75,7 +80,27 @@ describe("filter state", () => {
   it("keeps the other axes when one changes", () => {
     const filtered = withKeyword(toggleLevel(DEFAULT_LOG_FILTER, "info"), "dex");
 
-    assert.deepEqual(filtered, { levels: ["info"], streams: [], keyword: "dex" });
+    assert.deepEqual(filtered, {
+      levels: ["info"],
+      streams: [],
+      keyword: "dex",
+      useRegex: false,
+      exclude: ""
+    });
+  });
+
+  it("carries the regex flag and the exclusion pattern without dropping the rest", () => {
+    const filtered = withExclude(withUseRegex(withKeyword(DEFAULT_LOG_FILTER, "dex"), true), "ok");
+
+    assert.equal(filtered.useRegex, true);
+    assert.equal(filtered.exclude, "ok");
+    assert.equal(filtered.keyword, "dex");
+    assert.equal(filtered.levels.length, 0);
+  });
+
+  it("treats a non-empty exclusion as an active filter", () => {
+    assert.equal(isFilterActive(withExclude(DEFAULT_LOG_FILTER, "noise")), true);
+    assert.equal(isFilterActive(withExclude(DEFAULT_LOG_FILTER, "   ")), false);
   });
 });
 
@@ -270,5 +295,151 @@ describe("copy text", () => {
 
   it("is empty for no rows", () => {
     assert.equal(formatLinesForCopy([]), "");
+  });
+});
+
+describe("regular-expression filtering", () => {
+  const rows = [
+    line("Java.perform -> com.example.MainActivity", "info", "stdout"),
+    line("TypeError: undefined is not a function", "error", "stderr"),
+    line("hook installed on 4242", "info", "system", "bridge")
+  ];
+
+  it("matches a pattern against the message and the source", () => {
+    const filter = withUseRegex(withKeyword(DEFAULT_LOG_FILTER, "^Java\."), true);
+
+    assert.deepEqual(
+      filterLines(rows, filter).map((row) => row.message),
+      ["Java.perform -> com.example.MainActivity"]
+    );
+  });
+
+  it("matches case-insensitively, like the substring mode", () => {
+    const filter = withUseRegex(withKeyword(DEFAULT_LOG_FILTER, "typeerror"), true);
+
+    assert.equal(filterLines(rows, filter).length, 1);
+  });
+
+  it("hides an excluded line but keeps everything else", () => {
+    const filter = withExclude(DEFAULT_LOG_FILTER, "4242");
+
+    assert.deepEqual(
+      filterLines(rows, filter).map((row) => row.message),
+      ["Java.perform -> com.example.MainActivity", "TypeError: undefined is not a function"]
+    );
+  });
+
+  it("excludes by a pattern in regex mode", () => {
+    const filter = withUseRegex(
+      withExclude(withKeyword(DEFAULT_LOG_FILTER, "o"), "^hook"),
+      true
+    );
+
+    assert.deepEqual(
+      filterLines(rows, filter).map((row) => row.stream),
+      ["stdout", "stderr"]
+    );
+  });
+
+  it("never throws on an invalid pattern and keeps the view usable", () => {
+    const filter = withUseRegex(withKeyword(DEFAULT_LOG_FILTER, "["), true);
+
+    assert.doesNotThrow(() => filterLines(rows, filter));
+    assert.equal(filterLines(rows, filter).length, rows.length);
+
+    const bounded = withUseRegex(withKeyword(DEFAULT_LOG_FILTER, "("), true);
+    assert.equal(filterPatternError(bounded)?.keyword !== undefined, true);
+  });
+
+  it("reports each invalid pattern separately and nothing for valid ones", () => {
+    assert.equal(filterPatternError(DEFAULT_LOG_FILTER), null);
+    assert.equal(
+      filterPatternError(withUseRegex(withKeyword(DEFAULT_LOG_FILTER, "^Java"), true)),
+      null
+    );
+
+    const both = withUseRegex(
+      withExclude(withKeyword(DEFAULT_LOG_FILTER, "["), "a("),
+      true
+    );
+    const errors = filterPatternError(both);
+
+    assert.notEqual(errors?.keyword, undefined);
+    assert.notEqual(errors?.exclude, undefined);
+  });
+
+  it("ignores pattern errors while the regex toggle is off", () => {
+    assert.equal(filterPatternError(withExclude(withKeyword(DEFAULT_LOG_FILTER, "["), "(")), null);
+  });
+});
+
+describe("hexdump", () => {
+  /** Node-free base64: the same subset a browser tab would hand this helper. */
+  function toBase64(bytes: Uint8Array): string {
+    return btoa(String.fromCharCode(...bytes));
+  }
+
+  /** `Hello World!` — 12 printable ASCII bytes. */
+  const HELLO = "SGVsbG8gV29ybGQh";
+
+  it("renders classic 16-byte rows with a printable ASCII column", () => {
+    const dump = formatHexdump(HELLO);
+
+    assert.equal(dump.totalBytes, 12);
+    assert.equal(dump.truncated, false);
+    assert.equal(dump.rows.length, 1);
+    assert.equal(
+      dump.rows[0],
+      "00000000  48 65 6c 6c 6f 20 57 6f  72 6c 64 21              |Hello World!|"
+    );
+  });
+
+  it("splits more than 16 bytes across rows and marks control bytes", () => {
+    // Bytes 00 01 ... 1f: all control characters, so the ASCII column is dots.
+    const bytes = Uint8Array.from({ length: 20 }, (_, index) => index);
+    const dump = formatHexdump(toBase64(bytes));
+
+    assert.equal(dump.totalBytes, 20);
+    assert.equal(dump.rows.length, 2);
+    assert.match(dump.rows[0] ?? "", /^\w{8} {2}00 01 02 03 04 05 06 07 {2}08 09 0a 0b 0c 0d 0e 0f/);
+    assert.ok((dump.rows[0] ?? "").endsWith("|................|"));
+    assert.ok((dump.rows[1] ?? "").startsWith("00000010  "));
+    assert.ok((dump.rows[1] ?? "").endsWith("|....|"));
+  });
+
+  it("bounds the render and reports the whole size", () => {
+    const bytes = Uint8Array.from({ length: 64 }, (_, index) => index);
+    const dump = formatHexdump(toBase64(bytes), 32);
+
+    assert.equal(dump.totalBytes, 64);
+    assert.equal(dump.truncated, true);
+    assert.equal(dump.rows.length, 2);
+  });
+
+  it("answers empty rows for invalid base64 instead of throwing", () => {
+    assert.deepEqual(formatHexdump("not base64!!"), {
+      rows: [],
+      totalBytes: 0,
+      truncated: false
+    });
+    assert.deepEqual(formatHexdump("   "), { rows: [], totalBytes: 0, truncated: false });
+  });
+});
+
+describe("error line extraction", () => {
+  it("reads the line from the shapes Frida, V8, and QuickJS use", () => {
+    assert.equal(extractErrorLineNumber("Error: boom at line 42"), 42);
+    assert.equal(extractErrorLineNumber("ReferenceError (line 7)"), 7);
+    assert.equal(extractErrorLineNumber("script.js:42"), 42);
+    assert.equal(extractErrorLineNumber("script.js:42:10"), 42);
+    assert.equal(extractErrorLineNumber(":42:"), 42);
+    assert.equal(extractErrorLineNumber("TypeError: x is not a function\n    at script.js:12"), 12);
+  });
+
+  it("ignores a zero, a negative, or a message with no line at all", () => {
+    assert.equal(extractErrorLineNumber("line 0"), null);
+    assert.equal(extractErrorLineNumber("no line number here"), null);
+    assert.equal(extractErrorLineNumber(""), null);
+    assert.equal(extractErrorLineNumber("port 27042 is busy"), null);
   });
 });

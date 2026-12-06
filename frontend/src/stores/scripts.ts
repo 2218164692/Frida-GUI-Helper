@@ -44,7 +44,8 @@ import {
   editorScriptName,
   editorSource,
   loadEditorDocument,
-  setEditorName
+  markActiveTabSaved,
+  renameEditorScriptById
 } from "./editor";
 import { recordNote } from "./workbench";
 
@@ -250,7 +251,9 @@ export async function saveCurrentScript(): Promise<LocalScript | null> {
   }
 
   upsert(saved);
-  loadEditorDocument({ source: saved.source, name: saved.name, id: saved.id });
+  // Saving confirms the tab that is already open; reloading the document would
+  // mint a duplicate tab and leave the dirty badge on the one just written.
+  markActiveTabSaved({ id: saved.id, name: saved.name, source: saved.source });
   report(`script saved · ${saved.name}`);
 
   return saved;
@@ -318,10 +321,8 @@ export async function saveScriptMetadata(
   upsert(saved);
 
   // The header names the document after the record it came from, so a rename
-  // must reach the editor too or the next save would write the old name back.
-  if (editorScriptId.value === saved.id) {
-    setEditorName(saved.name);
-  }
+  // must reach every tab showing it or the next save writes the old name back.
+  renameEditorScriptById(saved.id, saved.name);
 
   report(`script metadata saved · ${saved.name}`);
 
@@ -340,11 +341,9 @@ export async function deleteScript(id: string): Promise<boolean> {
 
   scripts.value = scripts.value.filter((script) => script.id !== id);
 
-  // The editor must stop naming a record that no longer exists, or the next
+  // Every open tab must stop naming a record that no longer exists, or the next
   // save would submit that id and the backend would answer `script_not_found`.
-  if (editorScriptId.value === id) {
-    detachEditorScript();
-  }
+  detachEditorScript(id);
 
   report(`script deleted · ${name}`);
 

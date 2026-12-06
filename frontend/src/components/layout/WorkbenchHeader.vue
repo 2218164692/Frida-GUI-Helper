@@ -15,6 +15,7 @@ import {
   Loader2,
   PanelBottom,
   Play,
+  RefreshCw,
   RotateCw,
   Save,
   ShieldAlert,
@@ -33,6 +34,7 @@ import {
   inject,
   preflightContext,
   reinject,
+  reinjectCurrentCode,
   runCanInject,
   runFridaReady,
   runInjecting,
@@ -55,6 +57,7 @@ import {
 } from "../../stores/workbench";
 import { isGadgetConnection } from "../../stores/workspace";
 import TargetPicker from "../targets/TargetPicker.vue";
+import RunExtraArgsPopover from "./RunExtraArgsPopover.vue";
 
 const MODES: readonly { id: InjectMode; labelKey: MessageKey }[] = [
   { id: "attach", labelKey: "header.mode.attach" },
@@ -187,6 +190,8 @@ const lastProfile = computed(() => profileLastRun.value);
       </button>
     </div>
 
+    <RunExtraArgsPopover />
+
     <button
       type="button"
       class="flex shrink-0 items-center gap-1.5 rounded-md border px-2 py-1 text-[11.5px] transition-colors duration-150"
@@ -230,6 +235,19 @@ const lastProfile = computed(() => profileLastRun.value);
         <Loader2 v-if="injecting" :size="13" :stroke-width="1.5" class="animate-spin" />
         <RotateCw v-else :size="13" :stroke-width="1.5" />
         <span class="hidden xl:inline">{{ t("header.reinject") }}</span>
+      </button>
+
+      <button
+        v-if="hasRun"
+        type="button"
+        class="flex items-center gap-1.5 rounded-md border border-border px-2 py-1 text-[11.5px] transition-colors duration-150 hover:bg-surface hover:text-text disabled:text-text-disabled"
+        :disabled="injecting"
+        :title="t('header.reinjectCodeTitle')"
+        :aria-label="t('header.reinjectCodeAria')"
+        @click="reinjectCurrentCode()"
+      >
+        <RefreshCw :size="13" :stroke-width="1.5" />
+        <span class="hidden 2xl:inline">{{ t("header.reinjectCode") }}</span>
       </button>
 
       <button

@@ -33,6 +33,7 @@ import type {
   ImportedScript,
   LocalScript,
   LogEntry,
+  LogExportOutcome,
   McpStartRequest,
   McpStatus,
   OperationOutput,
@@ -49,9 +50,14 @@ import type {
   ServerArtifact,
   ServerStatus,
   ServerStop,
+  SessionCallRpcRequest,
+  SessionEvalRequest,
+  SessionExportLogsRequest,
   SessionInfo,
   SessionLogEntry,
   SessionLogEvent,
+  SessionRestartRequest,
+  SessionRpcExportsRequest,
   SessionUpdatedEvent,
   Settings,
   SharedProject,
@@ -192,8 +198,13 @@ export const sessionStart = (request: CommandRequest<"session_start">): Promise<
 export const sessionStop = (request: CommandRequest<"session_stop">): Promise<SessionInfo> =>
   call("session_stop", request);
 
-/** `session_restart` — re-inject the same target and script. */
-export const sessionRestart = (request: CommandRequest<"session_restart">): Promise<SessionInfo> =>
+/**
+ * `session_restart` — re-run one session, optionally with changed inputs.
+ *
+ * The request carries every override as optional, so `{ sessionId }` is still a
+ * verbatim replay of the original request and `reinject()` keeps its meaning.
+ */
+export const sessionRestart = (request: SessionRestartRequest): Promise<SessionInfo> =>
   call("session_restart", request);
 
 /** `session_list` — every session this process knows about. */
@@ -202,6 +213,23 @@ export const sessionList = (): Promise<SessionInfo[]> => call("session_list");
 /** `session_logs` — retained lines, optionally after a sequence number. */
 export const sessionLogs = (request: CommandRequest<"session_logs">): Promise<SessionLogEntry[]> =>
   call("session_logs", request);
+
+/** `session_call_rpc` — call one `rpc.exports` method on a live script. */
+export const sessionCallRpc = (request: SessionCallRpcRequest): Promise<unknown> =>
+  call("session_call_rpc", request);
+
+/** `session_eval` — evaluate JavaScript in the live script's own realm. */
+export const sessionEval = (request: SessionEvalRequest): Promise<unknown> =>
+  call("session_eval", request);
+
+/** `session_rpc_exports` — the export names the live script declares. */
+export const sessionRpcExports = (request: SessionRpcExportsRequest): Promise<string[]> =>
+  call("session_rpc_exports", request);
+
+/** `session_export_logs` — write one session's complete output and report it. */
+export const sessionExportLogs = (
+  request: SessionExportLogsRequest
+): Promise<LogExportOutcome> => call("session_export_logs", request);
 
 /* -------------------------------------------------------------------------- */
 /* Pre-flight                                                                 */

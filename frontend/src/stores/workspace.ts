@@ -30,6 +30,7 @@ import type {
   AppError,
   ConnectionMode,
   ConnectionSettings,
+  LoggingSettings,
   McpSettings,
   Settings,
   Theme
@@ -79,6 +80,38 @@ export const DEFAULT_GADGET_HOST = "127.0.0.1:27042";
  * blank target in Gadget mode, so the header can offer the same value up front.
  */
 export const DEFAULT_GADGET_TARGET = "Gadget";
+
+/**
+ * The logging block a document without one means.
+ *
+ * Mirrors `storage::LoggingSettings::default`: write nothing, no custom directory,
+ * and a 50 MB cap for the moment a mode is chosen.
+ */
+export const DEFAULT_LOGGING: LoggingSettings = { mode: "off", customDir: "", maxFileMb: 50 };
+
+/** The bounds `storage::LoggingSettings::normalize` clamps the cap to, in MB. */
+export const MIN_MAX_LOG_FILE_MB = 1;
+export const MAX_MAX_LOG_FILE_MB = 500;
+
+const LOG_SAVE_MODES: readonly LoggingSettings["mode"][] = ["off", "app_dir", "custom_dir"];
+
+/** A logging block with a known mode, a trimmed directory, and a legal cap. */
+export function normalizeLogging(logging: LoggingSettings | undefined): LoggingSettings {
+  if (logging === undefined) {
+    return { ...DEFAULT_LOGGING };
+  }
+
+  const mode = LOG_SAVE_MODES.find((candidate) => candidate === logging.mode) ?? "off";
+  const cap = Number.isFinite(logging.maxFileMb)
+    ? Math.round(logging.maxFileMb)
+    : DEFAULT_LOGGING.maxFileMb;
+
+  return {
+    mode,
+    customDir: typeof logging.customDir === "string" ? logging.customDir.trim() : "",
+    maxFileMb: Math.min(Math.max(cap, MIN_MAX_LOG_FILE_MB), MAX_MAX_LOG_FILE_MB)
+  };
+}
 
 const settings = ref<Settings | null>(null);
 const terminalHeight = ref(DEFAULT_TERMINAL_HEIGHT);
@@ -388,6 +421,11 @@ export interface SettingsPatch {
    * never typed.
    */
   connection?: ConnectionSettings;
+  /**
+   * Where session output is also written. Sent whole for the same reason as the
+   * connection block: the mode, the directory, and the cap describe one choice.
+   */
+  logging?: LoggingSettings;
 }
 
 /**
@@ -525,6 +563,21 @@ export function validateSettingsPatch(patch: SettingsPatch): AppError | null {
     }
   }
 
+  if (patch.logging !== undefined) {
+    const logging = patch.logging;
+    if (!LOG_SAVE_MODES.includes(logging.mode)) {
+      return paramsInvalid(`logging.mode must be one of ${LOG_SAVE_MODES.join(", ")}`);
+    }
+
+    if (!Number.isFinite(logging.maxFileMb)) {
+      return paramsInvalid("logging.maxFileMb must be a number");
+    }
+
+    if (logging.customDir.length > 4096) {
+      return paramsInvalid("logging.customDir is longer than any filesystem accepts");
+    }
+  }
+
   return null;
 }
 
@@ -585,6 +638,9 @@ export async function updateSettings(
   }
   if (patch.connection !== undefined) {
     next.connection = normalizeConnection(patch.connection);
+  }
+  if (patch.logging !== undefined) {
+    next.logging = normalizeLogging(patch.logging);
   }
 
   stage(next);
@@ -681,6 +737,29 @@ export const isRemoteConnection = computed(
 export const isGadgetConnection = computed(
   () => workspaceConnection.value.mode === "gadget"
 );
+
+/**
+ * The saved logging block, normalised to "off" when nothing has been read yet.
+ *
+ * Every reader — the settings panel and the session-start path the backend owns —
+ * uses this rather than reaching into the document, so a cold start never writes
+ * a log file the user did not ask for.
+ */
+export const workspaceLogging = computed<LoggingSettings>(() =>
+  normalizeLogging(settings.value?.logging)
+);
+
+/**
+ * Saves the logging block on its own, because it is its own deliberate choice.
+ *
+ * The cap is clamped and the directory trimmed before anything is staged, so the
+ * file and the panel cannot disagree about what was saved. Returns whether the
+ * backend kept it; a refusal already re-read the persisted document.
+ */
+export async function updateLoggingSettings(next: LoggingSettings): Promise<boolean> {
+  const outcome = await updateSettings({ logging: normalizeLogging(next) });
+  return outcome.status === "saved";
+}
 
 /**
  * The `host:port` a badge or a title renders; empty in USB mode.

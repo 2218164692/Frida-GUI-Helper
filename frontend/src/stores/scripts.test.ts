@@ -132,6 +132,9 @@ beforeEach(() => {
   transport.imports = [];
   notes.length = 0;
   store.clearScripts();
+  // The editor is a multi-tab singleton now; each test starts from one clean tab
+  // so opening a document cannot inherit another test's tab for the same id.
+  editor.resetEditorStoreForTest();
   editor.loadEditorDocument({ source: "current();", name: "current.js", id: null });
 });
 

@@ -363,6 +363,8 @@ impl Frida {
         -> Vec<SessionInfo>;
     pub fn attach_crash_evidence(&self, id: &SessionId, evidence: Value);
     pub fn logs(&self, id: &SessionId, after_seq: Option<u64>) -> Result<Vec<SessionLogEntry>, AppError>;
+    pub fn export_logs(&self, id: &SessionId, destination: &Path)
+        -> Result<LogExportOutcome, AppError>;
     pub fn clear_history(&self) -> usize;
     pub async fn stop_all_and_wait(&self, timeout: Duration) -> usize;
 }
@@ -385,6 +387,8 @@ pub struct StartRequest {
     pub script_id: Option<String>,      // workbook script, a display key only
     pub extra_args: Vec<String>,        // a CLI-only flag forces CLI mode
     pub env: BTreeMap<String, String>,  // applied over the UTF-8 defaults
+    pub log_file: Option<PathBuf>,      // a `.log` file, or the directory it goes in
+    pub max_log_file_bytes: u64,        // 50 MiB until the settings say otherwise
 }
 
 pub struct SessionInfo {
@@ -401,6 +405,7 @@ pub struct SessionInfo {
     pub runner: Option<String>,         // `bridge` | `cli`
     pub crash_evidence: Option<Value>,  // collected, or attached by a caller
     pub log_count: usize,
+    pub log_file_path: Option<String>,  // the complete output, when one is written
 }
 
 pub struct SessionLogEntry {
@@ -410,7 +415,10 @@ pub struct SessionLogEntry {
     pub payload: Option<Value>,         // the structured send() payload
     pub data_base64: Option<String>,    // the binary argument, bounded
     pub meta: bool,                     // runner chrome, not script output
+    pub line_number: Option<u32>,       // the throw a bridge `error` frame named
 }
+
+pub struct LogExportOutcome { pub path: String, pub lines: usize, pub bytes: u64 }
 ```
 
 - **Implementation hides:** `@frida-gui` rendering before the write, temp script
@@ -471,6 +479,21 @@ pub struct SessionLogEntry {
   refuse with an error that says so rather than pretending there is no export.
   `restart_with_overrides` re-runs the original immutable request with a new
   script, values (replaced or merged), flags, or environment.
+- **A log file is written beside the ring, never from it.** `StartRequest.log_file`
+  names the file, or the directory the session's own `<target>_<stamp>_<id>.log`
+  is created in (`session_log_filename` keeps `[A-Za-z0-9._-]` of the target, so a
+  target can never steer the write out of that directory). Every retained line —
+  `meta` chrome included — is appended as
+  `[<timestamp>] [<level>] [<stream>] <message>` through a `BufWriter` flushed per
+  line, so a tail sees it live, and the writer stops at `max_log_file_bytes` with
+  exactly one `[log file cap reached]` footer. Reaching the cap is a warning, never
+  a failed session: a disk filling up must not take an injection down.
+  `export_logs` copies that complete file — streamed in fixed chunks, owner-only,
+  renamed into place — so a long run's output survives the 2,000-line / 4 MiB
+  ring, and falls back to the retained ring when no file was written. A relative
+  `-o` / `--output` target in `extra_args` is resolved into the configured log
+  directory before the CLI sees it, because the shell's working directory is not
+  a choice the user made.
 - **Two target facts the registry can answer.** `active_for_target` reports every
   live session on a serial/target pair, consulting the pid when one is known
   because it is the strongest identity — two process names can collide and a
@@ -688,6 +711,14 @@ impl Storage {
   copy and adopted in memory only after the write succeeds.
 - **Depth:** stores expose list/get/save/delete; durability is not a caller
   concern.
+- **`Settings.logging` decides whether output also goes to disk.** `mode` is
+  `off` (the default), `app_dir` (`<config>/logs`), or `custom_dir`; `customDir`
+  is trimmed and stripped of control characters, and `maxFileMb` is clamped to
+  `1..=500` (default 50). The block carries serde defaults, so a settings file
+  written before it existed loads as `off` rather than as corruption.
+  `Profile.extraArgs` is the same kind of addition: trimmed, blank entries
+  dropped, bounded to 64 flags of at most 512 characters each, and absent from an
+  older `profiles.json` it simply defaults to no flags.
 - **`Settings.connection` is the remote transport.** `mode` is `usb` or `remote`,
   with `remoteHost` and a bearer `token`. All three carry serde defaults, so a
   settings file written before this field existed loads as USB with empty strings;
@@ -906,6 +937,13 @@ pub struct McpStatus { pub running: bool, pub host: String, pub port: u16,
   `sessionId`, collected `crashEvidence` — merges it into the same object, and the
   error's own fields always win. A tool that reports its own `ok` (the diagnostic
   operation) keeps the value it produced.
+- **Settings an agent may change are the settings the panel writes.**
+  `update_settings` merges a partial document and covers the `logging` block
+  (`mode` `off`/`app_dir`/`custom_dir`, `customDir`, `maxFileMb`) beside
+  `toolchain`, `mcp`, and `connection`, and `save_profile` accepts `extraArgs`.
+  Because a schema field and a `Settings`/`ProfileSaveRequest` field are the same
+  name, an agent can reach nothing the workbench could not, and the tool count
+  stays 32.
 - **Reading logs is one rule, not two.** `read_session_logs` and
   `run_and_collect_logs` share `tools/session_logs.rs`: pipe (`stream`), runner
   chrome (`includeMeta`, off by default because the CLI banner is not script
@@ -1132,16 +1170,19 @@ fetches the matching artifact on demand.
 
 ### 6.2 Commands
 
-The handler registers **48 commands**: 47 domain commands plus the M0 shell
+The handler registers **52 commands**: 51 domain commands plus the M0 shell
 tracer bullet `get_app_info`. The M3 additions are `script_hub_list` (the embedded
 Frida 16/17 catalog), the local-script and profile groups, CodeShare review and
 trust, and the settings/toolchain switching commands. The Stage 2 MCP additions
 are `mcp_status`, `mcp_start`, `mcp_stop`, and `mcp_rotate_token` — four commands
 over one core module (§4.13) so the settings panel and the agent endpoint read the
 same `McpStatus`. Version 2.0.1 adds three: `app_open_url` (the updater's two-origin
-allowlist, §4.14), `update_check`, and `update_install`. The table below is the
-complete contract; `lib.rs`'s `EXPECTED_COMMANDS` and `commands::ipc_tests` hold it
-to that count and to the single-`request`-argument rule.
+allowlist, §4.14), `update_check`, and `update_install`. Version 2.0.3 adds four
+session commands — `session_call_rpc`, `session_eval`, `session_rpc_exports`, and
+`session_export_logs` — so the workbench can drive a live script and keep a run's
+complete output. The table below is the complete contract; `lib.rs`'s
+`EXPECTED_COMMANDS` and `commands::ipc_tests` hold it to that count and to the
+single-`request`-argument rule.
 
 | Group       | Command                                                                                                     | Request → Response                                                          | Module        |
 | ----------- | ----------------------------------------------------------------------------------------------------------- | --------------------------------------------------------------------------- | ------------- |
@@ -1158,9 +1199,14 @@ to that count and to the single-`request`-argument rule.
 | Server      | `server_start`                                                                                              | `{ serial, localPath?, remotePath?, forceRestart? }` → `ServerStatus`       | adb           |
 | Server      | `server_stop`                                                                                               | `{ serial }` → `ServerStop`                                                 | adb           |
 | Session     | `session_start`                                                                                             | `SessionStartRequest` → `SessionInfo`                                       | frida         |
-| Session     | `session_stop` / `session_restart`                                                                          | `{ sessionId }` → `SessionInfo`                                             | frida         |
+| Session     | `session_stop`                                                                                              | `{ sessionId }` → `SessionInfo`                                             | frida         |
+| Session     | `session_restart`                                                                                           | `{ sessionId, scriptSource?, scriptName?, values?, extraArgs? }` → `SessionInfo` | frida     |
 | Session     | `session_list`                                                                                              | `()` → `SessionInfo[]`                                                      | frida         |
 | Session     | `session_logs`                                                                                              | `{ sessionId, afterSeq? }` → `SessionLogEntry[]`                            | frida         |
+| Session     | `session_call_rpc`                                                                                          | `{ sessionId, method, args?, timeoutMs? }` → `Value`                        | frida         |
+| Session     | `session_eval`                                                                                              | `{ sessionId, code, timeoutMs? }` → `Value`                                 | frida         |
+| Session     | `session_rpc_exports`                                                                                       | `{ sessionId, timeoutMs? }` → `string[]`                                    | frida         |
+| Session     | `session_export_logs`                                                                                       | `{ sessionId, destination? }` → `LogExportOutcome`                          | frida         |
 | Preflight   | `preflight_run`                                                                                             | `PreflightRequest` → `PreflightReport`                                      | preflight     |
 | Preflight   | `preflight_repair`                                                                                          | `{ checkId, context }` → `PreflightReport`                                  | preflight     |
 | Script      | `script_parse`                                                                                              | `{ source }` → `ParameterSchema?`                                           | script_params |
@@ -1243,6 +1289,27 @@ carry the behaviour it named:
   returns `ok: false` with the redacted cause instead of an error for a device or
   CLI failure, because "the server refused to start" is the answer the shortcut
   was used to get.
+
+- `session_restart` takes four optional overrides (`scriptSource`, `scriptName`,
+  `values`, `extraArgs`) and a bare `{ sessionId }` still re-runs the original
+  request verbatim: only the fields a caller sends are applied, so a restart can
+  re-inject with a fixed script without rebuilding the whole request.
+- `session_call_rpc`, `session_eval`, and `session_rpc_exports` clamp `timeoutMs`
+  at the boundary (`500..=60000`, default `10000`; `500..=30000`, default `5000`
+  for the export list) instead of trusting the webview with an unbounded wait. The
+  engine refuses all three on a CLI session with an error that explains why.
+- `session_export_logs` defaults `destination` to
+  `<log directory>/<target>_<stamp>_<sessionId>.log`. A blank `destination` is a
+  request for that file, not an error. The answer `LogExportOutcome`
+  (`path`, `lines`, `bytes`) reports a complete file when the session was writing
+  one, and the retained ring otherwise.
+- `SessionLog` (`session:log`) gained three additive optional fields:
+  `eventType`, `dataBase64`, and `lineNumber`. A plain CLI line omits all three,
+  so a client written before 2.0.3 still reads the event unchanged; a `send()`
+  frame now carries its binary beside the payload, and a bridge `error` frame
+  carries the throw's line on the event and on the retained `SessionLogEntry`.
+- `Settings` gained the `logging` block and `Profile` gained `extraArgs`; both are
+  serde-defaulted, so an older `settings.json` and `profiles.json` keep working.
 
 `settings_save` is the one command whose effect reaches past its own return
 value, and the order is part of the contract: the candidate is normalised, then
@@ -1367,7 +1434,7 @@ sink, tests supply `RecordingEventSink`, and headless runs use `NoopEventSink`.
 | -------------------- | --------------------------------------------------------------------------------------------------- | ----------------------------------------------- |
 | `app:log`            | `{ seq, at, level, source, message, finding? }`                                                     | any application/ADB/CLI log line                |
 | `session:updated`    | `SessionInfo`                                                                                       | session state, exit code, or duration changes   |
-| `session:log`        | `{ sessionId, sequence?, seq, at, stream, level, message }`                                         | per-session stdout/stderr/system line           |
+| `session:log`        | `{ sessionId, sequence?, seq, at, stream, level, message, eventType?, dataBase64?, lineNumber? }`   | per-session stdout/stderr/system line           |
 | `runtime:progress`   | `{ jobId, phase, stage, version?, asset?, abi?, downloadedBytes, totalBytes?, percent?, message? }` | tool or server download/verify/install          |
 
 ```ts
@@ -1387,6 +1454,13 @@ own line number, identical to the `sequence` of the retained entry that
 merge history without duplicating or reordering a line. Both are assigned under
 the same per-session lock, so the emitted order and the retained order cannot
 disagree.
+
+The three optional `session:log` fields are additive and omit themselves: a plain
+CLI line carries none of them, so a client written before 2.0.3 still reads the
+event it always did. `eventType` names what produced the line (`log`, `send`,
+`error`, `meta`, `detached`), `dataBase64` is the bounded binary a `send()` was
+given, and `lineNumber` is the script line a bridge `error` frame reported. All
+three are the retained entry's own values, so history and the live event agree.
 
 The frontend subscribes once in `lib/tauri-api.ts`, fans out to stores by event
 name, and never registers ad-hoc listeners inside components. Events are
@@ -1447,7 +1521,7 @@ component:
 | `stores/preflight.ts`   | the last seven-check report, the run in flight, and the pre-inject gate           |
 | `stores/workspace.ts`   | the `Settings` document, hydrated into theme, terminal height, and the pre-inject gate |
 | `stores/run.ts`         | the target, injection mode, active profile, the pre-flight gate, and start/stop/restart |
-| `stores/editor.ts`      | the script document: source, display name, and the saved script it came from      |
+| `stores/editor.ts`      | the open tabs, the active document, per-tab dirty state and bookmarks, the minimap preference, the pending line jump, the unsaved-changes question, and the debounced local draft |
 | `stores/params.ts`      | the debounced `@frida-gui` schema and one typed value per declared parameter      |
 | `stores/palette.ts`     | the Ctrl+K dispatch: the row in flight, the drawer reveal before an operation runs, and the navigation rows as store actions |
 | `stores/alert.ts`       | the newest shell-owned `AppError` the global banner shows (`boot` → `device` → `toolchain` → `settings`) and its dismissal |
@@ -1606,10 +1680,10 @@ opacity/transform and respects `prefers-reduced-motion`.
 | Region              | Components                                                                                       | Owns                                                                              | Line budget |
 | ------------------- | ------------------------------------------------------------------------------------------------ | --------------------------------------------------------------------------------- | ----------- |
 | **Sidebar**         | `layout/Sidebar`, `layout/SidebarPanel`, `device/DeviceSwitcher`, `profiles/ProfileMenu`, `targets/TargetList`, `scripts/ScriptList`, `scripts/ScriptLocalPanel` | device selection, root/ABI/server capsules, context tree with profile search, toolchain status | 350 each    |
-| **WorkbenchHeader** | `layout/WorkbenchHeader`, `targets/TargetPicker`, `preflight/PreflightDialog`                     | target selector, mode switch, preflight badge, inject/stop/reinject/run-last, save profile | 260 each    |
-| **Editor**          | `editor/EditorSurface`, `editor/EditorToolbar`, `editor/CodeMirrorEditor`, `editor-extensions`, `params/ParameterBar`, `params/ParameterField` | CodeMirror instance, find/format/save, debounced schema refresh, parameter values | 300 each    |
-| **TerminalDrawer**  | `layout/TerminalDrawer`, `terminal/SessionTabs`, `LogStream`, `LogFilterBar`, `ErrorRecoveryBar` | per-session tabs, live logs, filtering, recovery actions, drag height             | 300 each    |
-| **Overlays**        | `common/ModalSurface`, `profiles/SaveProfileDialog`, `scripts/ScriptMetaDialog`, `command-palette/CommandPalette`, `settings/SettingsDialog`, `codeshare/CodeShareDialog`, `codeshare/FingerprintReview` | focus-trapped dialogs, run-profile save, script metadata, command search, settings, CodeShare browse, review-before-run | 350 each    |
+| **WorkbenchHeader** | `layout/WorkbenchHeader`, `layout/RunExtraArgsPopover`, `targets/TargetPicker`, `preflight/PreflightDialog`                     | target selector, mode switch, extra CLI flags, preflight badge, inject/stop/reinject/reinject-code/run-last, save profile | 360 each    |
+| **Editor**          | `editor/EditorSurface`, `editor/EditorTabBar`, `editor/EditorToolbar`, `editor/CodeMirrorEditor`, `editor/EditorMinimap`, `editor/UnsavedChangesDialog`, `editor-extensions`, `editor-bookmarks`, `params/ParameterBar`, `params/ParameterField` | CodeMirror instance, per-tab states, tabs/close questions, find/format/save, bookmarks, minimap, debounced schema refresh, parameter values | 400 each    |
+| **TerminalDrawer**  | `layout/TerminalDrawer`, `terminal/SessionTabs`, `LogStream`, `LogFilterBar`, `SessionReplBar`, `SessionReplResult`, `ErrorRecoveryBar` | per-session tabs, live logs, filtering, hexdump and line jumps, the bridge console, recovery actions, drag height | 360 each    |
+| **Overlays**        | `common/ModalSurface`, `profiles/SaveProfileDialog`, `scripts/ScriptMetaDialog`, `command-palette/CommandPalette`, `settings/SettingsDialog`, `settings/LoggingSettingsSection`, `codeshare/CodeShareDialog`, `codeshare/FingerprintReview` | focus-trapped dialogs, run-profile save, script metadata, command search, settings (including the logging block), CodeShare browse, review-before-run | 350 each    |
 
 Two rules make the regions agree without prop drilling. Overlay visibility —
 the pre-flight dialog, the save-profile dialog, the settings dialog (with its
@@ -1636,7 +1710,9 @@ terminal bar does, so there is one recovery path rather than a toast-specific on
 120-line budget. `AppShell` owns the grid, region visibility, the window
 lifecycle (subscribe on mount, release on unmount — the bridge re-subscribes on
 every mount, only the handshake is once), and the global keybindings
-(`Ctrl/Cmd+K`, `Ctrl/Cmd+B`, `Ctrl/Cmd+\``, `Ctrl/Cmd+↵`). Those keys are inert
+(`Ctrl/Cmd+K`, `Ctrl/Cmd+B`, `Ctrl/Cmd+\``, `Ctrl/Cmd+↵`). `Ctrl/Cmd+Shift+↵` is
+the different intent: re-inject the document on screen rather than the request the
+session started with. Those keys are inert
 while `PreflightDialog`, `SaveProfileDialog`, or `CodeShareDialog` owns the screen,
 so `Ctrl+↵` cannot inject behind a modal and `Ctrl+K` cannot stack an overlay on
 one. Hard
@@ -1651,18 +1727,31 @@ its height in settings and clamps between 160px and 50% of the viewport.
 
 `CodeMirrorEditor.vue` is the only component that constructs an `EditorView`.
 Extensions are assembled in `editor/editor-extensions.ts`: JavaScript language,
-history/keymap, the search and replace panel (`@codemirror/search`), Frida
-completion (`@codemirror/autocomplete` over the pure catalog in
+history/keymap, the search and replace panel (`@codemirror/search`) with Chinese
+panel phrases through `EditorState.phrases`, Frida completion
+(`@codemirror/autocomplete` over the pure catalog in
 `domain/frida-completions.ts`), and a theme built from the semantic tokens
-(colours as `var(--token)`, theme changes through a `Compartment` so
-CodeMirror's own `dark` facet follows the shell). The editor talks to the rest of
-the app through two props/emits — `modelValue` in, `update:modelValue` out — plus
-the `EditorHandle` it `defineExpose`s (`openFind`, `formatDocument`, `focus`) so
-`editor/EditorToolbar` can reach the one instance without hosting a second view.
-`EditorSurface.vue` is the region that composes toolbar, canvas, and parameter
-panel, so `AppShell` stays a shell.
+(colours as `var(--token)`, theme and locale changes through `Compartment`s so
+CodeMirror's own `dark` facet and its panel copy follow the shell).
+`editor/editor-bookmarks.ts` owns line bookmarks and the transient jump
+highlight. The editor talks to the rest of the app through props/emits —
+`modelValue` in, `update:modelValue` out, plus `update:bookmarks` and
+`scrollMetrics` for the minimap — and through the `EditorHandle` it
+`defineExpose`s (`openFind`, `formatDocument`, `focus`, `toggleBookmark`,
+`nextBookmark`, `prevBookmark`, `jumpToLine`, `scrollToRatio`) so
+`editor/EditorToolbar` can reach the instance without hosting a second view.
+`EditorSurface.vue` is the region that composes tabs, toolbar, canvas, minimap,
+and parameter panel, so `AppShell` stays a shell.
 
-Two editor behaviours are contracts, not taste:
+One view holds one `EditorState` per open tab, cached by tab id and pruned when a
+tab closes, so undo history, selection, scroll position, and bookmarks survive a
+tab switch. `stores/editor.ts` is the authority on what each tab contains; the
+view never invents a document. Unsaved state is `source !== savedSource`, not a
+flag, so a save that writes the same bytes leaves the tab clean and a save that
+succeeds clears the badge in place instead of reloading the document into a
+second tab.
+
+Four editor behaviours are contracts, not taste:
 
 - **Find owns focus.** `openFind` calls `openSearchPanel` and nothing else; the
   panel focuses and selects its own query field, and pulling focus back into the
@@ -1672,6 +1761,16 @@ Two editor behaviours are contracts, not taste:
   implicit keystroke only opens for a qualified word or a typed prefix, never
   inside a comment or string literal, and never with an empty prefix at top
   level; `Ctrl+Space` (`context.explicit`) still opens everything.
+- **Opening a document never destroys work.** `openTab` switches to a tab whose
+  `scriptId` already matches and appends otherwise; only a lone untouched
+  `untitled.js` is replaced in place. Hub templates, imports, and CodeShare
+  scripts arrive with `savedSource = source` so previewing one is not an edit.
+- **Closing a dirty tab is a question.** `requestCloseTab` is the only close
+  path: a clean tab closes at once, a dirty tab opens `UnsavedChangesDialog` with
+  save-and-close, discard, and cancel. A failed save keeps the tab. `Ctrl+S`,
+  `Ctrl+W`, `beforeunload`, and the tab strip all go through the same two
+  actions, and the debounced draft (`frida-gui.editor-drafts.v1`, `<= 512 KiB`) is
+  flushed before the window goes.
 
 Schema parsing is debounced (300 ms) and performed by `script_parse`, keeping the
 pragma implementation entirely out of the frontend. `params/ParameterBar` owns
@@ -1755,10 +1854,29 @@ opens next records that element instead of the palette's input.
 One tab per session plus a System tab. Each tab shows level and stream badges,
 auto-follows the tail until the user scrolls up, and caps rendering at 1,000
 lines (backend ring keeps 2,000 per session). Filtering is level + stream +
-keyword, performed in `domain/log-filter.ts`. When `diagnostics_classify` returns
+keyword, with two opt-ins in `domain/log-filter.ts`: a `.*` toggle that reads the
+keyword and an **exclude** box as case-insensitive regular expressions, and the
+exclusion itself, which hides a match instead of requiring one. An invalid
+pattern is reported by `filterPatternError` and badged on its own field; the
+filter treats it as no restriction, so the error stays visible instead of the
+tab emptying or a render throwing. When `diagnostics_classify` returns
 a finding for the newest error, `ErrorRecoveryBar` shows the cause and the
-recovery action instead of a raw stack. Copy/export operate on the visible
-selection, and export always passes through redaction.
+recovery action instead of a raw stack. Copy operates on the visible rows; a
+line that named a script line gets an `L42` pill that jumps the editor there, and
+a line carrying base64 gets a `Hex (n B)` toggle that renders
+`formatHexdump`'s classic 16-byte rows. **Export log** is not the visible
+selection: it calls `session_export_logs` for the active session, which writes
+the complete output the retained ring cannot hold and announces its path, line
+count, and size.
+
+Below the canvas, `SessionReplBar` is the live-script console. It only renders
+for a running session on the bridge runner — the CLI runner owns a child process,
+not a live script object — and lists the script's `rpc.exports` as chips that
+prefill `rpc.<method>()`. One input reads `rpc.<method>(...)` as a call in either
+mode, `method [jsonArg, …]` as a call in RPC mode, and everything else as an
+eval; parsing is pure in `domain/repl-input.ts`. Enter runs, ↑/↓ walk the last 50
+entries, and the last answer is a dismissible strip because a failed call is a
+console outcome, not a session failure.
 
 Three rules keep the region honest:
 
@@ -1905,6 +2023,22 @@ run context rather than the list.
   pre-flight gate, the blocked dialog, and the terminal line are the ones any
   other Inject uses, so no entry point re-implements them; the palette row is
   device-free because the profile names the device it ran on.
+- **Extra CLI flags are part of a run, and part of a profile.** `stores/run.ts`
+  keeps the one-line field (`runExtraArgsRaw`) and derives the argument array
+  (`runExtraArgs`) through `domain/extra-args.ts`, whose tokenizer and formatter
+  round-trip: a quoted path with a space is one argument on the wire and one
+  quoted token in the field. `sessionRequest()` sends the array only when it is
+  non-empty, `saveCurrentProfile()` always sends it (an update clears flags the
+  profile no longer uses), and `applyProfile()` restores it, so a profile
+  reproduces its flags as well as its target. `RunExtraArgsPopover` shows the
+  parsed tokens back to the user, because a silently re-split flag is exactly the
+  bug the preview prevents.
+- **Re-inject and re-inject code are two intents.** `reinject()` asks the engine
+  to replay the original start request behind the pre-flight gate;
+  `reinjectCurrentCode()` restarts the current session with the editor's source,
+  name, values, and flags as overrides, and falls back to `inject()` when nothing
+  is running here. The header's second button and `Ctrl/Cmd+Shift+↵` both call the
+  latter, and both adopt the new session id the engine mints.
 
 ### 7.9 Settings, toolchain switching, and the bundle
 
@@ -2005,6 +2139,15 @@ every read comes from the snapshot the backend produced.
   shared log ring, so the frontend never sends log text and never performs a
   second redaction pass. The panel reports the redaction count beside the file
   size, because that count is the reason to trust the archive.
+- **Logging is a saved block with its own Save.** `LoggingSettingsSection` sits in
+  General and edits a draft, because a half-typed directory is not a place to
+  write logs; only its button writes, through
+  `workspace.updateLoggingSettings()`, which trims the directory and clamps
+  `maxFileMb` to `1..=500` before staging the block whole. The draft is re-seeded
+  whenever the persisted block changes, so a refused save shows the values that
+  survived instead of the ones the backend rejected. `workspace.workspaceLogging`
+  normalises a document without the block to `off`, which is the same default the
+  Rust side applies on read.
 - **All nine recovery handlers exist.** `open_settings` opens the dialog on the
   tab `domain/settings-tabs.ts#settingsTabForTarget` derives from the action's
   subject: the backend names a tool (`adb`, `frida`, `frida-ps`), never a tab, so

@@ -28,7 +28,7 @@ import type {
 import { SIDEBAR_SECTIONS, sectionLabel, type SectionId } from "../domain/sections";
 import { DEFAULT_SETTINGS_TAB, type SettingsTabId } from "../domain/settings-tabs";
 import { hydrateProfiles } from "./profiles";
-import { appendSessionLog, applySessionUpdated } from "./sessions";
+import { appendSessionLog, applySessionUpdated, setSessionNoteSink } from "./sessions";
 import { recordRuntimeProgress } from "./toolchain";
 
 /** Terminal retention in the UI; the backend keeps more. */
@@ -113,6 +113,10 @@ function recordLine(
 export function recordNote(message: string, level: LogLevel = "info", source = "workbench"): void {
   recordLine(level, source, message);
 }
+
+// The session store owns the export and re-inject outcomes but not the terminal's
+// line buffer, so it writes through this sink instead of importing this module.
+setSessionNoteSink(recordNote);
 
 /** Empties the application log; the retained finding is a diagnosis, not a line. */
 export function clearWorkbenchLines(): void {

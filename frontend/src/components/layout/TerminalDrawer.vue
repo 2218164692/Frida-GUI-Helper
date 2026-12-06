@@ -26,17 +26,20 @@ import {
   DEFAULT_LOG_FILTER,
   capLines,
   filterLines,
+  filterPatternError,
   formatLinesForCopy,
   isFilterActive,
   type LogFilter,
   type ViewLine
 } from "../../domain/log-filter";
 import { normalizeError } from "../../lib/errors";
+import { jumpToEditorLine } from "../../stores/editor";
 import { t } from "../../stores/locale";
 import { recoveryFinding } from "../../stores/recovery";
 import {
   clearSessionLogs,
   dismissSession,
+  exportSessionLogs,
   restartSession,
   selectSession,
   sessionActiveId,
@@ -54,6 +57,7 @@ import { clampTerminalHeight } from "../../stores/workspace";
 import ErrorRecoveryBar from "../terminal/ErrorRecoveryBar.vue";
 import LogFilterBar from "../terminal/LogFilterBar.vue";
 import LogStream from "../terminal/LogStream.vue";
+import SessionReplBar from "../terminal/SessionReplBar.vue";
 import SessionTabs from "../terminal/SessionTabs.vue";
 
 const props = defineProps<{
@@ -75,7 +79,10 @@ function sessionRows(): ViewLine[] {
     timestamp: entry.timestamp,
     level: entry.level,
     stream: entry.stream,
-    message: entry.message
+    message: entry.message,
+    ...(entry.eventType === undefined ? {} : { eventType: entry.eventType }),
+    ...(entry.dataBase64 === undefined ? {} : { dataBase64: entry.dataBase64 }),
+    ...(entry.lineNumber === undefined ? {} : { lineNumber: entry.lineNumber })
   }));
 }
 
@@ -94,6 +101,11 @@ function systemRows(): ViewLine[] {
 const filter = ref<LogFilter>(DEFAULT_LOG_FILTER);
 const follow = ref(true);
 
+/** The tab whose console the REPL bar drives; `null` is the system log. */
+const activeSession = computed(
+  () => sessionListState.value.find((session) => session.sessionId === sessionActiveId.value) ?? null
+);
+
 const rows = computed<ViewLine[]>(() =>
   sessionActiveId.value === null ? systemRows() : sessionRows()
 );
@@ -101,6 +113,8 @@ const rows = computed<ViewLine[]>(() =>
 /** The retained view: bounded first, so filtering never holds more than the cap. */
 const retained = computed<ViewLine[]>(() => capLines(rows.value));
 const visible = computed<ViewLine[]>(() => filterLines(retained.value, filter.value));
+/** The pattern errors the bar badges; a broken regex never throws in the filter. */
+const patternError = computed(() => filterPatternError(filter.value));
 
 const emptyMessage = computed(() => {
   if (isFilterActive(filter.value)) {
@@ -171,6 +185,22 @@ function clearActive(): void {
   }
 
   clearSessionLogs(id);
+}
+
+/**
+ * Writes the active tab's complete output to a file.
+ *
+ * The retained ring is capped, so this command is the only way to get a long run's
+ * every line. The destination is left to the backend: it knows the configured log
+ * directory, and a browser tab belongs to no directory at all.
+ */
+async function exportActiveLogs(): Promise<void> {
+  const id = sessionActiveId.value;
+  if (id === null) {
+    return;
+  }
+
+  await exportSessionLogs(id);
 }
 
 let dragOrigin: { y: number; height: number } | null = null;
@@ -265,10 +295,13 @@ onBeforeUnmount(onPointerUp);
         :total-count="retained.length"
         :follow="follow"
         :can-clear="retained.length > 0"
+        :can-export="sessionActiveId !== null"
+        :pattern-error="patternError"
         @update:filter="setFilter"
         @update:follow="setFollow"
         @copy="copyVisible"
         @clear="clearActive"
+        @export="exportActiveLogs"
       />
 
       <ErrorRecoveryBar :finding="recoveryFinding" />
@@ -278,7 +311,10 @@ onBeforeUnmount(onPointerUp);
         :follow="follow"
         :empty-message="emptyMessage"
         @update:follow="setFollow"
+        @jump-to-line="jumpToEditorLine"
       />
+
+      <SessionReplBar :session="activeSession" />
     </template>
   </section>
 </template>

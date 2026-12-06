@@ -18,6 +18,7 @@
 import { computed, ref, watch } from "vue";
 
 import { DEFAULT_SCRIPT } from "../domain/default-script";
+import { formatExtraArgs, parseExtraArgs } from "../domain/extra-args";
 import { parameterProblemMessage } from "../domain/param-form";
 import { normalizeError } from "../lib/errors";
 import type {
@@ -126,6 +127,15 @@ const runSessionId = ref<string | null>(null);
 const injecting = ref(false);
 const lastError = ref<AppError | null>(null);
 const guardNotice = ref<RunGuardNotice | null>(null);
+
+/**
+ * The extra Frida CLI flags, exactly as the header's field holds them.
+ *
+ * The line is the editable state and the array is derived: retyping a flag must
+ * not be blocked by a half-tokenised intermediate value, and every consumer —
+ * the inject request, the restart, a saved profile — reads the same array.
+ */
+const extraArgsRaw = ref("");
 
 /**
  * Rejects a target the engine cannot use, or `null` when it can.
@@ -257,7 +267,8 @@ export function sessionRequest(): SessionStartRequest | null {
     target: target.value,
     scriptName: editorScriptName.value,
     scriptSource: editorSource.value,
-    values: parameterValues.value
+    values: parameterValues.value,
+    ...(runExtraArgs.value.length === 0 ? {} : { extraArgs: runExtraArgs.value })
   };
 }
 
@@ -451,6 +462,16 @@ export function setTargetValue(next: string): void {
   targetValue.value = next;
 }
 
+/** Replaces the extra CLI flags from the header's field, verbatim. */
+export function setRunExtraArgs(raw: string): void {
+  extraArgsRaw.value = raw;
+}
+
+/** Replaces the extra CLI flags from an already-tokenised list (a profile load). */
+export function setRunExtraArgsList(args: readonly string[]): void {
+  extraArgsRaw.value = formatExtraArgs(args);
+}
+
 /** Chooses a target from the sidebar or the picker in one step. */
 export function chooseTarget(kind: SessionTargetKind, value: string): void {
   targetKind.value = kind;
@@ -505,6 +526,10 @@ export async function applyProfile(profile: Profile): Promise<void> {
     name: profile.scriptName === "" ? "untitled.js" : profile.scriptName,
     id: profile.scriptID === "" ? null : profile.scriptID
   });
+
+  // The profile's flags replace whatever was typed, exactly as its target and
+  // mode did: loading a profile is meant to reproduce that run.
+  setRunExtraArgsList(profile.extraArgs ?? []);
 
   // Forget the previous document's schema and values: a parameter the two
   // scripts share must not inherit the value typed for the other one, and the
@@ -707,6 +732,52 @@ export async function reinject(): Promise<RunOutcome> {
 }
 
 /**
+ * Re-injects the document that is on screen right now into the current session.
+ *
+ * Re-inject replays the request that started the session, which is right for "run
+ * that again" and wrong for "run what I just edited". This action carries the
+ * editor's current source, name, values, and flags as overrides instead, so one
+ * keystroke turns an edit into a freshly injected script. Without a session it
+ * falls back to `inject()`, which is the same intent — get this document running.
+ */
+export async function reinjectCurrentCode(): Promise<RunOutcome> {
+  const current = runSession.value;
+  if (current === null) {
+    return inject();
+  }
+
+  if (injecting.value) {
+    return announce({
+      status: "unavailable",
+      reason: "An injection is already in progress."
+    });
+  }
+
+  injecting.value = true;
+  try {
+    const session = await restartSession(current.sessionId, {
+      scriptSource: editorSource.value,
+      scriptName: editorScriptName.value,
+      values: parameterValues.value,
+      extraArgs: runExtraArgs.value
+    });
+
+    if (session === null) {
+      return failed("The session could not be restarted", sessionError.value);
+    }
+
+    guardNotice.value = null;
+    // The engine mints a new session id, so Stop and the next shortcut must
+    // address that one rather than the session that just exited.
+    runSessionId.value = session.sessionId;
+    lastError.value = null;
+    return announce({ status: "started", session });
+  } finally {
+    injecting.value = false;
+  }
+}
+
+/**
  * Saves the current context as a run profile.
  *
  * `asNew` always creates a profile, even while one is loaded: "Update" and
@@ -744,7 +815,10 @@ export async function saveCurrentProfile(
     scriptSource: editorSource.value,
     scriptID: editorScriptId.value ?? "",
     variables: parameterValuesForProfile.value,
-    serverPath: serverPath() ?? ""
+    serverPath: serverPath() ?? "",
+    // Saved even when empty, so updating a profile clears flags it no longer uses
+    // rather than silently inheriting them from the record on disk.
+    extraArgs: runExtraArgs.value
   };
 
   // Updating an active profile keeps its id; omitting it would make the backend
@@ -817,6 +891,10 @@ export function forgetRun(): void {
 export const runMode = computed(() => mode.value);
 export const runTargetKind = computed(() => targetKind.value);
 export const runTargetValue = computed(() => targetValue.value);
+/** The tokenised flags the header previews and the engine receives. */
+export const runExtraArgs = computed(() => parseExtraArgs(extraArgsRaw.value));
+/** The one-line field's own value, so the input is controlled without re-tokenising. */
+export const runExtraArgsRaw = computed(() => extraArgsRaw.value);
 export const runTargetLabel = computed(() =>
   targetValue.value.trim() === "" ? "Select target" : targetValue.value.trim()
 );

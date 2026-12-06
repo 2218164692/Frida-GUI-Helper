@@ -10,8 +10,26 @@
  */
 
 import { computed } from "vue";
-import { CircleAlert, FileCode2, Loader2, Save, Search, SlidersHorizontal, Wand2 } from "@lucide/vue";
-import { editorScriptName, setEditorName } from "../../stores/editor";
+import {
+  Bookmark,
+  ChevronRight,
+  CircleAlert,
+  FileCode2,
+  Loader2,
+  Map,
+  Save,
+  Search,
+  SlidersHorizontal,
+  Wand2
+} from "@lucide/vue";
+import {
+  editorBookmarks,
+  editorDirty,
+  editorMinimapVisible,
+  editorScriptName,
+  setEditorName,
+  toggleMinimap
+} from "../../stores/editor";
 import { t } from "../../stores/locale";
 import {
   parameterError,
@@ -21,13 +39,21 @@ import {
 import { scriptBusy, saveCurrentScript } from "../../stores/scripts";
 import { toggleParameters, workbenchParametersOpen } from "../../stores/workbench";
 
-const emit = defineEmits<{ find: []; format: [] }>();
+const emit = defineEmits<{
+  find: [];
+  format: [];
+  bookmark: [];
+  nextBookmark: [];
+}>();
 
 const schema = computed(() => parameterSchema.value);
 const parsing = computed(() => parametersParsing.value);
 const error = computed(() => parameterError.value);
 const parametersOpen = computed(() => workbenchParametersOpen.value);
 const parameterCount = computed(() => schema.value?.parameters.length ?? 0);
+const dirty = computed(() => editorDirty.value);
+const bookmarkCount = computed(() => editorBookmarks.value.length);
+const minimap = computed(() => editorMinimapVisible.value);
 
 const badgeTone = computed<"error" | "ready" | "muted">(() => {
   if (error.value !== null) {
@@ -76,6 +102,14 @@ async function save(): Promise<void> {
 <template>
   <div class="flex h-9 shrink-0 items-center gap-1.5 border-b border-border bg-chrome px-2.5">
     <FileCode2 :size="13" :stroke-width="1.5" class="shrink-0 text-text-muted" />
+
+    <span
+      v-if="dirty"
+      class="shrink-0 text-[8px] leading-none text-warning"
+      :title="t('editor.unsavedTitle')"
+      :aria-label="t('editor.unsavedTitle')"
+      >●</span
+    >
 
     <input
       :value="editorScriptName"
@@ -132,6 +166,41 @@ async function save(): Promise<void> {
 
     <button
       type="button"
+      class="flex h-6 w-6 items-center justify-center rounded text-text-muted transition-colors duration-150 hover:bg-surface hover:text-text"
+      :title="t('editor.bookmarkToggle')"
+      :aria-label="t('editor.bookmarkToggle')"
+      @click="emit('bookmark')"
+    >
+      <Bookmark :size="12" :stroke-width="1.5" />
+    </button>
+
+    <button
+      type="button"
+      class="flex h-6 items-center gap-0.5 rounded px-1 text-[10.5px] text-text-muted transition-colors duration-150 hover:bg-surface hover:text-text"
+      :title="t('editor.bookmarkNext')"
+      :aria-label="t('editor.bookmarkNext')"
+      @click="emit('nextBookmark')"
+    >
+      <ChevronRight :size="12" :stroke-width="1.5" />
+      <span v-if="bookmarkCount > 0" class="font-mono text-warning">{{ bookmarkCount }}</span>
+    </button>
+
+    <button
+      type="button"
+      class="flex h-6 w-6 items-center justify-center rounded transition-colors duration-150 hover:bg-surface"
+      :class="minimap ? 'text-text' : 'text-text-muted hover:text-text'"
+      :title="t('editor.minimapToggle')"
+      :aria-label="t('editor.minimapToggle')"
+      :aria-pressed="minimap"
+      @click="toggleMinimap()"
+    >
+      <Map :size="12" :stroke-width="1.5" />
+    </button>
+
+    <span class="h-4 w-px bg-border" />
+
+    <button
+      type="button"
       class="flex h-6 items-center gap-1 rounded px-1.5 text-[11px] text-text-muted transition-colors duration-150 hover:bg-surface hover:text-text disabled:text-text-disabled"
       :disabled="scriptBusy"
       :title="t('editor.saveTitle')"
@@ -141,6 +210,7 @@ async function save(): Promise<void> {
       <Loader2 v-if="scriptBusy" :size="12" :stroke-width="1.5" class="animate-spin" />
       <Save v-else :size="12" :stroke-width="1.5" />
       <span>{{ t("editor.save") }}</span>
+      <span v-if="dirty" class="text-[8px] leading-none text-warning">●</span>
     </button>
   </div>
 </template>

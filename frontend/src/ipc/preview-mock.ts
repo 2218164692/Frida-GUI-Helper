@@ -2,7 +2,7 @@
  * Preview fixtures: what the workbench answers when there is no Tauri host.
  *
  * `npm run dev` in a plain browser tab is how the UI gets reviewed, so every one
- * of the 48 commands needs an answer that renders — but a preview must never
+ * of the 52 commands needs an answer that renders — but a preview must never
  * pass for a live host. Three rules keep that honest:
  *
  * - every payload is obviously synthetic (serial `PREVIEW0001`, packages under
@@ -30,6 +30,8 @@ import type {
   ImportedScript,
   LocalScript,
   LogEntry,
+  LogExportOutcome,
+  LoggingSettings,
   McpStartRequest,
   McpStatus,
   OpenUrlRequest,
@@ -49,6 +51,11 @@ import type {
   ServerArtifact,
   ServerStatus,
   SessionInfo,
+  SessionCallRpcRequest,
+  SessionEvalRequest,
+  SessionExportLogsRequest,
+  SessionRestartRequest,
+  SessionRpcExportsRequest,
   SessionStartRequest,
   Settings,
   SharedProject,
@@ -326,7 +333,8 @@ const PROFILE: Profile = {
   serverPath: "/data/local/tmp/frida-server",
   createdAt: AT,
   updatedAt: AT,
-  lastRunAt: AT
+  lastRunAt: AT,
+  extraArgs: []
 };
 
 const SETTINGS: Settings = {
@@ -347,6 +355,11 @@ const SETTINGS: Settings = {
     mode: "usb",
     remoteHost: "",
     token: ""
+  },
+  logging: {
+    mode: "off",
+    customDir: "",
+    maxFileMb: 50
   }
 };
 
@@ -358,6 +371,18 @@ const SETTINGS: Settings = {
  * target list would answer as if the workbench were still on USB.
  */
 let savedConnection: ConnectionSettings = { ...(SETTINGS.connection as ConnectionSettings) };
+
+/**
+ * The logging block a preview `settings_save` last wrote.
+ *
+ * Same reason as {@link savedConnection}: a browser tab has no `settings.json`,
+ * so the fixture remembers what the logging panel just saved and answers the next
+ * `settings_get` with it.
+ */
+let savedLogging: LoggingSettings = { ...(SETTINGS.logging as LoggingSettings) };
+
+/** The last profile a preview `profile_save` wrote; `profile_list` answers it. */
+let savedProfileRecord: Profile = PROFILE;
 
 /** The endpoint a remote or Gadget answer should name. */
 function endpointHost(remoteHost: string | null | undefined): string {
@@ -555,7 +580,7 @@ function savedScript(request: ScriptSaveRequest): LocalScript {
 }
 
 function savedProfile(request: ProfileSaveRequest): Profile {
-  return {
+  const saved: Profile = {
     ...PROFILE,
     id: request.id ?? PROFILE.id,
     name: request.name ?? PROFILE.name,
@@ -568,8 +593,14 @@ function savedProfile(request: ProfileSaveRequest): Profile {
     scriptSource: request.scriptSource ?? PROFILE.scriptSource,
     scriptID: request.scriptID ?? PROFILE.scriptID,
     variables: request.variables ?? PROFILE.variables,
-    serverPath: request.serverPath ?? PROFILE.serverPath
+    serverPath: request.serverPath ?? PROFILE.serverPath,
+    extraArgs: request.extraArgs ?? PROFILE.extraArgs
   };
+
+  // A browser tab has no `profiles.json`, so the last saved record is what the
+  // next list or get answers with — including the extra CLI flags.
+  savedProfileRecord = saved;
+  return saved;
 }
 
 type Responder = (request: never) => unknown;
@@ -633,9 +664,32 @@ const RESPONDERS: Record<CommandName, Responder> = {
     };
   },
   session_stop: () => ({ ...SESSION, state: "exited", exitReason: "stopped", durationMs: 1 }),
-  session_restart: () => SESSION,
+  session_restart: (request) => {
+    const payload = request as SessionRestartRequest;
+    // A restart mints a new session id, exactly as the bridge does, so the tab
+    // and the header cannot keep addressing the one that exited.
+    return {
+      ...SESSION,
+      sessionId: `${SESSION.sessionId}-again`,
+      scriptName: payload.scriptName ?? SESSION.scriptName
+    };
+  },
   session_list: () => [],
   session_logs: () => [],
+  session_call_rpc: (request) =>
+    `${PREVIEW_PREFIX} ${(request as SessionCallRpcRequest).method}() was not called: a plain tab has no device`,
+  session_eval: (request) =>
+    `${PREVIEW_PREFIX} ${String((request as SessionEvalRequest).code ?? "")} was not evaluated`,
+  session_rpc_exports: () => [`${PREVIEW_PREFIX}echo`, `${PREVIEW_PREFIX}version`],
+  session_export_logs: (request): LogExportOutcome => {
+    const payload = request as SessionExportLogsRequest;
+    const destination = (payload.destination ?? "").trim();
+    return {
+      path: destination === "" ? `<AppData>/logs/${PREVIEW_PREFIX}session-1.log` : destination,
+      lines: LOG_LINES.length,
+      bytes: LOG_LINES.reduce((total, entry) => total + entry.message.length, 0)
+    };
+  },
 
   preflight_run: (request) => {
     const payload = request as PreflightRequest;
@@ -680,18 +734,24 @@ const RESPONDERS: Record<CommandName, Responder> = {
     origin: String((request as { path?: string }).path ?? "preview.js")
   }),
 
-  profile_list: () => [PROFILE],
-  profile_get: () => PROFILE,
+  profile_list: () => [savedProfileRecord],
+  profile_get: (request) =>
+    (request as { id?: string }).id === savedProfileRecord.id ? savedProfileRecord : PROFILE,
   profile_save: (request) => savedProfile(request as ProfileSaveRequest),
   profile_delete: () => null,
-  profile_last: () => PROFILE,
-  profile_mark_run: () => PROFILE,
+  profile_last: () => savedProfileRecord,
+  profile_mark_run: () => savedProfileRecord,
 
-  settings_get: () => SETTINGS,
+  settings_get: (): Settings => ({
+    ...SETTINGS,
+    connection: { ...savedConnection },
+    logging: { ...savedLogging }
+  }),
   settings_save: (request): Settings => {
     const saved = request as Settings;
     savedConnection = { ...(saved.connection ?? savedConnection) };
-    return saved;
+    savedLogging = { ...(saved.logging ?? savedLogging) };
+    return { ...saved, connection: savedConnection, logging: savedLogging };
   },
 
   mcp_status: () => MCP_STATUS,
@@ -745,7 +805,7 @@ const RESPONDERS: Record<CommandName, Responder> = {
 /**
  * Resolves one command to its fixture.
  *
- * The single cast is the price of answering 48 differently-typed commands from
+ * The single cast is the price of answering 52 differently-typed commands from
  * one table: `RESPONDERS` is a total map over `CommandName`, so the value a key
  * returns is the one `Commands[K]["response"]` declares.
  */

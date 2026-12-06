@@ -158,6 +158,12 @@ export interface SessionLogEvent extends EventEnvelope {
   stream: LogStream;
   level: LogLevel;
   message: string;
+  /** What produced it: `log`, `send`, `error`, `meta`, or `detached`. */
+  eventType?: string;
+  /** Binary data carried beside the payload, base64, bounded. */
+  dataBase64?: string;
+  /** The script line an uncaught exception came from, when Frida reported one. */
+  lineNumber?: number;
 }
 
 /** `runtime:progress` — a tool or server download resolving, verifying, or installing. */
@@ -433,6 +439,13 @@ export interface SessionInfo {
   /** Crash evidence the runner collected, or that a caller attached. */
   crashEvidence?: unknown;
   logCount: number;
+  /**
+   * The file this session's complete output is written to, when one is.
+   *
+   * The retained ring is bounded, so this is what a user exports when they need
+   * every line a long run produced (docs/ARCHITECTURE.md §6.2).
+   */
+  logFilePath?: string;
 }
 
 /** Mirrors `frida::SessionLogEntry`. */
@@ -451,6 +464,70 @@ export interface SessionLogEntry {
   dataBase64?: string;
   /** Whether the line is runner chrome rather than script output. */
   meta?: boolean;
+  /** The script line an uncaught exception came from, when Frida reported one. */
+  lineNumber?: number;
+}
+
+/**
+ * `session_restart`: re-run one session, optionally with changed inputs.
+ *
+ * Every override is optional, so `{ sessionId }` still means exactly what it
+ * always meant: re-run the original request verbatim.
+ */
+export interface SessionRestartRequest {
+  sessionId: string;
+  /** Replacement script source; its `@frida-gui` block is re-read from it. */
+  scriptSource?: string;
+  /** Replacement script name for the tab. */
+  scriptName?: string;
+  /** Replacement parameter values; omitted keeps the original ones. */
+  values?: Record<string, unknown>;
+  /** Replacement extra Frida CLI flags. */
+  extraArgs?: string[];
+}
+
+/** `session_call_rpc`: one `rpc.exports` method and its arguments. */
+export interface SessionCallRpcRequest {
+  sessionId: string;
+  /** Export name, exactly as the script declares it. */
+  method: string;
+  /** Positional arguments the export receives. */
+  args?: unknown[];
+  /** How long to wait for the answer, clamped to `500..=60000` by the backend. */
+  timeoutMs?: number;
+}
+
+/** `session_eval`: JavaScript evaluated in the live script's own realm. */
+export interface SessionEvalRequest {
+  sessionId: string;
+  /** The expression or statements to evaluate. */
+  code: string;
+  /** How long to wait for the answer, clamped to `500..=60000` by the backend. */
+  timeoutMs?: number;
+}
+
+/** `session_rpc_exports`: list the exports the live script declares. */
+export interface SessionRpcExportsRequest {
+  sessionId: string;
+  /** How long to wait for the answer, clamped to `500..=30000` by the backend. */
+  timeoutMs?: number;
+}
+
+/** `session_export_logs`: where one session's complete output is written. */
+export interface SessionExportLogsRequest {
+  sessionId: string;
+  /** Target file; blank or absent picks a file in the configured log directory. */
+  destination?: string;
+}
+
+/** Mirrors `frida::LogExportOutcome` — what one log export wrote. */
+export interface LogExportOutcome {
+  /** The file that now holds the export. */
+  path: string;
+  /** How many lines it carries. */
+  lines: number;
+  /** How many bytes it occupies. */
+  bytes: number;
 }
 
 /** `session_start` request. */
@@ -479,7 +556,7 @@ export interface SessionStartRequest extends RemoteEndpointFields {
   env?: Record<string, string>;
 }
 
-/** `session_stop` and `session_restart` request. */
+/** `session_stop` request — one session by id. */
 export interface SessionIdRequest {
   sessionId: string;
 }
@@ -711,6 +788,8 @@ export interface Profile {
   createdAt: string;
   updatedAt: string;
   lastRunAt: string;
+  /** Extra Frida CLI flags the profile runs with; omitted when there are none. */
+  extraArgs?: string[];
 }
 
 /** Mirrors `storage::ProfileSaveRequest`. */
@@ -727,6 +806,8 @@ export interface ProfileSaveRequest {
   scriptID?: string;
   variables?: Record<string, string>;
   serverPath?: string;
+  /** Extra Frida CLI flags; the backend trims and bounds them. */
+  extraArgs?: string[];
 }
 
 /* -------------------------------------------------------------------------- */
@@ -735,6 +816,24 @@ export interface ProfileSaveRequest {
 
 /** Mirrors `storage::Theme`. */
 export type Theme = "dark" | "light" | "system";
+
+/** Mirrors `storage::LogSaveMode` — whether a session's output is also a file. */
+export type LogSaveMode = "off" | "app_dir" | "custom_dir";
+
+/**
+ * Mirrors `storage::LoggingSettings` — where session output is written, and how
+ * large one file may grow.
+ *
+ * The mode and the directory are separate on purpose: switching to `app_dir`
+ * must not forget the custom directory the user already picked.
+ */
+export interface LoggingSettings {
+  mode: LogSaveMode;
+  /** Directory `custom_dir` writes into; empty falls back to the app directory. */
+  customDir: string;
+  /** Cap on one session's log file, in megabytes, clamped by the backend. */
+  maxFileMb: number;
+}
 
 /** Mirrors `storage::ToolchainSettings`. */
 export interface ToolchainSettings {
@@ -786,6 +885,12 @@ export interface Settings {
    * Rust side defaults a missing block to USB.
    */
   connection?: ConnectionSettings;
+  /**
+   * Where session output is also written. Optional for the same reason as the
+   * blocks above: an older fixture omits it, and `stores/workspace.ts`
+   * normalises it to "off" on read.
+   */
+  logging?: LoggingSettings;
 }
 
 /* -------------------------------------------------------------------------- */
@@ -1116,9 +1221,13 @@ export interface Commands {
 
   session_start: { request: SessionStartRequest; response: SessionInfo };
   session_stop: { request: SessionIdRequest; response: SessionInfo };
-  session_restart: { request: SessionIdRequest; response: SessionInfo };
+  session_restart: { request: SessionRestartRequest; response: SessionInfo };
   session_list: { request: null; response: SessionInfo[] };
   session_logs: { request: SessionLogsRequest; response: SessionLogEntry[] };
+  session_call_rpc: { request: SessionCallRpcRequest; response: unknown };
+  session_eval: { request: SessionEvalRequest; response: unknown };
+  session_rpc_exports: { request: SessionRpcExportsRequest; response: string[] };
+  session_export_logs: { request: SessionExportLogsRequest; response: LogExportOutcome };
 
   preflight_run: { request: PreflightRequest; response: PreflightReport };
   preflight_repair: { request: PreflightRepairRequest; response: PreflightReport };

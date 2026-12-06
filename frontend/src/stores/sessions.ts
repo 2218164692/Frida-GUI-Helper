@@ -18,9 +18,13 @@ import { computed, ref } from "vue";
 
 import {
   diagnosticsClassify,
+  sessionCallRpc,
+  sessionEval,
+  sessionExportLogs,
   sessionList,
   sessionLogs,
   sessionRestart,
+  sessionRpcExports,
   sessionStart,
   sessionStop
 } from "../ipc/client";
@@ -30,9 +34,11 @@ import { sessionIsLive } from "../domain/session-summary";
 import type {
   AppError,
   DiagnosticFinding,
+  LogExportOutcome,
   SessionInfo,
   SessionLogEntry,
   SessionLogEvent,
+  SessionRestartRequest,
   SessionStartRequest,
   SessionUpdatedEvent
 } from "../ipc/types";
@@ -51,6 +57,29 @@ const hydratedSessions = new Set<string>();
 
 /** The newest finding `diagnostics_classify` returned for a failed session. */
 const sessionFindingRef = ref<{ finding: DiagnosticFinding; at: string } | null>(null);
+
+/**
+ * Where a note about a session operation is written.
+ *
+ * The application log lives in `stores/workbench.ts`, which imports this store;
+ * importing it back would make the two modules circular. `workbench.ts` installs
+ * its own `recordNote` here once, so an export can still announce its path and its
+ * line count without this module knowing where the terminal keeps its lines.
+ */
+let noteSink: ((message: string, level: "info" | "warn" | "error", source: string) => void) |
+  null = null;
+
+/** Installs the one writer of the application log; called by the workbench store. */
+export function setSessionNoteSink(
+  sink: ((message: string, level: "info" | "warn" | "error", source: string) => void) | null
+): void {
+  noteSink = sink;
+}
+
+/** Records one line through the installed sink; a session without one stays quiet. */
+function note(message: string, level: "info" | "warn" | "error" = "info"): void {
+  noteSink?.(message, level, "session");
+}
 
 /**
  * Bumped by a teardown. A classification or history fetch that started before it
@@ -198,7 +227,10 @@ export function appendSessionLog(event: SessionLogEvent): void {
     timestamp: event.at,
     stream: event.stream,
     level: event.level,
-    message: event.message
+    message: event.message,
+    ...(event.eventType === undefined ? {} : { eventType: event.eventType }),
+    ...(event.dataBase64 === undefined ? {} : { dataBase64: event.dataBase64 }),
+    ...(event.lineNumber === undefined ? {} : { lineNumber: event.lineNumber })
   });
 
   if (!inserted) {
@@ -274,9 +306,20 @@ export async function stopSession(sessionId: string): Promise<SessionInfo | null
   return info;
 }
 
-/** Re-injects the same target and script; the engine mints a new session id. */
-export async function restartSession(sessionId: string): Promise<SessionInfo | null> {
-  const info = await track(() => sessionRestart({ sessionId }));
+/**
+ * Re-injects one session, optionally with changed inputs; the engine mints a new
+ * session id.
+ *
+ * The overrides are optional, so `restartSession(id)` still means "replay the
+ * original request", while the run store's re-inject can carry the editor's
+ * current document, its values, and its extra CLI flags.
+ */
+export async function restartSession(
+  sessionId: string,
+  overrides: Omit<SessionRestartRequest, "sessionId"> = {}
+): Promise<SessionInfo | null> {
+  const request: SessionRestartRequest = { sessionId, ...overrides };
+  const info = await track(() => sessionRestart(request));
   if (info !== null) {
     upsert(info);
     activeSessionId.value = info.sessionId;
@@ -285,6 +328,94 @@ export async function restartSession(sessionId: string): Promise<SessionInfo | n
   }
 
   return info;
+}
+
+/**
+ * Calls one export the live script declares.
+ *
+ * The union is the answer because a failed call is a normal REPL outcome — the
+ * script threw, the export is missing, or the answer timed out — not a reason to
+ * raise the application error banner. An error arriving here never moved the
+ * session into a failed state.
+ */
+export async function callSessionRpc(
+  sessionId: string,
+  method: string,
+  args: unknown[] = [],
+  timeoutMs?: number
+): Promise<{ ok: true; value: unknown } | { ok: false; error: string }> {
+  try {
+    const value = await sessionCallRpc({
+      sessionId,
+      method,
+      args,
+      ...(timeoutMs === undefined ? {} : { timeoutMs })
+    });
+    return { ok: true, value };
+  } catch (error) {
+    return { ok: false, error: normalizeError(error).message };
+  }
+}
+
+/** Evaluates JavaScript in the live script's own realm, with the same outcome shape. */
+export async function evalSessionCode(
+  sessionId: string,
+  code: string,
+  timeoutMs?: number
+): Promise<{ ok: true; value: unknown } | { ok: false; error: string }> {
+  try {
+    const value = await sessionEval({
+      sessionId,
+      code,
+      ...(timeoutMs === undefined ? {} : { timeoutMs })
+    });
+    return { ok: true, value };
+  } catch (error) {
+    return { ok: false, error: normalizeError(error).message };
+  }
+}
+
+/** The export names the live script declares; empty when the call cannot answer. */
+export async function fetchSessionRpcExports(
+  sessionId: string,
+  timeoutMs?: number
+): Promise<string[]> {
+  try {
+    return await sessionRpcExports({
+      sessionId,
+      ...(timeoutMs === undefined ? {} : { timeoutMs })
+    });
+  } catch (error) {
+    lastError.value = normalizeError(error);
+    return [];
+  }
+}
+
+/**
+ * Writes one session's complete output to a file and announces it.
+ *
+ * `destination` is optional: the backend then picks a file in the configured log
+ * directory, which is the case a user has not thought about a path for. The note
+ * names the file and how much it holds, so the terminal is where the export's
+ * result is visible.
+ */
+export async function exportSessionLogs(
+  sessionId: string,
+  destination?: string
+): Promise<LogExportOutcome | null> {
+  const trimmed = (destination ?? "").trim();
+
+  try {
+    const outcome = await sessionExportLogs({
+      sessionId,
+      ...(trimmed === "" ? {} : { destination: trimmed })
+    });
+    note(`log export · ${outcome.lines} line(s) · ${outcome.bytes} B · ${outcome.path}`, "info");
+    return outcome;
+  } catch (error) {
+    note(`log export failed — ${normalizeError(error).message}`, "error");
+    return null;
+  }
 }
 
 /** Fetches retained history for one session and merges it by `sequence`. */

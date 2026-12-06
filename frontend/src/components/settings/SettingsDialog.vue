@@ -61,6 +61,7 @@ import {
 import type { Theme } from "../../ipc/types";
 import ModalSurface from "../common/ModalSurface.vue";
 import AboutSettingsPanel from "./AboutSettingsPanel.vue";
+import LoggingSettingsSection from "./LoggingSettingsSection.vue";
 import McpSettingsPanel from "./McpSettingsPanel.vue";
 import ServerFetchPanel from "./ServerFetchPanel.vue";
 import ToolchainSettingsPanel from "./ToolchainSettingsPanel.vue";
@@ -267,6 +268,7 @@ watch(
           </p>
         </section>
 
+        <LoggingSettingsSection />
         <section class="space-y-2 border-t border-border pt-3">
           <h3 class="text-[12.5px] font-medium">{{ t("settings.injection") }}</h3>
           <label class="flex items-start gap-2 text-[11.5px]">

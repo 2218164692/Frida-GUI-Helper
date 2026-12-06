@@ -17,6 +17,7 @@ import type {
   Profile,
   ProfileSaveRequest,
   SessionInfo,
+  SessionRestartRequest,
   SessionStartRequest,
   ServerStatus,
   Settings
@@ -113,7 +114,7 @@ const transport = {
   preflightRequests: [] as PreflightRequest[],
   starts: [] as SessionStartRequest[],
   stops: [] as string[],
-  restarts: [] as string[],
+  restarts: [] as SessionRestartRequest[],
   saves: [] as ProfileSaveRequest[],
   schema: null as ParameterSchema | null,
   /** Per-source override, so a test can give two scripts two schemas. */
@@ -158,6 +159,18 @@ mock.module("../ipc/client.ts", {
         exitReason: "stopped"
       });
     },
+    // The session store links against the live-script console commands even when
+    // a test never opens the REPL; a missing export is a link error, not a call.
+    sessionCallRpc: async () => {
+      throw new Error("not stubbed");
+    },
+    sessionEval: async () => {
+      throw new Error("not stubbed");
+    },
+    sessionRpcExports: async () => [],
+    sessionExportLogs: async () => {
+      throw new Error("not stubbed");
+    },
     diagnosticsClassify: async () => null,
 
     // The workbench folds `runtime:progress` through the toolchain store, so its
@@ -188,8 +201,8 @@ mock.module("../ipc/client.ts", {
       autoPreflightBeforeInject: false
     }),
     settingsSave: async (request: unknown) => request,
-    sessionRestart: async (request: { sessionId: string }) => {
-      transport.restarts.push(request.sessionId);
+    sessionRestart: async (request: SessionRestartRequest) => {
+      transport.restarts.push(request);
       // Mirrors `Frida::restart`: every restart mints a new session id.
       return session({ sessionId: `restarted-${transport.restarts.length}` });
     },
@@ -328,6 +341,9 @@ beforeEach(async () => {
   workbench.closeSaveProfile();
 
   params.resetParameters();
+  // One clean tab per test: the editor no longer replaces a document in place,
+  // so a tab left by an earlier test could otherwise win the id de-duplication.
+  editor.resetEditorStoreForTest();
   editor.loadEditorDocument({
     source: "Java.perform(() => {});",
     name: "hook.js",
@@ -337,8 +353,14 @@ beforeEach(async () => {
   run.forgetRun();
   run.setRunMode("attach");
   run.setTargetKind("package");
+  run.setRunExtraArgs("");
   run.chooseTarget("package", "com.example.target");
 });
+
+/** The session ids the restart transport was asked about, in order. */
+function restartedIds(): string[] {
+  return transport.restarts.map((request) => request.sessionId);
+}
 
 describe("target selection", () => {
   it("normalises a pid selector when switching to spawn", () => {
@@ -523,7 +545,7 @@ describe("stop and re-inject", () => {
     const outcome = await run.reinject();
 
     assert.equal(outcome.status, "started");
-    assert.deepEqual(transport.restarts, [id]);
+    assert.deepEqual(restartedIds(), [id]);
   });
 
   it("adopts the restarted session id so stop and re-inject keep working", async () => {
@@ -542,7 +564,7 @@ describe("stop and re-inject", () => {
     assert.deepEqual(transport.stops, ["restarted-1"]);
 
     await run.reinject();
-    assert.deepEqual(transport.restarts, ["session-1", "restarted-1"]);
+    assert.deepEqual(restartedIds(), ["session-1", "restarted-1"]);
     assert.equal(run.runSession.value?.sessionId, "restarted-2");
   });
 
@@ -1204,5 +1226,103 @@ describe("gadget connection", () => {
     assert.equal(transport.saves[0]?.target, "Gadget");
     assert.equal(transport.saves[0]?.targetKind, "name");
     assert.equal(transport.saves[0]?.deviceSerial, "");
+  });
+});
+
+describe("extra CLI flags", () => {
+  it("sends no flag list while the field is empty", () => {
+    const request = run.sessionRequest();
+
+    assert.equal(request !== null && "extraArgs" in request, false);
+  });
+
+  it("tokenises the field and sends the flags with the request", async () => {
+    run.setRunExtraArgs(`-o "out put.log" --runtime=v8`);
+
+    assert.deepEqual(run.runExtraArgs.value, ["-o", "out put.log", "--runtime=v8"]);
+
+    await run.inject();
+
+    assert.deepEqual(transport.starts[0]?.extraArgs, ["-o", "out put.log", "--runtime=v8"]);
+  });
+
+  it("formats a list back into the one-line field", () => {
+    run.setRunExtraArgsList(["-o", "C:/my logs/out.log"]);
+
+    assert.equal(run.runExtraArgsRaw.value, '-o "C:/my logs/out.log"');
+    assert.deepEqual(run.runExtraArgs.value, ["-o", "C:/my logs/out.log"]);
+  });
+});
+
+describe("re-inject the current code", () => {
+  it("falls back to inject when no session is running here", async () => {
+    const outcome = await run.reinjectCurrentCode();
+
+    assert.equal(outcome.status, "started");
+    assert.equal(transport.starts.length, 1);
+    assert.equal(transport.restarts.length, 0);
+  });
+
+  it("restarts the current session with the document on screen", async () => {
+    await run.inject();
+    const id = run.runSession.value?.sessionId;
+
+    editor.setEditorSource("Java.perform(() => console.log('edited'));");
+    editor.setEditorName("edited.js");
+    run.setRunExtraArgs("--runtime=v8");
+
+    const outcome = await run.reinjectCurrentCode();
+
+    assert.equal(outcome.status, "started");
+    assert.equal(transport.restarts.length, 1);
+    assert.equal(transport.restarts[0]?.sessionId, id);
+    assert.equal(transport.restarts[0]?.scriptSource, "Java.perform(() => console.log('edited'));");
+    assert.equal(transport.restarts[0]?.scriptName, "edited.js");
+    assert.deepEqual(transport.restarts[0]?.extraArgs, ["--runtime=v8"]);
+    assert.equal(run.runSession.value?.sessionId, "restarted-1");
+    assert.match(workbench.workbenchLines.value.at(-1)?.message ?? "", /restarted-1/);
+  });
+
+  it("sends the document the editor holds, not a replay of the original request", async () => {
+    await run.inject();
+
+    // `reinject` still replays the original request verbatim; only the
+    // current-code shortcut sends overrides.
+    await run.reinjectCurrentCode();
+
+    assert.deepEqual(transport.restarts[0], {
+      sessionId: "session-1",
+      scriptSource: "Java.perform(() => {});",
+      scriptName: "hook.js",
+      values: {},
+      extraArgs: []
+    });
+  });
+});
+
+describe("extra flags on profiles", () => {
+  it("restores a profile's flags into the field", async () => {
+    run.setRunExtraArgs("--runtime=qjs");
+
+    await run.applyProfile(profile({ extraArgs: ["-o", "out put.log"] }));
+
+    assert.deepEqual(run.runExtraArgs.value, ["-o", "out put.log"]);
+  });
+
+  it("clears the field when a profile carries no flags", async () => {
+    run.setRunExtraArgs("--runtime=qjs");
+
+    await run.applyProfile(profile());
+
+    assert.equal(run.runExtraArgsRaw.value, "");
+    assert.deepEqual(run.runExtraArgs.value, []);
+  });
+
+  it("saves the current flags with the profile", async () => {
+    run.setRunExtraArgs("--runtime=v8 --no-pause");
+
+    await run.saveCurrentProfile("With flags");
+
+    assert.deepEqual(transport.saves.at(-1)?.extraArgs, ["--runtime=v8", "--no-pause"]);
   });
 });

@@ -1,22 +1,29 @@
 <script setup lang="ts">
 /**
- * Filter bar: level chips, a keyword box, follow, copy, and clear.
+ * Filter bar: level chips, a keyword box with an optional regex mode, an
+ * exclusion box, follow, copy, export, and clear.
  *
  * The filter is a prop, not local state: the drawer owns it because it is the
  * same object the log list is evaluated with, and a second copy inside this bar
  * would drift the moment a keyboard shortcut changes it. Every control emits the
  * next filter value; none of them mutates a store.
+ *
+ * An invalid pattern is reported, never thrown: `patternError` comes from
+ * `domain/log-filter.ts`, and the field it belongs to is badged with it so the
+ * user sees which of the two boxes to fix.
  */
 
 import { computed } from "vue";
-import { Copy, Eraser, ArrowDownToLine, Search, X } from "@lucide/vue";
+import { ArrowDownToLine, Ban, Copy, Download, Eraser, Search, X } from "@lucide/vue";
 import {
   LOG_LEVELS,
   LOG_STREAMS,
   isFilterActive,
   toggleLevel,
   toggleStream,
+  withExclude,
   withKeyword,
+  withUseRegex,
   type LogFilter
 } from "../../domain/log-filter";
 import { LEVEL_DOT, STREAM_LABEL } from "./level-style";
@@ -29,6 +36,8 @@ const props = defineProps<{
   totalCount: number;
   follow: boolean;
   canClear: boolean;
+  canExport: boolean;
+  patternError: { keyword?: string; exclude?: string } | null;
 }>();
 
 const emit = defineEmits<{
@@ -36,9 +45,13 @@ const emit = defineEmits<{
   "update:follow": [follow: boolean];
   copy: [];
   clear: [];
+  export: [];
 }>();
 
 const filtering = computed(() => isFilterActive(props.filter));
+const regexOn = computed(() => props.filter.useRegex === true);
+const keywordError = computed(() => props.patternError?.keyword ?? null);
+const excludeError = computed(() => props.patternError?.exclude ?? null);
 
 /** Every chip is lit while no level restriction is set. */
 function levelActive(level: LogLevel): boolean {
@@ -64,6 +77,18 @@ function onKeyword(event: Event): void {
 
 function clearKeyword(): void {
   emit("update:filter", withKeyword(props.filter, ""));
+}
+
+function onExclude(event: Event): void {
+  emit("update:filter", withExclude(props.filter, (event.target as HTMLInputElement).value));
+}
+
+function clearExclude(): void {
+  emit("update:filter", withExclude(props.filter, ""));
+}
+
+function toggleRegex(): void {
+  emit("update:filter", withUseRegex(props.filter, !regexOn.value));
 }
 </script>
 
@@ -113,7 +138,9 @@ function clearKeyword(): void {
     </div>
 
     <label
-      class="flex min-w-0 items-center gap-1.5 rounded border border-border bg-surface px-1.5 py-0.5"
+      class="flex min-w-0 items-center gap-1 rounded border bg-surface px-1.5 py-0.5"
+      :class="keywordError !== null ? 'border-destructive' : 'border-border'"
+      :title="keywordError ?? t('terminal.filterAria')"
     >
       <Search :size="12" :stroke-width="1.5" class="shrink-0 text-text-muted" />
       <input
@@ -121,15 +148,57 @@ function clearKeyword(): void {
         type="search"
         :placeholder="t('terminal.filterPlaceholder')"
         :aria-label="t('terminal.filterAria')"
-        class="w-40 bg-surface font-mono text-[11px] text-text outline-none placeholder:text-text-muted"
+        class="w-32 bg-surface font-mono text-[11px] text-text outline-none placeholder:text-text-muted"
         @input="onKeyword"
       />
+      <button
+        type="button"
+        class="shrink-0 rounded border px-0.5 font-mono text-[11px] transition-colors duration-150"
+        :class="
+          keywordError !== null
+            ? 'border-destructive text-destructive'
+            : regexOn
+              ? 'border-transparent bg-surface-raised text-accent'
+              : 'border-transparent text-text-muted hover:text-text'
+        "
+        :aria-pressed="regexOn"
+        :title="keywordError ?? t('terminal.regexTitle')"
+        :aria-label="t('terminal.regexAria')"
+        @click="toggleRegex"
+      >
+        .*
+      </button>
       <button
         v-if="filter.keyword !== ''"
         type="button"
         class="shrink-0 text-text-muted transition-colors duration-150 hover:text-text"
         :aria-label="t('terminal.clearKeywordAria')"
         @click="clearKeyword"
+      >
+        <X :size="11" :stroke-width="1.5" />
+      </button>
+    </label>
+
+    <label
+      class="flex min-w-0 items-center gap-1 rounded border bg-surface px-1.5 py-0.5"
+      :class="excludeError !== null ? 'border-destructive' : 'border-border'"
+      :title="excludeError ?? t('terminal.excludeAria')"
+    >
+      <Ban :size="12" :stroke-width="1.5" class="shrink-0 text-text-muted" />
+      <input
+        :value="filter.exclude ?? ''"
+        type="search"
+        :placeholder="t('terminal.excludePlaceholder')"
+        :aria-label="t('terminal.excludeAria')"
+        class="w-24 bg-surface font-mono text-[11px] text-text outline-none placeholder:text-text-muted"
+        @input="onExclude"
+      />
+      <button
+        v-if="(filter.exclude ?? '') !== ''"
+        type="button"
+        class="shrink-0 text-text-muted transition-colors duration-150 hover:text-text"
+        :aria-label="t('terminal.clearExcludeAria')"
+        @click="clearExclude"
       >
         <X :size="11" :stroke-width="1.5" />
       </button>
@@ -144,6 +213,17 @@ function clearKeyword(): void {
     </span>
 
     <div class="ml-auto flex items-center gap-1">
+      <button
+        type="button"
+        class="flex items-center gap-1 rounded px-1.5 py-0.5 font-mono text-[10.5px] transition-colors duration-150 disabled:text-text-disabled"
+        :class="canExport ? 'text-text-muted hover:text-text' : 'text-text-disabled'"
+        :disabled="!canExport"
+        :title="canExport ? t('terminal.exportTitle') : t('terminal.exportBlockedTitle')"
+        @click="emit('export')"
+      >
+        <Download :size="12" :stroke-width="1.5" />
+        {{ t("terminal.export") }}
+      </button>
       <button
         type="button"
         class="flex items-center gap-1 rounded px-1.5 py-0.5 font-mono text-[10.5px] transition-colors duration-150"

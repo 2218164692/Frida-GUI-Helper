@@ -23,6 +23,7 @@ import { profileError } from "../../stores/profiles";
 import {
   runActiveServerPath,
   runDefaultProfileName,
+  runExtraArgs,
   runInjecting,
   runMode,
   runTargetKind,
@@ -45,6 +46,7 @@ const target = computed(() => runTargetLabel.value);
 const scriptName = computed(() => editorScriptName.value);
 const editing = computed(() => runUpdatingProfile.value);
 const variableCount = computed(() => Object.keys(parameterValuesForProfile.value).length);
+const extraArgs = computed(() => runExtraArgs.value);
 const serverPath = computed(() => runActiveServerPath.value);
 const canSave = computed(
   () => serial.value !== null && name.value.trim() !== "" && !saving.value && !runInjecting.value
@@ -142,6 +144,10 @@ watch(
           </dd>
           <dt class="text-text-muted uppercase">{{ t("saveProfile.fieldServer") }}</dt>
           <dd class="truncate">{{ serverPath ?? t("saveProfile.resolvedOnRun") }}</dd>
+          <template v-if="extraArgs.length > 0">
+            <dt class="text-text-muted uppercase">{{ t("saveProfile.fieldExtraArgs") }}</dt>
+            <dd class="truncate" :title="extraArgs.join(' ')">{{ extraArgs.join(" ") }}</dd>
+          </template>
         </dl>
 
         <p

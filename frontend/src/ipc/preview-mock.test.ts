@@ -2,11 +2,11 @@
  * Preview fixtures: the IPC contract from the browser side.
  *
  * Two things are pinned here. First the count: the frontend answers exactly the
- * 48 commands `docs/ARCHITECTURE.md` §6.2 registers, so a command that is added to
+ * 52 commands `docs/ARCHITECTURE.md` §6.2 registers, so a command that is added to
  * `Commands` without a fixture (or the reverse) fails this file rather than
  * failing a reviewer's `npm run dev`. Second the shape of the newest group: the
- * updater and the connection block must arrive camelCase, because the panels read
- * them field for field.
+ * live-session commands, the updater, and the connection and logging blocks must
+ * arrive camelCase, because the panels read them field for field.
  *
  * The Vite build-time constants are not defined under `node --test`, so they are
  * installed before the module is imported.
@@ -43,6 +43,10 @@ const COMMAND_NAMES: readonly CommandName[] = [
   "session_restart",
   "session_list",
   "session_logs",
+  "session_call_rpc",
+  "session_eval",
+  "session_rpc_exports",
+  "session_export_logs",
   "preflight_run",
   "preflight_repair",
   "script_parse",
@@ -94,9 +98,9 @@ const NULL_REQUEST: readonly CommandName[] = [
 ];
 
 describe("preview contract", () => {
-  it("answers exactly the 48 registered commands, each once", () => {
-    assert.equal(COMMAND_NAMES.length, 48);
-    assert.equal(new Set(COMMAND_NAMES).size, 48);
+  it("answers exactly the 52 registered commands, each once", () => {
+    assert.equal(COMMAND_NAMES.length, 52);
+    assert.equal(new Set(COMMAND_NAMES).size, 52);
 
     for (const name of COMMAND_NAMES) {
       assert.equal(isPreviewCommand(name), true, `no fixture for ${name}`);
@@ -156,6 +160,77 @@ describe("preview settings fixture", () => {
       remoteHost: "",
       token: ""
     });
+  });
+
+  it("carries the default logging block and persists a saved one", () => {
+    const settings = previewResponse("settings_get", null);
+    assert.deepEqual(settings.logging, { mode: "off", customDir: "", maxFileMb: 50 });
+
+    previewResponse("settings_save", {
+      ...settings,
+      logging: { mode: "custom_dir", customDir: "D:/frida/logs", maxFileMb: 20 }
+    });
+
+    assert.deepEqual(previewResponse("settings_get", null).logging, {
+      mode: "custom_dir",
+      customDir: "D:/frida/logs",
+      maxFileMb: 20
+    });
+  });
+});
+
+describe("preview live-session fixtures", () => {
+  it("answers every rpc, eval, export, and log-export command", () => {
+    const call = previewResponse("session_call_rpc", {
+      sessionId: "preview-session-1",
+      method: "ping",
+      args: [1]
+    });
+    assert.equal(typeof call, "string");
+    assert.ok(String(call).includes("ping"));
+
+    const evaluated = previewResponse("session_eval", {
+      sessionId: "preview-session-1",
+      code: "1 + 1"
+    });
+    assert.equal(typeof evaluated, "string");
+    assert.ok(String(evaluated).includes("1 + 1"));
+
+    const exports = previewResponse("session_rpc_exports", {
+      sessionId: "preview-session-1"
+    });
+    assert.equal(exports.length, 2);
+    assert.ok(exports.every((name) => name.includes("preview")));
+
+    const auto = previewResponse("session_export_logs", { sessionId: "preview-session-1" });
+    assert.ok(auto.path.endsWith(".log"));
+    assert.equal(typeof auto.lines, "number");
+    assert.equal(typeof auto.bytes, "number");
+
+    const explicit = previewResponse("session_export_logs", {
+      sessionId: "preview-session-1",
+      destination: "D:/frida/session.log"
+    });
+    assert.equal(explicit.path, "D:/frida/session.log");
+  });
+
+  it("persists the extra CLI flags a profile save carried", () => {
+    const saved = previewResponse("profile_save", {
+      name: "Preview profile",
+      extraArgs: ["--runtime=v8", "-o", "out.log"]
+    });
+
+    assert.deepEqual(saved.extraArgs, ["--runtime=v8", "-o", "out.log"]);
+    assert.deepEqual(
+      previewResponse("profile_list", null)[0]?.extraArgs,
+      ["--runtime=v8", "-o", "out.log"]
+    );
+  });
+
+  it("mints a new session id on restart, as the bridge does", () => {
+    const restarted = previewResponse("session_restart", { sessionId: "preview-session-1" });
+
+    assert.notEqual(restarted.sessionId, "preview-session-1");
   });
 });
 

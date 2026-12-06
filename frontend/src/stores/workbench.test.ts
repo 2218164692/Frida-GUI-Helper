@@ -109,6 +109,18 @@ mock.module("../ipc/client.ts", {
     sessionRestart: async () => {
       throw new Error("not stubbed");
     },
+    // The session store links against the live-script console commands even when
+    // a test never opens the REPL; a missing export is a link error, not a call.
+    sessionCallRpc: async () => {
+      throw new Error("not stubbed");
+    },
+    sessionEval: async () => {
+      throw new Error("not stubbed");
+    },
+    sessionRpcExports: async () => [],
+    sessionExportLogs: async () => {
+      throw new Error("not stubbed");
+    },
 
     // The workbench boots the profile store too, so its five commands must
     // resolve here; a missing export would fail the module link, not a call.

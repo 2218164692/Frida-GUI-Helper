@@ -11,9 +11,11 @@ import { beforeEach, describe, it, mock } from "node:test";
 
 import type {
   DiagnosticFinding,
+  LogExportOutcome,
   SessionInfo,
   SessionLogEntry,
   SessionLogEvent,
+  SessionRestartRequest,
   SessionUpdatedEvent
 } from "../ipc/types.ts";
 
@@ -31,8 +33,22 @@ const transport = {
   sessionStop: async (_request: { sessionId: string }): Promise<SessionInfo> => {
     throw new Error("sessionStop was not stubbed");
   },
-  sessionRestart: async (_request: { sessionId: string }): Promise<SessionInfo> => {
+  sessionRestart: async (_request: SessionRestartRequest): Promise<SessionInfo> => {
     throw new Error("sessionRestart was not stubbed");
+  },
+  restarts: [] as SessionRestartRequest[],
+  rpc: async (_request: { method: string; args?: unknown[] }): Promise<unknown> => {
+    throw new Error("sessionCallRpc was not stubbed");
+  },
+  evalCode: async (_request: { code: string }): Promise<unknown> => {
+    throw new Error("sessionEval was not stubbed");
+  },
+  exports: async (_request: { sessionId: string }): Promise<string[]> => [],
+  exportLogs: async (_request: {
+    sessionId: string;
+    destination?: string;
+  }): Promise<LogExportOutcome> => {
+    throw new Error("sessionExportLogs was not stubbed");
   }
 };
 
@@ -43,7 +59,15 @@ mock.module("../ipc/client.ts", {
       transport.sessionLogs(request),
     sessionStart: (request: unknown) => transport.sessionStart(request),
     sessionStop: (request: { sessionId: string }) => transport.sessionStop(request),
-    sessionRestart: (request: { sessionId: string }) => transport.sessionRestart(request),
+    sessionRestart: (request: SessionRestartRequest) => {
+      transport.restarts.push(request);
+      return transport.sessionRestart(request);
+    },
+    sessionCallRpc: (request: { method: string; args?: unknown[] }) => transport.rpc(request),
+    sessionEval: (request: { code: string }) => transport.evalCode(request),
+    sessionRpcExports: (request: { sessionId: string }) => transport.exports(request),
+    sessionExportLogs: (request: { sessionId: string; destination?: string }) =>
+      transport.exportLogs(request),
     diagnosticsClassify: (request: { message: string; source?: string }) =>
       transport.classify(request)
   }
@@ -150,6 +174,9 @@ beforeEach(() => {
   transport.sessionList = async () => [];
   transport.sessionLogs = async () => [];
   transport.classify = async () => null;
+  transport.restarts = [];
+  transport.exports = async () => [];
+  transport.sessionRestart = async (request) => info(`restarted-${request.sessionId}`);
 });
 
 describe("session log ordering", () => {
@@ -588,5 +615,163 @@ describe("reconnect", () => {
       ["s1"]
     );
     assert.notEqual(store.sessionError.value, null);
+  });
+});
+
+describe("structured line detail", () => {
+  it("keeps the event type, the base64 payload, and the script line", () => {
+    store.applySessionUpdated(updated("s1"));
+
+    store.appendSessionLog({
+      ...line("s1", 1, "TypeError: boom"),
+      level: "error",
+      eventType: "error",
+      dataBase64: "SGVsbG8=",
+      lineNumber: 42
+    });
+
+    const [stored] = store.sessionLogsFor("s1");
+
+    assert.equal(stored?.eventType, "error");
+    assert.equal(stored?.dataBase64, "SGVsbG8=");
+    assert.equal(stored?.lineNumber, 42);
+  });
+
+  it("omits the fields a plain line does not carry", () => {
+    store.applySessionUpdated(updated("s1"));
+    store.appendSessionLog(line("s1", 1));
+
+    const [stored] = store.sessionLogsFor("s1");
+
+    assert.equal("eventType" in (stored ?? {}), false);
+    assert.equal("dataBase64" in (stored ?? {}), false);
+    assert.equal("lineNumber" in (stored ?? {}), false);
+  });
+});
+
+describe("restart overrides", () => {
+  it("keeps the bare call unchanged", async () => {
+    store.applySessionUpdated(updated("s1"));
+
+    const restarted = await store.restartSession("s1");
+
+    assert.deepEqual(transport.restarts, [{ sessionId: "s1" }]);
+    assert.equal(restarted?.sessionId, "restarted-s1");
+    assert.equal(store.sessionActiveId.value, "restarted-s1");
+  });
+
+  it("forwards the current document, values, and flags", async () => {
+    store.applySessionUpdated(updated("s1"));
+
+    await store.restartSession("s1", {
+      scriptSource: "console.log(2);",
+      scriptName: "again.js",
+      values: { targetClass: "com.example.B" },
+      extraArgs: ["--runtime=v8"]
+    });
+
+    assert.deepEqual(transport.restarts, [
+      {
+        sessionId: "s1",
+        scriptSource: "console.log(2);",
+        scriptName: "again.js",
+        values: { targetClass: "com.example.B" },
+        extraArgs: ["--runtime=v8"]
+      }
+    ]);
+  });
+});
+
+describe("live script console", () => {
+  it("answers an rpc call with its value", async () => {
+    transport.rpc = async (request) => ({ echoed: request.method, args: request.args });
+
+    const outcome = await store.callSessionRpc("s1", "ping", [1, "two"]);
+
+    assert.deepEqual(outcome, {
+      ok: true,
+      value: { echoed: "ping", args: [1, "two"] }
+    });
+  });
+
+  it("reports a thrown export as a value, not as a session failure", async () => {
+    transport.rpc = async () => {
+      throw Object.assign(new Error("the export threw"), {
+        code: "internal",
+        detail: null,
+        recovery: null,
+        retryable: false
+      });
+    };
+
+    const outcome = await store.callSessionRpc("s1", "boom");
+
+    assert.equal(outcome.ok, false);
+    assert.match(outcome.ok === false ? outcome.error : "", /the export threw/);
+    assert.equal(store.sessionError.value, null);
+  });
+
+  it("evaluates code and reports a failure the same way", async () => {
+    transport.evalCode = async (request) => request.code.length;
+    assert.deepEqual(await store.evalSessionCode("s1", "1 + 1"), { ok: true, value: 5 });
+
+    transport.evalCode = async () => {
+      throw new Error("ReferenceError: nope is not defined");
+    };
+    const failed = await store.evalSessionCode("s1", "nope");
+
+    assert.equal(failed.ok, false);
+    assert.match(failed.ok === false ? failed.error : "", /nope is not defined/);
+  });
+
+  it("lists the exports, and records the error when the bridge cannot answer", async () => {
+    transport.exports = async () => ["ping", "version"];
+    assert.deepEqual(await store.fetchSessionRpcExports("s1"), ["ping", "version"]);
+
+    transport.exports = async () => {
+      throw new Error("this session runs on the CLI runner");
+    };
+    assert.deepEqual(await store.fetchSessionRpcExports("s1"), []);
+    assert.match(store.sessionError.value?.message ?? "", /CLI runner/);
+  });
+});
+
+describe("log export", () => {
+  it("reports the written file through the terminal's note sink", async () => {
+    const notes: string[] = [];
+    store.setSessionNoteSink((message) => notes.push(message));
+    transport.exportLogs = async () => ({ path: "D:/logs/s1.log", lines: 12, bytes: 345 });
+
+    const outcome = await store.exportSessionLogs("s1", " D:/logs/s1.log ");
+
+    assert.deepEqual(outcome, { path: "D:/logs/s1.log", lines: 12, bytes: 345 });
+    assert.match(notes.join("\n"), /12 line\(s\)/);
+    assert.match(notes.join("\n"), /345 B/);
+    assert.match(notes.join("\n"), /D:\/logs\/s1\.log/);
+    store.setSessionNoteSink(null);
+  });
+
+  it("lets the backend pick the file when no destination was typed", async () => {
+    const seen: { destination?: string }[] = [];
+    transport.exportLogs = async (request) => {
+      seen.push(request);
+      return { path: "<AppData>/logs/s1.log", lines: 1, bytes: 10 };
+    };
+
+    await store.exportSessionLogs("s1", "   ");
+
+    assert.deepEqual(seen, [{ sessionId: "s1" }]);
+  });
+
+  it("records a failed export and answers null", async () => {
+    const notes: string[] = [];
+    store.setSessionNoteSink((message) => notes.push(message));
+    transport.exportLogs = async () => {
+      throw new Error("the destination is not writable");
+    };
+
+    assert.equal(await store.exportSessionLogs("s1", "D:/logs/s1.log"), null);
+    assert.match(notes.join("\n"), /not writable/);
+    store.setSessionNoteSink(null);
   });
 });

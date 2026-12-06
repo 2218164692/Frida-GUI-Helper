@@ -47,6 +47,7 @@ import {
 } from "@codemirror/autocomplete";
 import { highlightSelectionMatches, openSearchPanel, search, searchKeymap } from "@codemirror/search";
 import { tags } from "@lezer/highlight";
+import type { ResolvedLocale } from "../../domain/i18n";
 import { formatScript, offeredCompletions, type FridaCompletion } from "../../domain/frida-completions";
 
 /** What the toolbar may ask of the single editor instance. */
@@ -57,6 +58,50 @@ export interface EditorHandle {
   formatDocument(): void;
   /** Puts the caret back in the document, after a toolbar action. */
   focus(): void;
+  /** Toggles the bookmark on the caret's line. */
+  toggleBookmark(): void;
+  /** Moves the caret to the next bookmark, wrapping at the end. */
+  nextBookmark(): void;
+  /** Moves the caret to the previous bookmark, wrapping at the start. */
+  prevBookmark(): void;
+  /** Reveals a 1-based line, centres it, and flashes it once. */
+  jumpToLine(line: number): void;
+  /** Scrolls the document to a 0..1 position, for the minimap. */
+  scrollToRatio(ratio: number): void;
+}
+
+/**
+ * The strings CodeMirror's search panel prints, in Simplified Chinese.
+ *
+ * Keys are the exact English phrases `@codemirror/search` looks up through
+ * `EditorState.phrases`; a key that does not match would silently fall back to
+ * English, so both spellings of the panel's close label are listed.
+ */
+const PHRASES_ZH: Record<string, string> = {
+  Find: "查找",
+  Replace: "替换",
+  next: "下一个",
+  previous: "上一个",
+  all: "全部",
+  "match case": "区分大小写",
+  "by word": "全词匹配",
+  regexp: "正则表达式",
+  replace: "替换",
+  "replace all": "全部替换",
+  "Go to line": "跳转到行",
+  go: "跳转",
+  Close: "关闭",
+  close: "关闭"
+};
+
+/**
+ * Localizes the panels CodeMirror owns (search, replace, go to line).
+ *
+ * Reconfigured through a compartment whenever the shell's locale changes, so a
+ * language switch repaints an open panel without rebuilding the view.
+ */
+export function createLocaleExtensions(locale: ResolvedLocale): Extension {
+  return EditorState.phrases.of(locale === "zh-CN" ? PHRASES_ZH : {});
 }
 
 const syntaxColors = HighlightStyle.define([
