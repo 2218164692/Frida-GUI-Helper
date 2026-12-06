@@ -36,6 +36,7 @@ fn a_profile_round_trips_and_reports_every_camel_case_field() {
         [
             "createdAt",
             "deviceSerial",
+            "extraArgs",
             "id",
             "lastRunAt",
             "mode",

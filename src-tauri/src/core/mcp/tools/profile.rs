@@ -24,7 +24,7 @@ use crate::core::storage::{Profile, ProfileSaveRequest};
 use crate::error::AppError;
 
 use super::super::{McpDeps, Shared};
-use super::{encode, flag, ok, optional_str, params_error, require_str, ToolFuture};
+use super::{encode, flag, ok, optional_str, params_error, require_str, string_list, ToolFuture};
 
 tool_entries! {
     "list_profiles" => (
@@ -69,6 +69,12 @@ tool_entries! {
                 "scriptId": {"type": "string", "description": "A saved local script or Script Hub template id."},
                 "variables": {"type": "object", "description": "String values for the script's parameters."},
                 "serverPath": {"type": "string"},
+                "extraArgs": {
+                    "type": "array",
+                    "items": {"type": "string"},
+                    "maxItems": 64,
+                    "description": "Extra Frida CLI flags the profile runs with, e.g. [\"--runtime=v8\"].",
+                },
             },
             "required": ["name", "deviceSerial", "target"],
             "additionalProperties": false,
@@ -153,6 +159,7 @@ fn save_profile<'a>(shared: &'a Shared, arguments: &'a Value) -> ToolFuture<'a> 
             script_id: optional_str(arguments, "scriptId").unwrap_or_default(),
             variables: variables(arguments)?,
             server_path: optional_str(arguments, "serverPath").unwrap_or_default(),
+            extra_args: string_list(arguments, "extraArgs")?,
         };
 
         validate_variables(deps, &request)?;

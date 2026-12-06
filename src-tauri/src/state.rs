@@ -821,6 +821,7 @@ mod tests {
             auto_preflight_before_inject: true,
             mcp: crate::core::storage::McpSettings::default(),
             connection: crate::core::storage::ConnectionSettings::default(),
+            logging: crate::core::storage::LoggingSettings::default(),
         };
         // Write the file the way a previous run would have left it.
         crate::core::storage::SettingsStore::open(platform.clone())

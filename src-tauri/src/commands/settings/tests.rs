@@ -17,6 +17,7 @@ fn settings_get_reports_the_documented_defaults() {
         [
             "autoPreflightBeforeInject",
             "connection",
+            "logging",
             "managedDir",
             "mcp",
             "mirrorBaseUrl",

@@ -70,6 +70,10 @@ ipc_commands![
     commands::session::session_restart,
     commands::session::session_list,
     commands::session::session_logs,
+    commands::session::session_call_rpc,
+    commands::session::session_eval,
+    commands::session::session_rpc_exports,
+    commands::session::session_export_logs,
     commands::preflight::preflight_run,
     commands::preflight::preflight_repair,
     commands::script::script_parse,
@@ -268,7 +272,7 @@ mod tests {
     }
 
     /// Every command in the §6.2 contract this milestone ships.
-    const EXPECTED_COMMANDS: [&str; 48] = [
+    const EXPECTED_COMMANDS: [&str; 52] = [
         "get_app_info",
         "app_open_url",
         "toolchain_snapshot",
@@ -286,6 +290,10 @@ mod tests {
         "session_restart",
         "session_list",
         "session_logs",
+        "session_call_rpc",
+        "session_eval",
+        "session_rpc_exports",
+        "session_export_logs",
         "preflight_run",
         "preflight_repair",
         "script_parse",

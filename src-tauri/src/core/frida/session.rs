@@ -22,10 +22,11 @@ use serde_json::Value;
 use tokio::sync::oneshot;
 use tokio::sync::watch;
 
+use super::logfile::LogWriter;
 use super::model::{duration_ms, timestamp_now, ExitReason};
 use super::stream::LogRing;
 use super::temp::TempScript;
-use super::{Limits, SessionId, SessionInfo, SessionState, StartRequest};
+use super::{Limits, SessionId, SessionInfo, SessionLogEntry, SessionState, StartRequest};
 
 /// How a session's child was started, which decides what it can answer.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
@@ -96,6 +97,8 @@ pub(super) struct Session {
     /// The materialised files: the hook script, and in bridge mode the runner and
     /// its configuration. Their drop is the last-resort cleanup.
     scripts: Vec<TempScript>,
+    /// The complete output file, when the request asked for one.
+    log_file: Mutex<Option<LogWriter>>,
     /// Broadcast of "the session is fully torn down".
     finished: watch::Sender<bool>,
 }
@@ -124,6 +127,7 @@ impl Session {
         runner: Runner,
         order: u64,
         limits: &Limits,
+        log_file: Option<LogWriter>,
     ) -> Self {
         let (finished, _) = watch::channel(false);
         let (ready, _) = watch::channel(ReadyState::Pending);
@@ -143,7 +147,41 @@ impl Session {
             order,
             started: Instant::now(),
             scripts,
+            log_file: Mutex::new(log_file),
             finished,
+        }
+    }
+
+    /// Appends one retained line to this session's log file, when it has one.
+    ///
+    /// Returns the failure that stopped the file, exactly once: the writer is
+    /// dropped on the first error, so a full disk cannot turn every following
+    /// line into the same warning. A failed write never fails the session — the
+    /// retained ring and the event stream are unaffected.
+    pub(super) fn append_log(&self, entry: &SessionLogEntry) -> Option<std::io::Error> {
+        let error = {
+            let mut slot = lock(&self.log_file);
+            slot.as_mut().and_then(|writer| writer.append(entry).err())
+        };
+
+        if error.is_some() {
+            let _ = lock(&self.log_file).take();
+        }
+
+        error
+    }
+
+    /// Pushes every buffered log byte to disk.
+    pub(super) fn flush_log(&self) {
+        if let Some(writer) = lock(&self.log_file).as_mut() {
+            writer.flush();
+        }
+    }
+
+    /// Closes the log file, which is what a finished session does.
+    pub(super) fn close_log_file(&self) {
+        if let Some(mut writer) = lock(&self.log_file).take() {
+            writer.flush();
         }
     }
 
@@ -433,6 +471,7 @@ mod tests {
             runner: Some("bridge".to_owned()),
             crash_evidence: None,
             log_count: 2,
+            log_file_path: None,
         }
     }
 

@@ -185,6 +185,19 @@ pub struct SessionLog {
     /// merge `session_logs` without duplicating or reordering a line.
     #[serde(skip_serializing_if = "Option::is_none")]
     pub sequence: Option<u64>,
+    /// What produced the line: `log`, `send`, `error`, `meta`, or `detached`.
+    ///
+    /// Absent for a plain CLI stdout/stderr line, which is the legacy shape. A
+    /// terminal that only wants script output can therefore drop the chrome
+    /// without a second event name.
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub event_type: Option<String>,
+    /// Binary data a `send()` carried, base64, already bounded by the runner.
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub data_base64: Option<String>,
+    /// The script line an uncaught exception came from, when Frida reported one.
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub line_number: Option<u32>,
 }
 
 impl SessionLog {
@@ -202,6 +215,9 @@ impl SessionLog {
             level,
             message: message.into(),
             sequence: None,
+            event_type: None,
+            data_base64: None,
+            line_number: None,
         }
     }
 
@@ -209,6 +225,27 @@ impl SessionLog {
     #[must_use]
     pub fn with_sequence(mut self, sequence: u64) -> Self {
         self.sequence = Some(sequence);
+        self
+    }
+
+    /// Names what produced the line: `log`, `send`, `error`, `meta`, `detached`.
+    #[must_use]
+    pub fn with_event_type(mut self, event_type: impl Into<String>) -> Self {
+        self.event_type = Some(event_type.into());
+        self
+    }
+
+    /// Carries the base64 binary a `send()` was given.
+    #[must_use]
+    pub fn with_data_base64(mut self, data_base64: impl Into<String>) -> Self {
+        self.data_base64 = Some(data_base64.into());
+        self
+    }
+
+    /// Names the script line an uncaught exception came from.
+    #[must_use]
+    pub fn with_line_number(mut self, line_number: u32) -> Self {
+        self.line_number = Some(line_number);
         self
     }
 }
@@ -706,6 +743,44 @@ mod tests {
         assert_eq!(event.body()["sessionId"], json!("s-1"));
         assert_eq!(event.body()["stream"], json!("stderr"));
         assert_eq!(event.body()["level"], json!("error"));
+    }
+
+    #[test]
+    fn session_log_carries_the_structured_fields_only_when_present() {
+        let plain = SessionLog::new("s-1", LogStream::Stdout, LogLevel::Info, "line").into_event();
+        for absent in ["eventType", "dataBase64", "lineNumber"] {
+            assert!(
+                !plain
+                    .body()
+                    .as_object()
+                    .is_some_and(|body| body.contains_key(absent)),
+                "a plain line must omit {absent}, not send null"
+            );
+        }
+
+        let structured = SessionLog::new("s-1", LogStream::Stdout, LogLevel::Info, "{\"k\":1}")
+            .with_event_type("send")
+            .with_data_base64("AAEC")
+            .with_line_number(12)
+            .into_event();
+
+        assert_eq!(structured.body()["eventType"], json!("send"));
+        assert_eq!(structured.body()["dataBase64"], json!("AAEC"));
+        assert_eq!(structured.body()["lineNumber"], json!(12));
+        assert_eq!(
+            body_keys(&structured),
+            [
+                "at",
+                "dataBase64",
+                "eventType",
+                "level",
+                "lineNumber",
+                "message",
+                "seq",
+                "sessionId",
+                "stream",
+            ]
+        );
     }
 
     #[test]

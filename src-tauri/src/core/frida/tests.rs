@@ -1493,6 +1493,28 @@ impl Harness {
             .collect()
     }
 
+    /// Waits up to five seconds for a value the pumps publish asynchronously.
+    ///
+    /// The bridge publishes `ready` and then keeps reading the frames behind it,
+    /// so a test that only waited for `wait_ready` can observe the ready frame
+    /// before the frames after it. That is a race in the *test*, not in the
+    /// engine: a terminal merges events and history, so "not yet" is not lost.
+    async fn eventually<T>(&self, mut probe: impl FnMut() -> Option<T>) -> T {
+        let deadline = Instant::now() + Duration::from_secs(5);
+
+        loop {
+            if let Some(value) = probe() {
+                return value;
+            }
+
+            assert!(
+                Instant::now() < deadline,
+                "the pumps never produced the expected value"
+            );
+            tokio::time::sleep(Duration::from_millis(10)).await;
+        }
+    }
+
     /// The `app:log` payloads this session mirrored.
     fn mirrored(&self, id: &SessionId) -> Vec<Value> {
         let source = format!("frida:{}", id.as_str());
@@ -1623,7 +1645,12 @@ async fn the_bridge_reports_ready_with_the_target_pid_and_structured_events() {
         Some(json!({"pid": 4242, "exports": ["ping", "echo_name"]}))
     );
 
-    let send_entries = harness.entries_of(&started.session_id, "send");
+    let send_entries = harness
+        .eventually(|| {
+            let entries = harness.entries_of(&started.session_id, "send");
+            (!entries.is_empty()).then_some(entries)
+        })
+        .await;
     assert_eq!(send_entries.len(), 1);
     assert_eq!(
         send_entries[0].payload,
@@ -1633,12 +1660,22 @@ async fn the_bridge_reports_ready_with_the_target_pid_and_structured_events() {
     assert_eq!(send_entries[0].data_base64.as_deref(), Some("AAEC"));
     assert!(!send_entries[0].meta);
 
-    let errors = harness.entries_of(&started.session_id, "log");
+    let errors = harness
+        .eventually(|| {
+            let entries = harness.entries_of(&started.session_id, "log");
+            (!entries.is_empty()).then_some(entries)
+        })
+        .await;
     assert_eq!(errors.len(), 1);
     assert_eq!(errors[0].level, crate::events::LogLevel::Error);
     assert_eq!(errors[0].message, "脚本抛出异常");
 
-    let mirrored = harness.mirrored(&started.session_id);
+    let mirrored = harness
+        .eventually(|| {
+            let mirrored = harness.mirrored(&started.session_id);
+            (!mirrored.is_empty()).then_some(mirrored)
+        })
+        .await;
     assert_eq!(
         mirrored.len(),
         1,
@@ -2303,4 +2340,312 @@ async fn a_runtime_flag_is_written_into_the_bridge_config() {
         .stop(&started.session_id)
         .await
         .expect("the session stops");
+}
+
+/// A runner that emits one structured frame of each shape and then waits for its
+/// stdin to close, so a test can observe the frames without racing the exit.
+#[cfg(windows)]
+const BRIDGE_STRUCTURED: &str = r#"@echo off
+if "%~1"=="-c" exit /b 0
+echo __FG_EVENT__:{"type":"ready","pid":4242,"exports":["ping"]}
+echo __FG_EVENT__:{"type":"send","payload":{"k":1},"dataBase64":"AAEC","dataBytes":3,"dataTruncated":false}
+echo __FG_EVENT__:{"type":"error","description":"boom","fileName":"hook.js","lineNumber":12}
+:wait
+set "line="
+set /p line=
+if defined line goto wait
+exit /b 0
+"#;
+
+#[cfg(unix)]
+const BRIDGE_STRUCTURED: &str = r#"#!/bin/sh
+if [ "$1" = "-c" ]; then exit 0; fi
+emit() { printf '%s\n' "$1"; }
+emit '__FG_EVENT__:{"type":"ready","pid":4242,"exports":["ping"]}'
+emit '__FG_EVENT__:{"type":"send","payload":{"k":1},"dataBase64":"AAEC","dataBytes":3,"dataTruncated":false}'
+emit '__FG_EVENT__:{"type":"error","description":"boom","fileName":"hook.js","lineNumber":12}'
+while IFS= read -r line; do :; done
+exit 0
+"#;
+
+/// A directory the engine may write a log file into.
+fn log_dir(harness: &Harness) -> PathBuf {
+    harness.platform.dirs().config.join("typed-logs")
+}
+
+#[tokio::test]
+async fn a_log_file_keeps_every_line_the_ring_is_too_small_to_retain() {
+    let harness = Harness::with_limits(Limits {
+        max_log_entries: 2,
+        ..Limits::default()
+    });
+    let dir = log_dir(&harness);
+    let mut request = Harness::request("many");
+    // A directory, not a file name: the engine owns the name that carries the id.
+    request.log_file = Some(dir.clone());
+    request.max_log_file_bytes = 4 * 1024 * 1024;
+
+    let started = harness.start_with(request).await;
+    let path = PathBuf::from(
+        started
+            .log_file_path
+            .clone()
+            .expect("the DTO names the file it writes"),
+    );
+    assert_eq!(path.parent(), Some(dir.as_path()));
+    assert!(path
+        .file_name()
+        .is_some_and(|name| name.to_string_lossy().ends_with(".log")));
+
+    let finished = harness
+        .frida
+        .stop(&started.session_id)
+        .await
+        .expect("the session stops");
+
+    let text = std::fs::read_to_string(&path).expect("the log file exists");
+    assert_eq!(
+        text.lines()
+            .filter(|line| line.starts_with("[") && line.contains("] [info] [stdout] line-"))
+            .count(),
+        5,
+        "all five lines are on disk: {text}"
+    );
+    assert!(
+        harness
+            .frida
+            .logs(&started.session_id, None)
+            .expect("history")
+            .len()
+            <= 2,
+        "the ring stays bounded, which is why the file exists"
+    );
+    assert_eq!(
+        finished.state,
+        SessionState::Exited,
+        "a log file never changes the session's verdict"
+    );
+
+    // The complete file is what an export copies, not the bounded ring.
+    let destination = harness.platform.dirs().config.join("exported.log");
+    let outcome = harness
+        .frida
+        .export_logs(&started.session_id, &destination)
+        .expect("the export succeeds");
+    assert_eq!(outcome.path, destination.to_string_lossy());
+    assert_eq!(outcome.lines, text.lines().count());
+    assert_eq!(outcome.bytes, text.len() as u64);
+    assert_eq!(
+        std::fs::read_to_string(&destination).expect("the export is readable"),
+        text
+    );
+}
+
+#[tokio::test]
+async fn a_log_file_cap_writes_one_footer_and_never_fails_the_session() {
+    let harness = Harness::new();
+    let dir = log_dir(&harness);
+    let mut request = Harness::request(COMPLETED);
+    request.log_file = Some(dir);
+    // One byte: the very first line cannot fit, so the footer is the whole file.
+    request.max_log_file_bytes = 1;
+
+    let started = harness.start_with(request).await;
+    let path = PathBuf::from(started.log_file_path.clone().expect("a log file"));
+
+    let finished = harness
+        .frida
+        .stop(&started.session_id)
+        .await
+        .expect("a capped log file must not fail the session");
+
+    let text = std::fs::read_to_string(&path).expect("the log file exists");
+    assert!(text.ends_with("[log file cap reached]\n"), "{text}");
+    assert_eq!(
+        text.matches("[log file cap reached]").count(),
+        1,
+        "the footer is written exactly once"
+    );
+    assert_ne!(
+        finished.state,
+        SessionState::Failed,
+        "a full log file is a degraded feature, not a failed session"
+    );
+    let log_file_warnings: Vec<Value> = harness
+        .sink()
+        .events()
+        .into_iter()
+        .filter(|event| event.name() == EventName::AppLog)
+        .map(|event| event.into_body())
+        .filter(|body| {
+            body["message"]
+                .as_str()
+                .is_some_and(|message| message.contains("log file"))
+        })
+        .collect();
+    assert!(
+        log_file_warnings.is_empty(),
+        "a capped file is expected, not a warning: {log_file_warnings:?}"
+    );
+}
+
+#[tokio::test]
+async fn exporting_a_session_with_no_log_file_writes_the_retained_ring() {
+    let harness = Harness::new();
+    let started = harness.start("many").await;
+    harness
+        .frida
+        .stop(&started.session_id)
+        .await
+        .expect("the session stops");
+
+    let destination = harness.platform.dirs().config.join("ring-export.log");
+    let outcome = harness
+        .frida
+        .export_logs(&started.session_id, &destination)
+        .expect("the ring exports");
+
+    let retained = harness
+        .frida
+        .logs(&started.session_id, None)
+        .expect("history");
+    assert_eq!(outcome.lines, retained.len());
+    let text = std::fs::read_to_string(&destination).expect("the export is readable");
+    assert_eq!(text.lines().count(), retained.len());
+    assert!(text.contains("] [info] [stdout] line-1"), "{text}");
+    assert_eq!(outcome.bytes, text.len() as u64);
+
+    // Exporting onto the file that is already the source reports its stats
+    // instead of copying it over itself.
+    let again = harness
+        .frida
+        .export_logs(&started.session_id, &destination)
+        .expect("a self-export succeeds");
+    assert_eq!(again.lines, outcome.lines);
+    assert_eq!(again.bytes, outcome.bytes);
+}
+
+#[tokio::test]
+async fn an_export_refuses_a_blank_destination_and_an_unknown_session() {
+    let harness = Harness::new();
+    let started = harness.start(COMPLETED).await;
+
+    let error = harness
+        .frida
+        .export_logs(&started.session_id, PathBuf::new().as_path())
+        .expect_err("a blank destination names nothing");
+    assert_eq!(error.code, ErrorCode::ParamsInvalid);
+
+    let error = harness
+        .frida
+        .export_logs(
+            &SessionId::from("s-missing"),
+            &harness.platform.dirs().config,
+        )
+        .expect_err("an unknown session has nothing to export");
+    assert_eq!(error.code, ErrorCode::SessionNotFound);
+
+    harness
+        .frida
+        .stop(&started.session_id)
+        .await
+        .expect("the session stops");
+}
+
+#[tokio::test]
+async fn a_structured_frame_carries_its_payload_base64_and_line_onto_the_event() {
+    let harness = Harness::bridge_with(BRIDGE_STRUCTURED);
+    let started = harness.start_with(Harness::package_request("block")).await;
+    harness
+        .frida
+        .wait_ready(&started.session_id, Duration::from_secs(20))
+        .await
+        .expect("the stub runner attaches");
+
+    let events = harness
+        .eventually(|| {
+            let events = harness.log_events(&started.session_id);
+            events
+                .iter()
+                .any(|body| body["eventType"] == json!("error"))
+                .then_some(events)
+        })
+        .await;
+    let send = events
+        .iter()
+        .find(|body| body["eventType"] == json!("send"))
+        .unwrap_or_else(|| panic!("no send event in {events:?}"));
+    assert_eq!(send["dataBase64"], json!("AAEC"));
+    assert_eq!(send["stream"], json!("stdout"));
+    assert!(send["message"]
+        .as_str()
+        .is_some_and(|message| message.contains("\"k\":1")));
+
+    let error = events
+        .iter()
+        .find(|body| body["eventType"] == json!("error"))
+        .unwrap_or_else(|| panic!("no error event in {events:?}"));
+    assert_eq!(error["lineNumber"], json!(12));
+    assert!(error["message"]
+        .as_str()
+        .is_some_and(|message| message.contains("(hook.js:12)")));
+
+    let retained = harness
+        .eventually(|| {
+            let entries = harness.entries_of(&started.session_id, "error");
+            (!entries.is_empty()).then_some(entries)
+        })
+        .await;
+    assert_eq!(retained.len(), 1);
+    assert_eq!(
+        retained[0].line_number,
+        Some(12),
+        "the retained entry carries the line too, so history matches the event"
+    );
+
+    harness
+        .frida
+        .stop(&started.session_id)
+        .await
+        .expect("the session stops");
+}
+
+#[tokio::test]
+async fn an_export_with_no_destination_is_named_from_the_target_and_the_id() {
+    let harness = Harness::new();
+    let started = harness.start(COMPLETED).await;
+    harness
+        .frida
+        .stop(&started.session_id)
+        .await
+        .expect("the session stops");
+
+    let dir = harness.platform.dirs().config.join("default-export");
+    let outcome = harness
+        .frida
+        .export_logs_or_default(&started.session_id, None, &dir)
+        .expect("a default destination is generated");
+
+    let path = PathBuf::from(&outcome.path);
+    assert_eq!(path.parent(), Some(dir.as_path()));
+    let name = path
+        .file_name()
+        .expect("the file has a name")
+        .to_string_lossy()
+        .into_owned();
+    assert!(
+        name.starts_with("4242_"),
+        "the target names the file: {name}"
+    );
+    assert!(
+        name.ends_with(&format!("_{}.log", started.session_id.as_str())),
+        "the session id makes two runs distinguishable: {name}"
+    );
+    assert!(path.is_file());
+
+    let error = harness
+        .frida
+        .export_logs_or_default(&SessionId::from("s-missing"), None, &dir)
+        .expect_err("an unknown session cannot be named");
+    assert_eq!(error.code, ErrorCode::SessionNotFound);
 }

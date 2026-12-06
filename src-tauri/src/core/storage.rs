@@ -66,6 +66,19 @@ pub const MAX_TAGS: usize = 12;
 /// Maximum length of a profile name, in characters.
 const MAX_PROFILE_NAME_CHARS: usize = 200;
 
+/// Maximum number of extra Frida CLI flags one profile may carry.
+pub const MAX_PROFILE_EXTRA_ARGS: usize = 64;
+
+/// Maximum length of one extra Frida CLI flag, in characters.
+pub const MAX_EXTRA_ARG_CHARS: usize = 512;
+
+/// Cap on one session log file, in megabytes, until the user changes it.
+pub const DEFAULT_MAX_LOG_FILE_MB: u16 = 50;
+
+/// Bounds a stored `logging.maxFileMb` is clamped to.
+const MIN_MAX_LOG_FILE_MB: u16 = 1;
+const MAX_MAX_LOG_FILE_MB: u16 = 500;
+
 /// Maximum length of a script variable name, in characters.
 const MAX_VARIABLE_NAME_CHARS: usize = 100;
 
@@ -506,6 +519,13 @@ pub struct Profile {
     /// Last successful run, RFC 3339 in UTC; empty until the profile is used.
     #[serde(default)]
     pub last_run_at: String,
+    /// Extra Frida CLI flags the profile runs with.
+    ///
+    /// Bounded by [`MAX_PROFILE_EXTRA_ARGS`] and [`MAX_EXTRA_ARG_CHARS`] because
+    /// this is the one free-form list a profile persists: everything else it
+    /// carries is validated against a closed set.
+    #[serde(default, deserialize_with = "null_as_default")]
+    pub extra_args: Vec<String>,
 }
 
 /// The editable half of a [`Profile`].
@@ -538,6 +558,9 @@ pub struct ProfileSaveRequest {
     pub variables: BTreeMap<String, String>,
     #[serde(default)]
     pub server_path: String,
+    /// Extra Frida CLI flags, trimmed and bounded by [`normalize_extra_args`].
+    #[serde(default, deserialize_with = "null_as_default")]
+    pub extra_args: Vec<String>,
 }
 
 /// The on-disk shape of `profiles.json`.
@@ -661,6 +684,7 @@ impl ProfileStore {
             created_at: now.clone(),
             updated_at: now,
             last_run_at: String::new(),
+            extra_args: request.extra_args,
         };
         if saved.id.is_empty() {
             saved.id = new_id();
@@ -822,6 +846,7 @@ fn normalize_profile_request(
     request.script_name = request.script_name.trim().to_owned();
     request.script_id = request.script_id.trim().to_owned();
     request.server_path = request.server_path.trim().to_owned();
+    request.extra_args = normalize_extra_args(request.extra_args);
 
     if request.mode.is_empty() {
         request.mode = "attach".to_owned();
@@ -903,6 +928,25 @@ fn normalize_profile_request(
     request.variables = variables;
 
     Ok(request)
+}
+
+/// Trims the extra CLI flags, drops the blank ones, and bounds the list.
+///
+/// The bound is applied rather than refused: this list is a convenience a user
+/// typed, and a profile that cannot be saved loses more than an over-long flag
+/// gains. No real Frida flag approaches [`MAX_EXTRA_ARG_CHARS`].
+fn normalize_extra_args(args: Vec<String>) -> Vec<String> {
+    args.into_iter()
+        .map(|argument| argument.trim().to_owned())
+        .filter(|argument| !argument.is_empty())
+        .take(MAX_PROFILE_EXTRA_ARGS)
+        .map(|argument| {
+            argument
+                .chars()
+                .take(MAX_EXTRA_ARG_CHARS)
+                .collect::<String>()
+        })
+        .collect()
 }
 
 /// Theme the workbench renders with; dark is the default.
@@ -1233,6 +1277,90 @@ fn sanitize_setting_value(value: &str) -> String {
         .to_owned()
 }
 
+/// Whether a session's output is also written to a file on this host.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Default, Serialize)]
+#[serde(rename_all = "snake_case")]
+pub enum LogSaveMode {
+    /// Nothing is written; the retained ring and the terminal tab are all there is.
+    #[default]
+    Off,
+    /// One file per session under `<config>/logs`, which the app owns.
+    AppDir,
+    /// One file per session under the user's own directory.
+    CustomDir,
+}
+
+impl LogSaveMode {
+    /// The string this mode carries on disk.
+    #[must_use]
+    pub const fn as_str(self) -> &'static str {
+        match self {
+            Self::Off => "off",
+            Self::AppDir => "app_dir",
+            Self::CustomDir => "custom_dir",
+        }
+    }
+
+    /// Reads a stored mode, ignoring anything this build does not know.
+    fn parse(raw: &str) -> Option<Self> {
+        match raw {
+            "off" => Some(Self::Off),
+            "app_dir" => Some(Self::AppDir),
+            "custom_dir" => Some(Self::CustomDir),
+            _ => None,
+        }
+    }
+}
+
+impl<'de> Deserialize<'de> for LogSaveMode {
+    fn deserialize<D: Deserializer<'de>>(deserializer: D) -> Result<Self, D::Error> {
+        let raw = String::deserialize(deserializer)?;
+        Ok(Self::parse(&raw).unwrap_or_default())
+    }
+}
+
+/// Where a session's output is also written, and how large that file may grow.
+///
+/// The mode and the directory are separate on purpose: switching to `AppDir`
+/// must not forget the custom directory the user already picked, so a toggle is
+/// a one-field change rather than a destructive one.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(rename_all = "camelCase", default)]
+pub struct LoggingSettings {
+    /// Whether output is written to disk at all.
+    pub mode: LogSaveMode,
+    /// Directory `CustomDir` writes into; empty falls back to the app directory.
+    pub custom_dir: String,
+    /// Cap on one session's log file, in megabytes.
+    pub max_file_mb: u16,
+}
+
+impl Default for LoggingSettings {
+    fn default() -> Self {
+        Self {
+            mode: LogSaveMode::Off,
+            custom_dir: String::new(),
+            max_file_mb: DEFAULT_MAX_LOG_FILE_MB,
+        }
+    }
+}
+
+impl LoggingSettings {
+    /// Trims the directory and clamps the cap to a size a disk can hold.
+    fn normalize(&mut self) {
+        self.custom_dir = sanitize_setting_value(&self.custom_dir);
+        self.max_file_mb = self
+            .max_file_mb
+            .clamp(MIN_MAX_LOG_FILE_MB, MAX_MAX_LOG_FILE_MB);
+    }
+
+    /// The cap in bytes, as the session engine measures it.
+    #[must_use]
+    pub fn max_file_bytes(&self) -> u64 {
+        u64::from(self.max_file_mb) * 1024 * 1024
+    }
+}
+
 /// Application preferences, persisted in `settings.json`.
 ///
 /// Every field is optional on read: a partial file (an older build, or a
@@ -1265,6 +1393,9 @@ pub struct Settings {
     /// Where sessions connect: a USB serial, or a remote host and its token.
     #[serde(default)]
     pub connection: ConnectionSettings,
+    /// Where session output is also written to disk.
+    #[serde(default)]
+    pub logging: LoggingSettings,
 }
 
 impl Default for Settings {
@@ -1279,6 +1410,7 @@ impl Default for Settings {
             auto_preflight_before_inject: false,
             mcp: McpSettings::default(),
             connection: ConnectionSettings::default(),
+            logging: LoggingSettings::default(),
         }
     }
 }
@@ -1297,6 +1429,7 @@ impl Settings {
         self.terminal_height = clamp_terminal_height(i64::from(self.terminal_height));
         self.mcp.normalize();
         self.connection.normalize();
+        self.logging.normalize();
     }
 }
 
@@ -2331,6 +2464,72 @@ mod tests {
     }
 
     #[test]
+    fn a_profile_extra_args_list_round_trips_trimmed_and_bounded() {
+        let (platform, _) = storage_root();
+        let store = ProfileStore::open(Arc::clone(&platform)).expect("opens");
+        let mut over_long = "--codeshare=".to_owned();
+        over_long.push_str(&"x".repeat(MAX_EXTRA_ARG_CHARS + 40));
+        let mut extra = vec!["  --runtime=v8 ".to_owned(), "   ".to_owned(), over_long];
+        extra.extend((0..MAX_PROFILE_EXTRA_ARGS + 5).map(|index| format!("--flag-{index}")));
+
+        let saved = store
+            .save(ProfileSaveRequest {
+                extra_args: extra,
+                ..request("With flags")
+            })
+            .expect("saves");
+
+        assert_eq!(saved.extra_args[0], "--runtime=v8");
+        assert_eq!(
+            saved.extra_args[1].chars().count(),
+            MAX_EXTRA_ARG_CHARS,
+            "one over-long flag is bounded rather than carried whole"
+        );
+        assert_eq!(
+            saved.extra_args.len(),
+            MAX_PROFILE_EXTRA_ARGS,
+            "the list is bounded, never refused"
+        );
+        assert!(saved
+            .extra_args
+            .iter()
+            .all(|argument| !argument.trim().is_empty()));
+
+        let reopened = ProfileStore::open(platform).expect("reopens");
+        assert_eq!(reopened.list()[0], saved, "the file carries the flags");
+    }
+
+    #[test]
+    fn a_profiles_file_written_before_extra_args_existed_still_loads() {
+        let (platform, config) = storage_root();
+        fs::write(
+            config.join(PROFILES_FILE),
+            json!({
+                "version": SCHEMA_VERSION,
+                "lastProfileID": "",
+                "profiles": [{
+                    "id": "p-1",
+                    "name": "Older profile",
+                    "target": "com.example.app",
+                    "mode": "attach",
+                    "targetKind": "name",
+                }],
+            })
+            .to_string(),
+        )
+        .expect("the older file is written");
+
+        let store = ProfileStore::open(platform).expect("an older file is not corrupt");
+        let profiles = store.list();
+
+        assert_eq!(profiles.len(), 1);
+        assert!(
+            profiles[0].extra_args.is_empty(),
+            "an absent list defaults to no flags"
+        );
+    }
+
+    #[test]
     fn profile_defaults_cover_name_mode_and_spawn_targets() {
         let (platform, _) = storage_root();
         let store = ProfileStore::open(platform).expect("opens");
@@ -3052,6 +3251,123 @@ mod tests {
         let store = SettingsStore::open(platform).expect("opens");
 
         assert_eq!(store.get().theme, Theme::Dark);
+    }
+
+    #[test]
+    fn logging_is_off_by_default_and_wire_camel_case() {
+        let logging = LoggingSettings::default();
+
+        assert_eq!(logging.mode, LogSaveMode::Off);
+        assert!(logging.custom_dir.is_empty());
+        assert_eq!(logging.max_file_mb, DEFAULT_MAX_LOG_FILE_MB);
+        assert_eq!(logging.max_file_bytes(), 50 * 1024 * 1024);
+
+        let encoded = serde_json::to_value(&logging).expect("the block serialises");
+        assert_eq!(
+            encoded,
+            json!({"mode": "off", "customDir": "", "maxFileMb": 50})
+        );
+    }
+
+    #[test]
+    fn a_logging_block_round_trips_and_is_normalized() {
+        let (platform, _) = storage_root();
+        let platform_for_reopen = Arc::clone(&platform);
+        let store = SettingsStore::open(platform).expect("opens");
+        let settings = Settings {
+            logging: LoggingSettings {
+                mode: LogSaveMode::CustomDir,
+                custom_dir: "  D:/frida/logs\u{0}\n  ".to_owned(),
+                max_file_mb: 9_000,
+            },
+            ..Settings::default()
+        };
+
+        let stored = store.save(&settings).expect("saves");
+
+        assert_eq!(stored.logging.mode, LogSaveMode::CustomDir);
+        assert_eq!(stored.logging.custom_dir, "D:/frida/logs");
+        assert_eq!(
+            stored.logging.max_file_mb, MAX_MAX_LOG_FILE_MB,
+            "an impossible cap is clamped, never stored"
+        );
+        assert_eq!(stored.logging.max_file_bytes(), 500 * 1024 * 1024);
+        assert_eq!(
+            SettingsStore::open(platform_for_reopen)
+                .expect("reopens")
+                .get(),
+            stored
+        );
+
+        let low = store
+            .save(&Settings {
+                logging: LoggingSettings {
+                    max_file_mb: 0,
+                    ..LoggingSettings::default()
+                },
+                ..Settings::default()
+            })
+            .expect("saves");
+        assert_eq!(low.logging.max_file_mb, MIN_MAX_LOG_FILE_MB);
+    }
+
+    #[test]
+    fn a_settings_file_written_before_logging_existed_still_loads() {
+        let (platform, config) = storage_root();
+        fs::write(
+            config.join(SETTINGS_FILE),
+            json!({
+                "theme": "light",
+                "mcp": {"enabled": false, "port": 27045, "requireAuth": true, "authToken": ""},
+                "connection": {"mode": "remote", "remoteHost": "127.0.0.1:7891"},
+            })
+            .to_string(),
+        )
+        .expect("the file is written");
+
+        let store = SettingsStore::open(platform).expect("an older file is not corrupt");
+
+        assert_eq!(store.get().theme, Theme::Light);
+        assert_eq!(
+            store.get().logging,
+            LoggingSettings::default(),
+            "an absent block keeps the defaults rather than failing the read"
+        );
+    }
+
+    #[test]
+    fn an_unknown_log_mode_falls_back_to_off_instead_of_failing() {
+        let (platform, config) = storage_root();
+        fs::write(
+            config.join(SETTINGS_FILE),
+            json!({"logging": {"mode": "to-the-cloud"}}).to_string(),
+        )
+        .expect("the file is written");
+
+        let store = SettingsStore::open(platform).expect("opens");
+
+        assert_eq!(store.get().logging.mode, LogSaveMode::Off);
+        assert_eq!(
+            store.get().logging.max_file_mb,
+            DEFAULT_MAX_LOG_FILE_MB,
+            "a partial block keeps the defaults it omits"
+        );
+    }
+
+    #[test]
+    fn every_log_save_mode_uses_its_documented_string() {
+        for (mode, raw) in [
+            (LogSaveMode::Off, "off"),
+            (LogSaveMode::AppDir, "app_dir"),
+            (LogSaveMode::CustomDir, "custom_dir"),
+        ] {
+            assert_eq!(mode.as_str(), raw);
+            assert_eq!(serde_json::to_value(mode).expect("encodes"), json!(raw));
+            assert_eq!(
+                serde_json::from_value::<LogSaveMode>(json!(raw)).expect("decodes"),
+                mode
+            );
+        }
     }
 
     // ---- local script store ----------------------------------------------

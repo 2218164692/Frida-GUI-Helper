@@ -130,6 +130,8 @@ pub(crate) struct LineDetail {
     pub data_base64: Option<String>,
     /// Whether the line is runner chrome rather than script output.
     pub meta: bool,
+    /// The script line an uncaught exception came from, when Frida reported one.
+    pub line_number: Option<u32>,
 }
 
 impl LineDetail {
@@ -191,6 +193,7 @@ impl LogRing {
             payload: detail.payload,
             data_base64: detail.data_base64,
             meta: detail.meta,
+            line_number: detail.line_number,
         };
 
         self.bytes += entry.message.len();

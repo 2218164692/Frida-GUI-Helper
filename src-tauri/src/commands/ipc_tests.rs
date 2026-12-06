@@ -421,3 +421,97 @@ fn update_install_downloads_and_verifies_the_installer_over_the_wire() {
         installer
     );
 }
+
+#[test]
+fn the_four_session_call_commands_are_registered_and_share_the_request_key() {
+    let harness = Harness::new();
+    let ipc = harness.dispatch();
+
+    for (command, payload) in [
+        (
+            "session_call_rpc",
+            json!({"sessionId": "s-missing", "method": "ping", "args": [1], "timeoutMs": 2000}),
+        ),
+        (
+            "session_eval",
+            json!({"sessionId": "s-missing", "code": "1 + 1", "timeoutMs": 2000}),
+        ),
+        (
+            "session_rpc_exports",
+            json!({"sessionId": "s-missing", "timeoutMs": 2000}),
+        ),
+        (
+            "session_export_logs",
+            json!({"sessionId": "s-missing", "destination": "C:/logs/out.log"}),
+        ),
+    ] {
+        let error = ipc.invoke_error(command, payload);
+
+        assert_eq!(
+            field(&error, "code"),
+            &json!(ErrorCode::SessionNotFound.as_str()),
+            "{command} decoded its request and reached the engine"
+        );
+        assert_eq!(
+            wire_keys(&error),
+            ["code", "detail", "message", "recovery", "retryable"],
+            "{command} reports the documented failure envelope"
+        );
+    }
+}
+
+#[test]
+fn session_restart_accepts_a_bare_id_and_the_optional_overrides() {
+    let harness = Harness::new();
+    let ipc = harness.dispatch();
+
+    // Both shapes must decode; the unknown id is what fails, not the payload.
+    for payload in [
+        json!({"sessionId": "s-missing"}),
+        json!({
+            "sessionId": "s-missing",
+            "scriptSource": "console.log(1);",
+            "scriptName": "renamed",
+            "values": {"pkg": "com.example.app"},
+            "extraArgs": ["--runtime=v8"],
+        }),
+    ] {
+        let error = ipc.invoke_error("session_restart", payload);
+
+        assert_eq!(
+            field(&error, "code"),
+            &json!(ErrorCode::SessionNotFound.as_str())
+        );
+    }
+}
+
+#[test]
+fn settings_carry_the_logging_block_over_the_wire() {
+    let harness = Harness::new();
+    let ipc = harness.dispatch();
+
+    let saved: Settings = ipc.invoke(
+        "settings_save",
+        json!({
+            "logging": {"mode": "custom_dir", "customDir": "D:/frida/logs", "maxFileMb": 20},
+        }),
+    );
+
+    assert_eq!(
+        saved.logging,
+        crate::core::storage::LoggingSettings {
+            mode: crate::core::storage::LogSaveMode::CustomDir,
+            custom_dir: "D:/frida/logs".to_owned(),
+            max_file_mb: 20,
+        }
+    );
+
+    let round_trip: Settings = ipc.invoke("settings_get", json!({}));
+    assert_eq!(
+        field(
+            &serde_json::to_value(&round_trip).expect("serialises"),
+            "logging"
+        ),
+        &json!({"mode": "custom_dir", "customDir": "D:/frida/logs", "maxFileMb": 20})
+    );
+}

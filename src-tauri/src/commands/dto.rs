@@ -14,6 +14,7 @@
 use std::path::PathBuf;
 
 use serde::{Deserialize, Serialize};
+use serde_json::Value;
 
 use crate::core::adb::DevicePlatform;
 use crate::core::diagnostics::DeviceReport;
@@ -250,11 +251,15 @@ impl SessionStartRequest {
             script_id: non_empty(self.script_id),
             extra_args: self.extra_args,
             env: self.env,
+            // The command attaches both when the saved logging mode asks for a
+            // file; the engine resolves the file name it belongs to from here.
+            log_file: None,
+            max_log_file_bytes: crate::core::frida::DEFAULT_MAX_LOG_FILE_BYTES,
         })
     }
 }
 
-/// `session_stop`, `session_restart`: one session by id.
+/// `session_stop`: one session by id.
 #[derive(Debug, Clone, Deserialize)]
 #[serde(rename_all = "camelCase")]
 pub struct SessionIdRequest {
@@ -271,6 +276,80 @@ pub struct SessionLogsRequest {
     /// Return only lines with a greater per-session sequence.
     #[serde(default)]
     pub after_seq: Option<u64>,
+}
+
+/// `session_restart`: re-run one session, optionally with changed inputs.
+///
+/// Every override is optional, so `{ sessionId }` still means exactly what it
+/// always meant: re-run the original request verbatim.
+#[derive(Debug, Clone, Deserialize)]
+#[serde(rename_all = "camelCase")]
+pub struct SessionRestartRequest {
+    /// Stable session identity.
+    pub session_id: String,
+    /// Replacement script source; its `@frida-gui` block is re-read from it.
+    #[serde(default)]
+    pub script_source: Option<String>,
+    /// Replacement script name for the tab.
+    #[serde(default)]
+    pub script_name: Option<String>,
+    /// Replacement parameter values; `null` keeps the original ones.
+    #[serde(default)]
+    pub values: Option<ParamValues>,
+    /// Replacement extra Frida CLI flags.
+    #[serde(default)]
+    pub extra_args: Option<Vec<String>>,
+}
+
+/// `session_call_rpc`: one `rpc.exports` method and its arguments.
+#[derive(Debug, Clone, Deserialize)]
+#[serde(rename_all = "camelCase")]
+pub struct SessionCallRpcRequest {
+    /// Stable session identity.
+    pub session_id: String,
+    /// Export name, exactly as the script declares it.
+    pub method: String,
+    /// Positional arguments the export receives.
+    #[serde(default)]
+    pub args: Vec<Value>,
+    /// How long to wait for the answer, clamped to `500..=60000`.
+    #[serde(default)]
+    pub timeout_ms: Option<u64>,
+}
+
+/// `session_eval`: JavaScript evaluated in the live script's own realm.
+#[derive(Debug, Clone, Deserialize)]
+#[serde(rename_all = "camelCase")]
+pub struct SessionEvalRequest {
+    /// Stable session identity.
+    pub session_id: String,
+    /// The expression or statements to evaluate.
+    pub code: String,
+    /// How long to wait for the answer, clamped to `500..=60000`.
+    #[serde(default)]
+    pub timeout_ms: Option<u64>,
+}
+
+/// `session_rpc_exports`: list the exports the live script declares.
+#[derive(Debug, Clone, Deserialize)]
+#[serde(rename_all = "camelCase")]
+pub struct SessionRpcExportsRequest {
+    /// Stable session identity.
+    pub session_id: String,
+    /// How long to wait for the answer, clamped to `500..=30000`.
+    #[serde(default)]
+    pub timeout_ms: Option<u64>,
+}
+
+/// `session_export_logs`: where one session's complete output is written.
+#[derive(Debug, Clone, Deserialize)]
+#[serde(rename_all = "camelCase")]
+pub struct SessionExportLogsRequest {
+    /// Stable session identity.
+    pub session_id: String,
+    /// Target file; blank or absent picks a file in the configured log directory.
+    #[serde(default)]
+    pub destination: Option<String>,
 }
 
 /// The attach target, as the UI submits it.

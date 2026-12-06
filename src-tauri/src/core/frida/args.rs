@@ -339,6 +339,8 @@ mod tests {
             extra_args: Vec::new(),
             env: BTreeMap::new(),
             is_gadget: false,
+            log_file: None,
+            max_log_file_bytes: super::super::DEFAULT_MAX_LOG_FILE_BYTES,
         }
     }
 

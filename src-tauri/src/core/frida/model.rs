@@ -10,6 +10,7 @@
 //! output under a neighbouring id with a mistyped field that still compiles.
 
 use std::collections::BTreeMap;
+use std::path::PathBuf;
 use std::time::{Duration, SystemTime};
 
 use chrono::{SecondsFormat, Utc};
@@ -18,6 +19,9 @@ use serde_json::Value;
 
 use crate::core::script_params::ParamValues;
 use crate::events::{LogLevel, LogStream, SessionState};
+
+/// Cap on one session log file until a caller asks for another.
+pub const DEFAULT_MAX_LOG_FILE_BYTES: u64 = 50 * 1024 * 1024;
 
 /// How a session targets the device.
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
@@ -156,6 +160,16 @@ pub struct StartRequest {
     /// cannot spawn: the process it lives in is already running. `false` keeps
     /// every existing request on the `frida-server` path unchanged.
     pub is_gadget: bool,
+    /// Where this session's output is also written, when it is written at all.
+    ///
+    /// A path that names a `.log` file is opened exactly as given. Anything else
+    /// names the directory the engine creates the session's own file in, named by
+    /// [`super::session_log_filename`] — which is the shape the settings panel
+    /// sends, because only the engine knows the session id that filename carries.
+    pub log_file: Option<PathBuf>,
+    /// Cap on [`StartRequest::log_file`], in bytes; [`DEFAULT_MAX_LOG_FILE_BYTES`]
+    /// unless the user configured another size.
+    pub max_log_file_bytes: u64,
 }
 
 impl StartRequest {
@@ -182,6 +196,8 @@ impl StartRequest {
             extra_args: Vec::new(),
             env: BTreeMap::new(),
             is_gadget: false,
+            log_file: None,
+            max_log_file_bytes: DEFAULT_MAX_LOG_FILE_BYTES,
         }
     }
 }
@@ -260,6 +276,12 @@ pub struct SessionInfo {
     pub crash_evidence: Option<Value>,
     /// Lines currently retained for this session.
     pub log_count: usize,
+    /// The file this session's complete output is written to, when one is.
+    ///
+    /// The retained ring is bounded and a restart adds a new session, so this is
+    /// what a user exports when they need every line a long run produced.
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub log_file_path: Option<String>,
 }
 
 impl SessionInfo {
@@ -287,6 +309,7 @@ impl SessionInfo {
             runner: None,
             crash_evidence: None,
             log_count: 0,
+            log_file_path: None,
         }
     }
 }
@@ -330,6 +353,21 @@ pub struct SessionLogEntry {
     /// Whether the line is runner chrome rather than script output.
     #[serde(default, skip_serializing_if = "std::ops::Not::not")]
     pub meta: bool,
+    /// The script line an uncaught exception came from, when Frida reported one.
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub line_number: Option<u32>,
+}
+
+/// What one `session_export_logs` call wrote.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize)]
+#[serde(rename_all = "camelCase")]
+pub struct LogExportOutcome {
+    /// The file that now holds the export.
+    pub path: String,
+    /// How many lines it carries.
+    pub lines: usize,
+    /// How many bytes it occupies.
+    pub bytes: u64,
 }
 
 /// RFC 3339 in UTC with millisecond precision, as every event field requires.

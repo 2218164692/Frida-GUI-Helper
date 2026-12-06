@@ -314,6 +314,10 @@ impl StartArgs {
             values: self.values,
             extra_args: self.extra_args,
             env: self.env,
+            // A log file is a desktop preference the settings panel owns; an MCP
+            // session keeps its output in the retained ring.
+            log_file: None,
+            max_log_file_bytes: super::super::super::frida::DEFAULT_MAX_LOG_FILE_BYTES,
         }
     }
 }

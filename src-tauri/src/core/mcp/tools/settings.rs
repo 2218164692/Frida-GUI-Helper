@@ -33,12 +33,12 @@ tool_entries! {
     "update_settings" => (
         "Merge a partial settings object into the persisted preferences and apply it: tool \
          overrides, mirror, proxy, managedDir, theme, terminalHeight, \
-         autoPreflightBeforeInject, the `mcp` block (enabled, port, requireAuth, \
-         authToken), and the `connection` block (mode, remoteHost, token). Omitted fields \
-         keep their current value, and a secret read back as \"[redacted]\" is kept rather \
-         than overwritten. `connection.mode` is `usb`, `remote`, or `gadget`; a Gadget \
-         defaults to 127.0.0.1:27042 and needs no serial at all. Returns the saved, redacted \
-         settings.",
+         autoPreflightBeforeInject, the `logging` block (mode, customDir, maxFileMb), the `mcp` \
+         block (enabled, port, requireAuth, authToken), and the `connection` block (mode, \
+         remoteHost, token). Omitted fields keep their current value, and a secret read back \
+         as \"[redacted]\" is kept rather than overwritten. `connection.mode` is `usb`, \
+         `remote`, or `gadget`; a Gadget defaults to 127.0.0.1:27042 and needs no serial at \
+         all. Returns the saved, redacted settings.",
         json!({
             "type": "object",
             "properties": {
@@ -57,6 +57,16 @@ tool_entries! {
                 "theme": {"type": "string", "enum": ["dark", "light", "system"]},
                 "terminalHeight": {"type": "integer", "minimum": 120, "maximum": 800},
                 "autoPreflightBeforeInject": {"type": "boolean"},
+                "logging": {
+                    "type": "object",
+                    "description": "Whether each session's complete output is also written to a file. `off` keeps it in memory and the terminal only.",
+                    "properties": {
+                        "mode": {"type": "string", "enum": ["off", "app_dir", "custom_dir"], "description": "`off`, the app's own logs directory, or `customDir`."},
+                        "customDir": {"type": "string", "description": "Directory a `custom_dir` mode writes into; blank falls back to the app directory."},
+                        "maxFileMb": {"type": "integer", "minimum": 1, "maximum": 500, "description": "Cap on one session log file, in megabytes."},
+                    },
+                    "additionalProperties": false,
+                },
                 "connection": {
                     "type": "object",
                     "properties": {

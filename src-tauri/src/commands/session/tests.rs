@@ -370,3 +370,307 @@ fn a_gadget_session_refuses_spawn_with_an_attach_recovery() {
         "a refused request never creates a session"
     );
 }
+
+/// A stub CLI that prints every argument it was given, so a flag the command
+/// resolved is observable without inspecting the engine's private request.
+#[cfg(windows)]
+const ARGS_STUB: &str = "@echo off\r\n\
+if \"%~1\"==\"--version\" goto version\r\n\
+echo args %*\r\n\
+exit /b 0\r\n\
+:version\r\n\
+echo 17.16.4\r\n\
+exit /b 0\r\n";
+
+#[cfg(unix)]
+const ARGS_STUB: &str = "#!/bin/sh\n\
+if [ \"$1\" = \"--version\" ]; then echo 17.16.4; exit 0; fi\n\
+echo args \"$@\"\n\
+exit 0\n";
+
+/// Stops one session and returns its retained lines.
+fn start_stop_and_read(
+    harness: &Harness,
+    request: dto::SessionStartRequest,
+) -> (SessionInfo, Vec<SessionLogEntry>) {
+    let info = run(session_start(harness.state(), request)).expect("the stub CLI starts");
+
+    run(session_stop(
+        harness.state(),
+        decode(json!({"sessionId": info.session_id.as_str()})),
+    ))
+    .expect("the session can be stopped");
+
+    let entries = session_logs(
+        harness.state(),
+        decode(json!({"sessionId": info.session_id.as_str(), "afterSeq": null})),
+    )
+    .expect("the session is known");
+
+    (info, entries)
+}
+
+#[test]
+fn the_saved_logging_mode_writes_a_file_and_names_it_on_the_dto() {
+    let harness = Harness::with_frida_stub(ARGS_STUB);
+    let mut settings = harness.state().settings();
+    settings.logging = crate::core::storage::LoggingSettings {
+        mode: crate::core::storage::LogSaveMode::AppDir,
+        custom_dir: String::new(),
+        max_file_mb: 2,
+    };
+    harness
+        .state()
+        .save_settings(&settings)
+        .expect("the logging preference is saved");
+
+    let (info, _) = start_stop_and_read(&harness, start_request());
+    let path = PathBuf::from(info.log_file_path.clone().expect("the DTO names the file"));
+    let logs = harness.platform.dirs().config.join("logs");
+
+    assert_eq!(path.parent(), Some(logs.as_path()));
+    assert!(
+        path.file_name()
+            .is_some_and(|name| name.to_string_lossy().contains("demo_")),
+        "the name carries the target: {path:?}"
+    );
+
+    let text = std::fs::read_to_string(&path).expect("the log file exists");
+    assert!(
+        text.contains("[info] [stdout] args "),
+        "every retained line is also on disk: {text}"
+    );
+
+    let encoded = serde_json::to_value(&info).expect("the DTO serialises");
+    assert_eq!(
+        field(&encoded, "logFilePath"),
+        &json!(path.to_string_lossy())
+    );
+}
+
+#[test]
+fn logging_off_keeps_no_file_and_the_dto_omits_the_path() {
+    let harness = Harness::with_frida_stub(ARGS_STUB);
+
+    let (info, _) = start_stop_and_read(&harness, start_request());
+
+    assert!(info.log_file_path.is_none());
+    let encoded = serde_json::to_value(&info).expect("the DTO serialises");
+    assert!(
+        encoded.get("logFilePath").is_none(),
+        "an absent path is omitted, never sent as null"
+    );
+}
+
+#[test]
+fn a_relative_output_flag_is_resolved_into_the_log_directory() {
+    let harness = Harness::with_frida_stub(ARGS_STUB);
+    let mut request = start_request();
+    request.extra_args = vec![
+        "-o".to_owned(),
+        "capture.txt".to_owned(),
+        "--output=second.json".to_owned(),
+    ];
+
+    let (_, entries) = start_stop_and_read(&harness, request);
+    let logs = harness.platform.dirs().config.join("logs");
+    let expected = logs.join("capture.txt").to_string_lossy().into_owned();
+    let expected_output = format!("--output={}", logs.join("second.json").to_string_lossy());
+
+    let echoed = entries
+        .iter()
+        .find(|entry| entry.message.contains("capture.txt"))
+        .unwrap_or_else(|| panic!("the CLI echoed its arguments: {entries:?}"))
+        .message
+        .clone();
+
+    assert!(
+        echoed.contains(&expected),
+        "the relative -o was resolved into {logs:?}: {echoed}"
+    );
+    assert!(
+        echoed.contains(&expected_output),
+        "the --output= form was resolved too: {echoed}"
+    );
+}
+
+#[test]
+fn session_restart_applies_the_overrides_the_request_carried() {
+    let harness = Harness::with_frida_stub(STUB_CLI);
+    let first = run(session_start(harness.state(), start_request())).expect("a session starts");
+
+    let restarted = run(session_restart(
+        harness.state(),
+        decode(json!({
+            "sessionId": first.session_id.as_str(),
+            "scriptName": "renamed",
+            "extraArgs": ["--runtime=v8"],
+        })),
+    ))
+    .expect("a finished session can be re-injected with new inputs");
+
+    assert_ne!(restarted.session_id, first.session_id);
+    assert_eq!(restarted.script_name, "renamed");
+    assert_eq!(
+        restarted.target, first.target,
+        "an override changes only what it names"
+    );
+
+    // A bare restart is still the original request verbatim.
+    let again = run(session_restart(
+        harness.state(),
+        decode(json!({"sessionId": restarted.session_id.as_str()})),
+    ))
+    .expect("a bare restart re-runs the original request");
+    assert_eq!(again.script_name, "renamed");
+}
+
+#[test]
+fn a_script_call_command_reaches_the_engine_and_refuses_a_cli_session() {
+    let harness = Harness::with_frida_stub(STUB_CLI);
+    let info = run(session_start(harness.state(), start_request())).expect("a session starts");
+    let session_id = info.session_id.as_str().to_owned();
+
+    for error in [
+        run(session_call_rpc(
+            harness.state(),
+            decode(json!({"sessionId": session_id, "method": "ping", "args": [1, "a"]})),
+        ))
+        .expect_err("the CLI runner has no RPC surface"),
+        run(session_eval(
+            harness.state(),
+            decode(json!({"sessionId": session_id, "code": "1 + 1"})),
+        ))
+        .expect_err("the CLI runner cannot evaluate JavaScript"),
+        run(session_rpc_exports(
+            harness.state(),
+            decode(json!({"sessionId": session_id})),
+        ))
+        .expect_err("the CLI runner declares no exports"),
+    ] {
+        assert_eq!(error.code, ErrorCode::Internal);
+        assert!(
+            error.message.contains("cannot run RPC"),
+            "the refusal explains the fallback: {}",
+            error.message
+        );
+    }
+
+    for (command, payload) in [
+        ("method", json!({"sessionId": session_id, "method": "   "})),
+        ("code", json!({"sessionId": session_id, "code": "  "})),
+    ] {
+        let error = match command {
+            "method" => {
+                run(session_call_rpc(harness.state(), decode(payload))).expect_err("blank method")
+            }
+            _ => run(session_eval(harness.state(), decode(payload))).expect_err("blank code"),
+        };
+        assert_eq!(error.code, ErrorCode::ParamsInvalid, "{command}");
+    }
+}
+
+#[test]
+fn a_script_call_timeout_is_clamped_to_the_documented_bounds() {
+    assert_eq!(
+        call_timeout(None, MAX_CALL_TIMEOUT_MS, DEFAULT_CALL_TIMEOUT_MS),
+        Duration::from_millis(10_000)
+    );
+    assert_eq!(
+        call_timeout(Some(1), MAX_CALL_TIMEOUT_MS, DEFAULT_CALL_TIMEOUT_MS),
+        Duration::from_millis(MIN_CALL_TIMEOUT_MS)
+    );
+    assert_eq!(
+        call_timeout(
+            Some(9_000_000),
+            MAX_CALL_TIMEOUT_MS,
+            DEFAULT_CALL_TIMEOUT_MS
+        ),
+        Duration::from_millis(MAX_CALL_TIMEOUT_MS)
+    );
+    assert_eq!(
+        call_timeout(None, MAX_EXPORTS_TIMEOUT_MS, DEFAULT_EXPORTS_TIMEOUT_MS),
+        Duration::from_millis(5_000)
+    );
+    assert_eq!(
+        call_timeout(
+            Some(9_000_000),
+            MAX_EXPORTS_TIMEOUT_MS,
+            DEFAULT_EXPORTS_TIMEOUT_MS
+        ),
+        Duration::from_millis(MAX_EXPORTS_TIMEOUT_MS)
+    );
+}
+#[test]
+fn session_export_logs_writes_the_destination_and_reports_its_wire_shape() {
+    let harness = Harness::with_frida_stub(STUB_CLI);
+    let info = run(session_start(harness.state(), start_request())).expect("a session starts");
+    run(session_stop(
+        harness.state(),
+        decode(json!({"sessionId": info.session_id.as_str()})),
+    ))
+    .expect("the session can be stopped");
+
+    let destination = harness
+        .platform
+        .dirs()
+        .config
+        .join("exported")
+        .join("demo.log");
+    let outcome = run(session_export_logs(
+        harness.state(),
+        decode(json!({
+            "sessionId": info.session_id.as_str(),
+            "destination": destination.to_string_lossy(),
+        })),
+    ))
+    .expect("the session's output exports");
+
+    assert_eq!(outcome.path, destination.to_string_lossy());
+    assert!(outcome.lines > 0);
+    assert_eq!(
+        std::fs::metadata(&destination)
+            .expect("the export exists")
+            .len(),
+        outcome.bytes
+    );
+    assert_eq!(
+        wire_keys(&serde_json::to_value(&outcome).expect("the outcome serialises")),
+        ["bytes", "lines", "path"]
+    );
+
+    // A blank destination picks one in the configured log directory.
+    let auto = run(session_export_logs(
+        harness.state(),
+        decode(json!({"sessionId": info.session_id.as_str(), "destination": "  "})),
+    ))
+    .expect("a blank destination is a request for the default file");
+
+    let auto_path = PathBuf::from(&auto.path);
+    assert_eq!(
+        auto_path.parent(),
+        Some(harness.platform.dirs().config.join("logs").as_path())
+    );
+    assert!(auto_path.is_file());
+    assert!(auto_path
+        .file_name()
+        .is_some_and(|name| name.to_string_lossy().contains("demo_")));
+}
+
+#[test]
+fn exporting_an_unknown_session_is_a_classified_failure() {
+    let harness = Harness::with_frida_stub(STUB_CLI);
+
+    let error = run(session_export_logs(
+        harness.state(),
+        decode(json!({"sessionId": "s-does-not-exist"})),
+    ))
+    .expect_err("an unknown session has nothing to export");
+
+    assert_eq!(error.code, ErrorCode::SessionNotFound);
+    assert!(
+        error.message.contains("s-does-not-exist"),
+        "{}",
+        error.message
+    );
+}

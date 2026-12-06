@@ -56,6 +56,7 @@ use crate::platform::Platform;
 
 mod args;
 mod bridge;
+mod logfile;
 mod model;
 mod session;
 mod stream;
@@ -65,9 +66,11 @@ mod tests;
 
 use bridge::PythonProbe;
 pub use bridge::{is_cli_banner_line, BridgeEvent};
+pub use logfile::{default_log_dir, resolve_cli_output_args, session_log_filename};
 use model::{duration_ms, timestamp_now};
 pub use model::{
-    ExitReason, InjectMode, SessionId, SessionInfo, SessionLogEntry, StartRequest, TargetKind,
+    ExitReason, InjectMode, LogExportOutcome, SessionId, SessionInfo, SessionLogEntry,
+    StartRequest, TargetKind, DEFAULT_MAX_LOG_FILE_BYTES,
 };
 use session::{lock, ReadyState, Runner, Session};
 use stream::LineDetail;
@@ -509,6 +512,56 @@ impl Frida {
         Ok(entries)
     }
 
+    /// Copies one session's complete output to `destination`.
+    ///
+    /// A session that was writing a log file is copied from that file, so the
+    /// export carries every line the run produced rather than the retained
+    /// window. A session with no file exports the lines the ring still holds.
+    ///
+    /// # Errors
+    ///
+    /// [`ErrorCode::SessionNotFound`] for an unknown id,
+    /// [`ErrorCode::ParamsInvalid`] for a blank destination or one with no
+    /// directory, and [`ErrorCode::StorageIo`] when the file cannot be written.
+    pub fn export_logs(
+        &self,
+        id: &SessionId,
+        destination: &Path,
+    ) -> Result<LogExportOutcome, AppError> {
+        self.inner.export_logs(id, destination)
+    }
+
+    /// Exports one session, naming the file inside `log_dir` when the caller did
+    /// not name one.
+    ///
+    /// The generated name is [`session_log_filename`]'s job, because it needs the
+    /// target and the id — both of which the engine holds, not the caller.
+    ///
+    /// # Errors
+    ///
+    /// As [`Frida::export_logs`], plus [`ErrorCode::SessionNotFound`] when the id
+    /// is unknown and no destination was given.
+    pub fn export_logs_or_default(
+        &self,
+        id: &SessionId,
+        destination: Option<&Path>,
+        log_dir: &Path,
+    ) -> Result<LogExportOutcome, AppError> {
+        let destination = match destination {
+            Some(destination) => destination.to_path_buf(),
+            None => {
+                let info = self
+                    .inner
+                    .get(id)
+                    .ok_or_else(|| AppError::session_not_found(id.as_str()))?;
+
+                log_dir.join(session_log_filename(&info.target, id))
+            }
+        };
+
+        self.export_logs(id, &destination)
+    }
+
     /// Drops completed sessions and returns how many were removed.
     ///
     /// A running or stopping session is never removed: its process still exists,
@@ -575,6 +628,21 @@ impl Inner {
         let source = script_params::render(&request.script_source, &request.values)?;
         let order = self.order.fetch_add(1, Ordering::Relaxed);
         let id = SessionId::generate(order);
+        // Resolved before a child exists: a log file that cannot be created is a
+        // startup failure, never a session that runs with no output on disk.
+        let log_file = request
+            .log_file
+            .as_deref()
+            .map(|requested| {
+                let path = logfile::session_log_path(requested, &request.target, &id);
+                logfile::LogWriter::create(
+                    self.platform.as_ref(),
+                    &path,
+                    request.max_log_file_bytes,
+                )
+                .map(|writer| (path, writer))
+            })
+            .transpose()?;
         let launch = self.launch(&cli, &request).await;
 
         let hook = TempScript::write(self.platform.as_ref(), &id, &source)?;
@@ -642,6 +710,9 @@ impl Inner {
 
         let mut info = SessionInfo::running(&id, &request);
         info.runner = Some(launch.runner().label().to_owned());
+        info.log_file_path = log_file
+            .as_ref()
+            .map(|(path, _)| path.to_string_lossy().into_owned());
 
         let session = Arc::new(Session::new(
             id.clone(),
@@ -653,6 +724,7 @@ impl Inner {
             launch.runner(),
             order,
             &self.limits,
+            log_file.map(|(_, writer)| writer),
         ));
 
         lock(&self.registry).insert(id, Arc::clone(&session));
@@ -954,6 +1026,7 @@ impl Inner {
                         payload: Some(payload),
                         data_base64,
                         meta: false,
+                        ..LineDetail::plain()
                     },
                 );
             }
@@ -979,6 +1052,7 @@ impl Inner {
                     message,
                     LineDetail {
                         event_type: Some("error".to_owned()),
+                        line_number,
                         ..LineDetail::plain()
                     },
                 );
@@ -1048,14 +1122,36 @@ impl Inner {
             lock(&session.info).last_event_at = Some(entry.timestamp.clone());
         }
 
-        SessionLog::new(
+        let mut event = SessionLog::new(
             entry.session_id.as_str(),
             entry.stream,
             entry.level,
             entry.message.clone(),
         )
-        .with_sequence(entry.sequence)
-        .emit(self.sink.as_ref());
+        .with_sequence(entry.sequence);
+
+        if let Some(event_type) = entry.event_type.clone() {
+            event = event.with_event_type(event_type);
+        }
+        if let Some(data_base64) = entry.data_base64.clone() {
+            event = event.with_data_base64(data_base64);
+        }
+        if let Some(line_number) = entry.line_number {
+            event = event.with_line_number(line_number);
+        }
+        event.emit(self.sink.as_ref());
+
+        // The file is written from the same entry the ring holds, so the export
+        // and the tab can never show different text for one line.
+        if let Some(error) = session.append_log(&entry) {
+            self.note(
+                LogLevel::Warn,
+                format!(
+                    "Session {} stopped writing its log file: {error}",
+                    session.id
+                ),
+            );
+        }
 
         if !entry.meta && (stream == LogStream::Stderr || level == LogLevel::Error) {
             self.mirror(session, &entry.message);
@@ -1199,6 +1295,7 @@ impl Inner {
         // outlives the session.
         let _ = lock(&session.process).take();
         session.close_stdin();
+        session.close_log_file();
         session.remove_script();
         self.prune_history(&session.id);
 
@@ -1491,6 +1588,47 @@ impl Inner {
                 ))
             }
         }
+    }
+
+    fn export_logs(
+        &self,
+        id: &SessionId,
+        destination: &Path,
+    ) -> Result<LogExportOutcome, AppError> {
+        if destination.as_os_str().is_empty() {
+            return Err(AppError::new(
+                ErrorCode::ParamsInvalid,
+                "A log export needs a destination file",
+            ));
+        }
+
+        let session = self.session(id)?;
+        // Anything the pumps appended is on disk before it is copied, so an
+        // export of a live session is complete up to the last line it retained.
+        session.flush_log();
+
+        let source = lock(&session.info)
+            .log_file_path
+            .clone()
+            .map(PathBuf::from)
+            .filter(|path| path.is_file());
+
+        let (lines, bytes) = match source {
+            // Copying the file onto itself is a no-op; the answer is still the
+            // count that proves the file is complete.
+            Some(source) if source == destination => logfile::file_stats(&source)?,
+            Some(source) => logfile::copy_log(self.platform.as_ref(), &source, destination)?,
+            None => {
+                let entries = lock(&session.logs).entries_after(None);
+                logfile::write_entries(self.platform.as_ref(), &entries, destination)?
+            }
+        };
+
+        Ok(LogExportOutcome {
+            path: destination.to_string_lossy().into_owned(),
+            lines,
+            bytes,
+        })
     }
 
     fn clear_history(&self) -> usize {
