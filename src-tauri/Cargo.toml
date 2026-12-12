@@ -29,14 +29,14 @@ chrono = { version = "0.4", default-features = false, features = ["clock", "std"
 # Per-user cache/config/home locations behind the platform seam.
 dirs = "7"
 # SHA-256 verification of managed downloads and cached server artifacts.
-sha2 = "0.10"
+sha2 = "0.11"
 # Pure-Rust `.xz` decompression for the single-ABI frida-server artifact.
 lzma-rs = "0.3"
 # Log filtering for the terminal drawer: pure Rust, no transitive dependencies,
 # linear-time so no user-supplied pattern can be a ReDoS, and around 100 KB.
 regex-lite = "0.1"
 # ZIP extraction for the opt-in managed toolchain; deflate only, no native code.
-zip = { version = "2", default-features = false, features = ["deflate"] }
+zip = { version = "9", default-features = false, features = ["deflate"] }
 # HTTP transport behind the toolchain seam: rustls, no OpenSSL, and the OS proxy.
 # `system-proxy` is not implied by `rustls-tls`, so a build without it would
 # silently ignore the Windows registry / macOS system proxy.
