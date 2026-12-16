@@ -36,13 +36,13 @@ rustPlatform.buildRustPackage (finalAttrs: {
 
   cargoRoot = "src-tauri";
   buildAndTestSubdir = "src-tauri";
-  cargoHash = "sha256-orCUzkHf9Jv8DKldiWFaIgTm2DEFYhc964maDKWm9qA=";
+  cargoHash = "sha256-zNabTCrtezzcxHgR6XID/3HQ73tgKFdBh/7idaf2wzs=";
 
   npmRoot = "frontend";
   npmDeps = fetchNpmDeps {
     name = "${finalAttrs.pname}-${finalAttrs.version}-npm-deps";
     src = "${finalAttrs.src}/frontend";
-    hash = "sha256-u1ToKS39EF0s0b12yCbQhGLNAd8GlroW3nxuko+OmNE=";
+    hash = "sha256-U+q5ObS5Ltzta5J9QjCrFvwkmj/1h2UnFAzZTKqoqeI=";
   };
 
   postPatch = ''
