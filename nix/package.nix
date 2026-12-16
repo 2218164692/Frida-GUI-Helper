@@ -42,7 +42,7 @@ rustPlatform.buildRustPackage (finalAttrs: {
   npmDeps = fetchNpmDeps {
     name = "${finalAttrs.pname}-${finalAttrs.version}-npm-deps";
     src = "${finalAttrs.src}/frontend";
-    hash = "sha256-u1ToKS39EF0s0b12yCbQhGLNAd8GlroW3nxuko+OmNE=";
+    hash = "sha256-U+q5ObS5Ltzta5J9QjCrFvwkmj/1h2UnFAzZTKqoqeI=";
   };
 
   postPatch = ''
