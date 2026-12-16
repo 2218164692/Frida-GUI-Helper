@@ -36,7 +36,7 @@ rustPlatform.buildRustPackage (finalAttrs: {
 
   cargoRoot = "src-tauri";
   buildAndTestSubdir = "src-tauri";
-  cargoHash = "sha256-orCUzkHf9Jv8DKldiWFaIgTm2DEFYhc964maDKWm9qA=";
+  cargoHash = "sha256-zNabTCrtezzcxHgR6XID/3HQ73tgKFdBh/7idaf2wzs=";
 
   npmRoot = "frontend";
   npmDeps = fetchNpmDeps {
